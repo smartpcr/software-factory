@@ -14,6 +14,7 @@ import {
 } from '@/api/forgeApi';
 import { agentInfo } from '@/agentAvatar';
 import { ScFloatingTooltip, type ScTip } from './ScFloatingTooltip';
+import { layoutStrip, STRIP_GEOMETRY } from './deliveryStripLayout';
 
 interface Props {
   detail: StorySpawnDetail;
@@ -279,10 +280,8 @@ function buildTooltip(r: Rect): string[] {
 /* ─── Component ────────────────────────────────────────────────────── */
 
 /**
- * Visual constants. Tuned so a typical XRAFT-shaped DAG (5 plan-doc roots
- * → decomp → ~5 phases of impl, with trailing qa-e2e workstreams rendered
- * inline as Stage-2 siblings) lays out compactly without crowding the
- * edges. Edges live in the gap between columns.
+ * Layout (columns, rows, direct-dependency lines routed around the
+ * squares) lives in `deliveryStripLayout.ts`.
  *
  * docs/forge/e2e.md Phase 58 — the pre-Phase-58 "batched QA + per-ws
  * step-defs" Stage-3 column was removed; real qa-e2e tasks now exist as
@@ -290,10 +289,6 @@ function buildTooltip(r: Rect): string[] {
  * through `workstreamRect` like any other workstream, gated on real PR
  * existence rather than synthesised from spawn.phase.
  */
-const CELL = 10;
-const COL_GAP = 18;
-const ROW_GAP = 4;
-const PAD = 2;
 
 /**
  * Build the dependency map keyed on rect keys. The contract:
@@ -336,85 +331,6 @@ function buildDeps(
 }
 
 /**
- * Longest-path layering — for every node, `depth(n) = max(depth(parents)) + 1`,
- * with roots at 0. Memoised so an O(V+E) traversal handles even the deepest
- * XRAFT-shaped DAG (~25 columns) without re-walking subgraphs.
- */
-function computeDepths(
-  keys: string[],
-  deps: Map<string, string[]>,
-): Map<string, number> {
-  const out = new Map<string, number>();
-  function depthOf(k: string, stack: Set<string>): number {
-    const cached = out.get(k);
-    if (cached !== undefined) return cached;
-    if (stack.has(k)) {
-      // Defensive cycle-break — server-side decomposition has cycle
-      // detection (StoriesEndpoints.HasCycle) but the synthetic plan→
-      // workstream→QA→step-defs edges I add here are constructed acyclic
-      // by definition. Still, guard against future regressions.
-      out.set(k, 0);
-      return 0;
-    }
-    stack.add(k);
-    const parents = deps.get(k) ?? [];
-    let maxParent = -1;
-    for (const p of parents) {
-      maxParent = Math.max(maxParent, depthOf(p, stack));
-    }
-    stack.delete(k);
-    const d = maxParent + 1;
-    out.set(k, d);
-    return d;
-  }
-  for (const k of keys) depthOf(k, new Set<string>());
-  return out;
-}
-
-/**
- * Barycentric lane assignment — for each column (left → right), order
- * nodes by the mean lane of their parents. Roots (column 0) keep their
- * input order, which is the canonical plan-doc sequence (architecture →
- * tech-spec → implementation-plan → e2e-scenarios). This minimises edge
- * crossings without the cost of a full Sugiyama crossing-reduction pass.
- */
-function assignLanes(
-  columns: string[][],
-  deps: Map<string, string[]>,
-): Map<string, number> {
-  const laneOf = new Map<string, number>();
-  columns.forEach((col, ci) => {
-    if (ci === 0) {
-      col.forEach((key, li) => laneOf.set(key, li));
-      return;
-    }
-    const withBary = col.map((key) => {
-      const parents = deps.get(key) ?? [];
-      const lanes = parents.map((p) => laneOf.get(p) ?? 0);
-      const bary = lanes.length > 0
-        ? lanes.reduce((s, l) => s + l, 0) / lanes.length
-        : 0;
-      return { key, bary };
-    });
-    // Stable secondary sort by original index so deterministic across renders.
-    const orderById = new Map(col.map((key, i) => [key, i] as const));
-    withBary.sort((a, b) => {
-      if (a.bary !== b.bary) return a.bary - b.bary;
-      return (orderById.get(a.key) ?? 0) - (orderById.get(b.key) ?? 0);
-    });
-    withBary.forEach((x, li) => laneOf.set(x.key, li));
-  });
-  return laneOf;
-}
-
-function rectX(col: number): number {
-  return PAD + col * (CELL + COL_GAP);
-}
-function rectY(lane: number): number {
-  return PAD + lane * (CELL + ROW_GAP);
-}
-
-/**
  * Map a rect key to the (mode, selection-kind, selection-id) tuple that
  * SwarmStoryView consumes via URL search params. Centralised so the rect
  * click handler stays declarative.
@@ -442,7 +358,10 @@ export function StoryDeliveryStrip({ detail }: Props) {
   const docStats = useDocStats(detail.spawn.storyId);
   const navigate = useNavigate();
   const [tip, setTip] = useState<ScTip | null>(null);
-  const hideTip = useCallback(() => setTip(null), []);
+  // The task under the pointer or focus: its own lines are drawn bright and
+  // the rest dimmed, so its dependencies can be read one task at a time.
+  const [hot, setHot] = useState<string | null>(null);
+  const hideTip = useCallback(() => { setTip(null); setHot(null); }, []);
 
   // Stage 1 — 4 design MD docs + 1 decomposition.
   const stage1: Rect[] = [
@@ -461,49 +380,26 @@ export function StoryDeliveryStrip({ detail }: Props) {
   if (allRects.length === 0) return null;
 
   const deps = buildDeps(detail);
-  const keys = allRects.map((r) => r.key);
-  const depths = computeDepths(keys, deps);
+  const layout = layoutStrip(allRects.map((r) => r.key), deps);
+  const widthPx = layout.width;
+  const heightPx = layout.height;
+  const titleOf = new Map(allRects.map((r) => [r.key, r.title] as const));
+  const stageOf = new Map(allRects.map((r) => [r.key, r.stage] as const));
 
-  // Group by depth into columns (preserving the canonical input order
-  // inside each column — barycentric pass then re-orders).
-  const maxDepth = Math.max(0, ...Array.from(depths.values()));
-  const columns: string[][] = Array.from({ length: maxDepth + 1 }, () => []);
-  for (const r of allRects) {
-    const d = depths.get(r.key) ?? 0;
-    columns[d].push(r.key);
-  }
-  const laneOf = assignLanes(columns, deps);
-
-  // Compute container dimensions from the laid-out grid.
-  const maxLane = Math.max(0, ...Array.from(laneOf.values()));
-  const widthPx = PAD * 2 + (maxDepth + 1) * CELL + maxDepth * COL_GAP;
-  const heightPx = PAD * 2 + (maxLane + 1) * CELL + maxLane * ROW_GAP;
-
-  // Position lookup for both rects and edge endpoints.
   function pos(key: string): { x: number; y: number } {
-    const col = depths.get(key) ?? 0;
-    const lane = laneOf.get(key) ?? 0;
-    return { x: rectX(col), y: rectY(lane) };
+    const g = STRIP_GEOMETRY;
+    return {
+      x: g.pad + (layout.column.get(key) ?? 0) * (g.cell + g.colGap),
+      y: g.pad + (layout.lane.get(key) ?? 0) * (g.cell + g.rowGap),
+    };
   }
 
-  // Build edges. One <path> per (parent → child) pair; the d= attribute
-  // is a horizontal cubic bezier with control points pulled toward the
-  // mid-gap so the curve eases in/out of each rect.
-  type Edge = { id: string; d: string; stage: Stage };
-  const edges: Edge[] = [];
-  for (const r of allRects) {
-    const childPos = pos(r.key);
-    const parents = deps.get(r.key) ?? [];
-    for (const p of parents) {
-      const parentPos = pos(p);
-      const x1 = parentPos.x + CELL;
-      const y1 = parentPos.y + CELL / 2;
-      const x2 = childPos.x;
-      const y2 = childPos.y + CELL / 2;
-      const dx = (x2 - x1) * 0.55;
-      const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
-      edges.push({ id: `${p}→${r.key}`, d, stage: r.stage });
-    }
+  /** "waits on" line: the direct dependencies, the ones the lines show. */
+  function waitsOn(key: string): string | null {
+    const names = (layout.direct.get(key) ?? []).map((k) => titleOf.get(k) ?? k);
+    if (names.length === 0) return null;
+    const shown = names.slice(0, 3).join(', ');
+    return `waits on: ${shown}${names.length > 3 ? ` (+${names.length - 3} more)` : ''}`;
   }
 
   function handleRectClick(r: Rect, e: ReactMouseEvent) {
@@ -546,14 +442,26 @@ export function StoryDeliveryStrip({ detail }: Props) {
           height={heightPx}
           aria-hidden="true"
         >
-          {edges.map((e) => (
-            <path key={e.id} className={`ws-edge stage-${e.stage}`} d={e.d} />
-          ))}
+          {layout.edges.map((e) => {
+            const lit = hot !== null && (e.from === hot || e.to === hot);
+            const tone = lit ? ' hot' : hot !== null ? ' dim' : '';
+            return (
+              <path
+                key={`${e.from}→${e.to}`}
+                className={`ws-edge stage-${stageOf.get(e.to) ?? 2}${e.long ? ' long' : ''}${tone}`}
+                d={e.d}
+              />
+            );
+          })}
         </svg>
         {allRects.map((r) => {
           const p = pos(r.key);
-          const lines = buildTooltip(r);
-          const showTip = (el: HTMLElement) => setTip({ lines, anchor: el.getBoundingClientRect() });
+          const waits = waitsOn(r.key);
+          const lines = waits ? [...buildTooltip(r), waits] : buildTooltip(r);
+          const showTip = (el: HTMLElement) => {
+            setTip({ lines, anchor: el.getBoundingClientRect() });
+            setHot(r.key);
+          };
           return (
             <span
               key={r.key}

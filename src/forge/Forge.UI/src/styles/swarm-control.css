@@ -915,6 +915,11 @@
 .swarm-ctrl .ws-edge.stage-1 { stroke: var(--sc-magenta-d); opacity: 0.45; }
 .swarm-ctrl .ws-edge.stage-2 { stroke: var(--sc-border-2); opacity: 0.5; }
 .swarm-ctrl .ws-edge.stage-3 { stroke: var(--sc-blue-d); opacity: 0.45; }
+/* Hovering or focusing a square lights its own lines and dims the rest,
+ * so a dense story's dependencies can be checked one task at a time. */
+.swarm-ctrl .ws-edge { transition: opacity 80ms ease-out; }
+.swarm-ctrl .ws-edge.dim { opacity: 0.12; }
+.swarm-ctrl .ws-edge.hot { stroke: var(--sc-blue); stroke-width: 1.5; opacity: 1; }
 
 .swarm-ctrl .ws-chip {
   position: absolute;
