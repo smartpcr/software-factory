@@ -212,7 +212,14 @@ public sealed record GeneratorRunOutput(
     /// to the generator/evaluator summaries. Null when the model/backend
     /// didn't emit reasoning.
     /// </summary>
-    string? ReasoningText = null);
+    string? ReasoningText = null,
+    /// <summary>
+    /// Phase 110 — model and agent backend (provider) that ran this turn,
+    /// recorded on the cost ledger row. Null when the runner didn't say
+    /// (test fakes); the ledger then stores an empty string.
+    /// </summary>
+    string? Model = null,
+    string? Provider = null);
 
 /// <summary>
 /// Phase 65 — per-iter commit snapshot captured by the producer right
@@ -519,7 +526,14 @@ public sealed record EvaluatorRunOutput(
     /// never passes on its own; the operator configures an evaluator and
     /// retries, or accepts the work.
     /// </summary>
-    string? UnavailableReason = null);
+    string? UnavailableReason = null,
+    /// <summary>
+    /// Phase 110 — model and agent backend (provider) that ran this turn,
+    /// recorded on the cost ledger row. Null when the runner didn't say
+    /// (test fakes); the ledger then stores an empty string.
+    /// </summary>
+    string? Model = null,
+    string? Provider = null);
 
 /// <summary>Final outcome of <see cref="IDeliverableLoop.RunAsync"/>.</summary>
 public sealed record DeliverableLoopResult(
@@ -1110,7 +1124,7 @@ public sealed class DeliverableLoop : IDeliverableLoop
 
             // (a) generator
             var gen = await request.Generator(iter, iterPrelude, ct);
-            await this.WriteUsageAsync(request.WorkItemId, request.GeneratorAgentId, request.CrewId, "generator", gen.CostUsd, gen.InputTokens, gen.OutputTokens, gen.TurnSamplesJson, gen.CacheReadTokens, gen.CacheWriteTokens, gen.ReasoningTokens, gen.ConversationTokens, ct);
+            await this.WriteUsageAsync(request.WorkItemId, request.GeneratorAgentId, request.CrewId, "generator", gen.CostUsd, gen.InputTokens, gen.OutputTokens, gen.TurnSamplesJson, gen.CacheReadTokens, gen.CacheWriteTokens, gen.ReasoningTokens, gen.ConversationTokens, gen.Model, gen.Provider, ct);
 
             // 2026-05-13 root-cause fix — when the underlying agent
             // invocation aborted (per-task max-turns cap, hard timeout,
@@ -1352,7 +1366,7 @@ public sealed class DeliverableLoop : IDeliverableLoop
                         $"\n\n…[truncated {longNotes.Length - MaxNotesChars:N0} chars by Forge: evaluator notes exceeded the {MaxNotesChars:N0}-char cap]"),
                 };
             }
-            await this.WriteUsageAsync(request.WorkItemId, pinnedEvaluator, evalCrewId, "evaluator", eval.CostUsd, eval.InputTokens, eval.OutputTokens, eval.TurnSamplesJson, eval.CacheReadTokens, eval.CacheWriteTokens, eval.ReasoningTokens, eval.ConversationTokens, ct);
+            await this.WriteUsageAsync(request.WorkItemId, pinnedEvaluator, evalCrewId, "evaluator", eval.CostUsd, eval.InputTokens, eval.OutputTokens, eval.TurnSamplesJson, eval.CacheReadTokens, eval.CacheWriteTokens, eval.ReasoningTokens, eval.ConversationTokens, eval.Model, eval.Provider, ct);
 
             // Phase 54 — compute per-iteration prompt-size growth deltas
             // (iteration-over-iteration). Emit one summary event per iter
@@ -2858,6 +2872,8 @@ public sealed class DeliverableLoop : IDeliverableLoop
         long? cacheWriteTokens,
         long? reasoningTokens,
         long? conversationTokens,
+        string? model,
+        string? provider,
         CancellationToken ct)
     {
         if (string.IsNullOrEmpty(agentId)) return;
@@ -2867,7 +2883,8 @@ public sealed class DeliverableLoop : IDeliverableLoop
             AgentId = agentId,
             CrewId = crewId,
             TaskId = workItemId,
-            Model = string.Empty,
+            Model = model ?? string.Empty,
+            Provider = AgentUsageProvider.Normalize(model, provider),
             InputTokens = inputTokens,
             OutputTokens = outputTokens,
             CostUsd = costUsd,

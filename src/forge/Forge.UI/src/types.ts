@@ -865,17 +865,67 @@ export interface CrewConcurrencySummary {
  * gauge from a single request.
  */
 export interface CostSummary {
+  /** Today / last-7-days / cap always describe "now", whatever the range. */
   todayUsd: number;
   week7dUsd: number;
   dailyCapUsd: number;
+  /** Bucket holding today, or -1 when the range ends before today. */
   todayIndex: number;
+  /** One point per bucket across the requested range, oldest first. */
   days: CostDailyPoint[];
   epics: CostByEpic[];
   agents: AgentBurn[];
+  /** Inclusive UTC range (yyyy-MM-dd) the server actually used. */
+  rangeStart?: string;
+  rangeEnd?: string;
+  bucket?: CostBucket;
+  rangeUsd?: number;
+  /** Spend over the same number of days immediately before the range. */
+  priorRangeUsd?: number;
+  /** Range spend per agent × model × provider × crew × epic × category × repo. */
+  slices?: CostSlice[];
+}
+
+/**
+ * One combination of agent / model / provider / crew / epic / category /
+ * repo (product follows from repo). Empty `model` / `provider` = the ledger
+ * row predates model tracking; empty `repoId` / `productId` = the task has
+ * no repo. `spark` has one value per range bucket, oldest first.
+ */
+export interface CostSlice {
+  agentId: string;
+  agentName: string;
+  role: string;
+  model: string;
+  provider: string;
+  crewId: string;
+  crewName: string;
+  epicId: string;
+  category: string;
+  repoId: string;
+  productId: string;
+  productName: string;
+  cost24hUsd: number;
+  cost7dUsd: number;
+  costRangeUsd: number;
+  tokens: number;
+  spark: number[];
+}
+
+export type CostBucket = 'day' | 'week' | 'month';
+
+/** Range query for GET /api/cost/summary — inclusive UTC dates. */
+export interface CostRangeQuery {
+  from: string;
+  to: string;
+  bucket?: CostBucket;
 }
 
 export interface CostDailyPoint {
+  /** First UTC date in the bucket. */
   date: string;
+  /** Last UTC date in the bucket (same as `date` for day buckets). */
+  endDate?: string;
   label: string;
   totalUsd: number;
   byEpic: Record<string, number>;
@@ -883,7 +933,10 @@ export interface CostDailyPoint {
 
 export interface CostByEpic {
   epicId: string;
-  total7dUsd: number;
+  /** Spend over the requested range. */
+  totalUsd?: number;
+  /** Pre-range API builds sent the 7-day total under this name. */
+  total7dUsd?: number;
 }
 
 export interface AgentBurn {
@@ -892,7 +945,11 @@ export interface AgentBurn {
   role: string;
   cost24hUsd: number;
   cost7dUsd: number;
+  /** Spend over the requested range. */
+  costRangeUsd?: number;
+  /** Tokens over the requested range. */
   tokens: number;
+  /** One value per range bucket, oldest first. */
   spark: number[];
   repos?: string[];
   products?: string[];

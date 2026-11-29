@@ -378,6 +378,10 @@ public static class PhaseMigrationCatalog
         new PhaseMigrationSpec(109, PhaseMigrationKind.Product,
             ControlTables: Array.Empty<string>(),
             ProductTables: new[] { "rule_policy_scopes" }),
+        // Phase 110 — agent_usage.Provider. Control-only, one additive column.
+        new PhaseMigrationSpec(110, PhaseMigrationKind.Control,
+            ControlTables: new[] { "agent_usage" },
+            ProductTables: Array.Empty<string>()),
     };
 
     /// <summary>Lookup table keyed by phase number.</summary>

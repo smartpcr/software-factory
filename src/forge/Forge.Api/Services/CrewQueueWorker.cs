@@ -1919,7 +1919,9 @@ public sealed class CrewQueueWorker : IHostedService, IDisposable
                     ReasoningTokens: reasoningTok > 0 ? reasoningTok : null,
                     ConversationTokens: conversationTokLatest > 0 ? conversationTokLatest : null,
                     SessionId: capturedSessionId,
-                    ToolCallCount: toolCallCount);
+                    ToolCallCount: toolCallCount,
+                    Model: model,
+                    Provider: backend.ToString().ToLowerInvariant());
             }
 
             // Evaluator delegate: invokes the evaluator agent for critical review.
@@ -2310,7 +2312,9 @@ public sealed class CrewQueueWorker : IHostedService, IDisposable
                     CacheWriteTokens: evalCacheWrite > 0 ? evalCacheWrite : null,
                     ReasoningTokens: evalReasoning > 0 ? evalReasoning : null,
                     ConversationTokens: evalConversationLatest > 0 ? evalConversationLatest : null,
-                    SessionId: evalSessionId);
+                    SessionId: evalSessionId,
+                    Model: evalModel,
+                    Provider: evalBackend.ToString().ToLowerInvariant());
             }
 
             // Phase 24 Q24.12 — `loopKind` is computed at the top of the

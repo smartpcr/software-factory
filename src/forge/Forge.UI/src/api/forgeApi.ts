@@ -4,6 +4,7 @@ import type {
   AgentLevelHistoryEntry,
   Card,
   ColumnId,
+  CostRangeQuery,
   CostSummary,
   Crew,
   CrewConcurrencySummary,
@@ -2885,8 +2886,15 @@ export const forgeApi = {
   },
 
   /** GET /api/cost/summary — Phase 11 `/cost` dashboard rollup. */
-  async getCostSummary(days?: number): Promise<CostSummary> {
-    const qs = days ? `?days=${days}` : '';
+  async getCostSummary(range?: number | CostRangeQuery): Promise<CostSummary> {
+    let qs = '';
+    if (typeof range === 'number') {
+      qs = `?days=${range}`;
+    } else if (range) {
+      const p = new URLSearchParams({ from: range.from, to: range.to });
+      if (range.bucket) p.set('bucket', range.bucket);
+      qs = `?${p.toString()}`;
+    }
     return fetchJson<CostSummary>(`/api/cost/summary${qs}`);
   },
 

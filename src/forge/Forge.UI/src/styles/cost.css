@@ -133,6 +133,15 @@
   outline-offset: -1.5px;
   box-shadow: 0 0 0 4px var(--accent-glow);
 }
+/* Dense charts label every Nth bar; let the label overhang its narrow
+   column, centred, instead of wrapping. */
+.cost-chart-bars.dense .cost-chart-col .label {
+  left: 50%;
+  right: auto;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  letter-spacing: 0.04em;
+}
 .cost-chart-col .cost-total {
   position: absolute;
   top: -16px;
@@ -347,4 +356,58 @@
 @media (max-width: 1100px) {
   .cost-wrap { grid-template-columns: 1fr; }
   .cost-rail { order: -1; }
+}
+
+/* --- Date range bar ------------------------------------------- */
+.cost-range-bar {
+  padding-bottom: 10px;
+  border-bottom: none;
+}
+.cost-range-custom {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cost-range-custom input[type='date'] {
+  background: transparent;
+  border: none;
+  color: var(--text-primary);
+  font: inherit;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color-scheme: light dark;
+  padding: 0;
+}
+.cost-range-custom input[type='date']:focus { outline: none; }
+.cost-range-custom .filter-select:focus-within { border-color: var(--accent); }
+.cost-range-summary {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-tertiary);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.cost-range-error {
+  color: var(--danger);
+  font-size: 11px;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+/* --- Burn breakdown -------------------------------------------- */
+.cost-dim-chips {
+  border-right: none;
+  margin: 0 0 12px;
+  padding: 0;
+}
+.cost-dim-chips .filter-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.cost-dim-note {
+  margin-top: 10px;
+  font-size: 11px;
+  color: var(--text-tertiary);
 }

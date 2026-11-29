@@ -53,6 +53,11 @@ public sealed class PhaseMigrationRunner
     /// </summary>
     public static readonly IReadOnlyList<int> ExecutionOrder = new[]
     {
+        // Phase 110 — agent_usage.Provider. Runs FIRST: the column is in the
+        // AgentUsageRow EF model, so it must exist before any later migration
+        // (or seed step) materializes that entity. Additive, table-existence
+        // guarded, no ordering dependency.
+        110,
         // Phase 107 — chat per-workstream conversations. Runs FIRST: Phases 98/100
         // regenerate the chat model including a unique index on the new
         // chat_conversation_bindings.ChildKey column, so on an upgraded DB the

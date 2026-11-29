@@ -683,6 +683,19 @@ public sealed record PayrollTodaySummary(decimal TotalUsd, int CrewCount);
 /// <see cref="AgentUsageRow"/> joined to cards (for epic) and agents
 /// (for name / role); cap is summed from <see cref="CrewRow.DailyBudgetUsd"/>.
 /// </summary>
+/// <remarks>
+/// <see cref="TodayUsd"/>, <see cref="Week7dUsd"/> and <see cref="DailyCapUsd"/>
+/// always describe "now", whatever range was requested. Everything else
+/// (<see cref="Days"/>, <see cref="Epics"/>, <see cref="RangeUsd"/>, each
+/// agent's <see cref="AgentBurn.CostRangeUsd"/>/<see cref="AgentBurn.Tokens"/>/
+/// <see cref="AgentBurn.Spark"/>) covers the inclusive UTC date range
+/// <see cref="RangeStart"/>..<see cref="RangeEnd"/>, split into
+/// <see cref="Bucket"/>-sized points ("day", "week" or "month").
+/// <see cref="PriorRangeUsd"/> is the spend over the same number of days
+/// immediately before <see cref="RangeStart"/>, for the "vs prior" trend.
+/// <see cref="TodayIndex"/> is the bucket holding today, or -1 when the
+/// range ends before today.
+/// </remarks>
 public sealed record CostSummary(
     decimal TodayUsd,
     decimal Week7dUsd,
@@ -690,27 +703,67 @@ public sealed record CostSummary(
     int TodayIndex,
     IReadOnlyList<CostDailyPoint> Days,
     IReadOnlyList<CostByEpic> Epics,
-    IReadOnlyList<AgentBurn> Agents);
+    IReadOnlyList<AgentBurn> Agents,
+    string RangeStart = "",
+    string RangeEnd = "",
+    string Bucket = "day",
+    decimal RangeUsd = 0m,
+    decimal PriorRangeUsd = 0m,
+    IReadOnlyList<CostSlice>? Slices = null);
 
 /// <summary>
-/// One daily bucket inside <see cref="CostSummary.Days"/>. <see cref="ByEpic"/>
-/// keys are <see cref="EpicRow.Id"/> values plus the literal
-/// <c>"unassigned"</c> bucket for usage rows whose <c>TaskId</c> doesn't
-/// resolve to a known card.
+/// Phase 110 — spend over the requested range for one combination of agent,
+/// model, provider, crew, epic, generator/evaluator category and repo
+/// (product follows from repo). The cost view sums slices to break spend
+/// down by any of those dimensions and to apply its filters exactly, without
+/// another round-trip. Empty <see cref="Model"/>/<see cref="Provider"/> means
+/// the ledger row predates Phase 110 and never recorded it; empty
+/// <see cref="RepoId"/>/<see cref="ProductId"/> means the row's task doesn't
+/// resolve to a work item with a repo. <see cref="Spark"/> has one value per
+/// range bucket, oldest first.
+/// </summary>
+public sealed record CostSlice(
+    string AgentId,
+    string AgentName,
+    string Role,
+    string Model,
+    string Provider,
+    string CrewId,
+    string CrewName,
+    string EpicId,
+    string Category,
+    string RepoId,
+    string ProductId,
+    string ProductName,
+    decimal Cost24hUsd,
+    decimal Cost7dUsd,
+    decimal CostRangeUsd,
+    long Tokens,
+    IReadOnlyList<decimal> Spark);
+
+/// <summary>
+/// One bucket inside <see cref="CostSummary.Days"/>, covering the inclusive
+/// UTC dates <see cref="Date"/>..<see cref="EndDate"/> (a single day for
+/// day buckets). <see cref="ByEpic"/> keys are <see cref="EpicRow.Id"/>
+/// values plus the literal <c>"unassigned"</c> bucket for usage rows whose
+/// <c>TaskId</c> doesn't resolve to a known card.
 /// </summary>
 public sealed record CostDailyPoint(
     string Date,
     string Label,
     decimal TotalUsd,
-    IReadOnlyDictionary<string, decimal> ByEpic);
+    IReadOnlyDictionary<string, decimal> ByEpic,
+    string EndDate = "");
 
-/// <summary>7d total spend grouped by epic, sorted descending.</summary>
-public sealed record CostByEpic(string EpicId, decimal Total7dUsd);
+/// <summary>Spend over the requested range grouped by epic, sorted descending.</summary>
+public sealed record CostByEpic(string EpicId, decimal TotalUsd);
 
 /// <summary>
-/// Per-agent burn entry for the cost table. <see cref="Spark"/> is 7 daily
-/// totals (oldest first → today) so the inline sparkline can render with
-/// no extra round-trip.
+/// Per-agent burn entry for the cost table. <see cref="Cost24hUsd"/> and
+/// <see cref="Cost7dUsd"/> are relative to now; <see cref="CostRangeUsd"/>,
+/// <see cref="Tokens"/> and <see cref="Spark"/> cover the requested range,
+/// with one <see cref="Spark"/> value per bucket (oldest first) so the
+/// inline sparkline renders with no extra round-trip.
 /// </summary>
 public sealed record AgentBurn(
     string Id,
@@ -721,7 +774,8 @@ public sealed record AgentBurn(
     long Tokens,
     IReadOnlyList<decimal> Spark,
     IReadOnlyList<string>? Repos = null,
-    IReadOnlyList<string>? Products = null);
+    IReadOnlyList<string>? Products = null,
+    decimal CostRangeUsd = 0m);
 
 // -- Phase 12 — Work Item Tracking ---------------------------------------
 

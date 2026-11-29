@@ -8452,7 +8452,9 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     ConversationTokens: conversationTokLatest > 0 ? conversationTokLatest : null,
                     SessionId: capturedSessionId,
                     ToolCallCount: toolCallCount,
-                    ReasoningText: reasoningTextFinal ?? (reasoningSb.Length > 0 ? reasoningSb.ToString() : null));
+                    ReasoningText: reasoningTextFinal ?? (reasoningSb.Length > 0 ? reasoningSb.ToString() : null),
+                    Model: genContext.Model,
+                    Provider: genContext.Backend.ToString().ToLowerInvariant());
             }
 
             // Phase 55 / Phase A.2 -- archive this iter's working
@@ -9130,7 +9132,9 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 ConversationTokens: conversationTokLatest > 0 ? conversationTokLatest : null,
                 SessionId: capturedSessionId,
                 ToolCallCount: toolCallCount,
-                ReasoningText: reasoningTextFinal ?? (reasoningSb.Length > 0 ? reasoningSb.ToString() : null));
+                ReasoningText: reasoningTextFinal ?? (reasoningSb.Length > 0 ? reasoningSb.ToString() : null),
+                    Model: genContext.Model,
+                    Provider: genContext.Backend.ToString().ToLowerInvariant());
             }
             finally
             {
@@ -9728,7 +9732,9 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 CacheWriteTokens: evalCacheWrite > 0 ? evalCacheWrite : null,
                 ReasoningTokens: evalReasoning > 0 ? evalReasoning : null,
                 ConversationTokens: evalConversationLatest > 0 ? evalConversationLatest : null,
-                SessionId: capturedSessionId);
+                SessionId: capturedSessionId,
+                Model: evalContext.Model,
+                Provider: evalContext.Backend.ToString().ToLowerInvariant());
         }
 
         // Phase 44 -- claim agents before starting the gen/eval loop.

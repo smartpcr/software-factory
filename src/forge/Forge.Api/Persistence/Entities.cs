@@ -1501,6 +1501,13 @@ public class AgentUsageRow
 
     public string Model { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Phase 110 — the agent backend that ran the invocation (<c>copilot</c>,
+    /// <c>claude</c>, ...). Empty on rows written before Phase 110, which never
+    /// recorded it; the cost view shows those as "not recorded".
+    /// </summary>
+    public string Provider { get; set; } = string.Empty;
+
     public long InputTokens { get; set; }
 
     public long OutputTokens { get; set; }

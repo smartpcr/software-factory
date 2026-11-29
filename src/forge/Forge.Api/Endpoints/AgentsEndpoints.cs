@@ -582,6 +582,7 @@ public static class AgentsEndpoints
             CrewId = crewId,
             TaskId = req.TaskId ?? string.Empty,
             Model = modelId,
+            Provider = AgentUsageProvider.Normalize(modelId, context.Backend.ToString()),
             StartedAt = DateTimeOffset.UtcNow,
             Status = "running",
         };
