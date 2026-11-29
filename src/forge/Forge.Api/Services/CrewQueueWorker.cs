@@ -2395,6 +2395,7 @@ public sealed class CrewQueueWorker : IHostedService, IDisposable
                 var pushCwd = !string.IsNullOrEmpty(worktreePath) && Directory.Exists(worktreePath)
                     ? worktreePath
                     : repoCloneRoot;
+                var nothingToDeliver = false;
                 if (!string.IsNullOrEmpty(pushCwd) && Directory.Exists(pushCwd))
                 {
                     // Auto-commit any uncommitted changes the agent left behind.
@@ -2421,6 +2422,7 @@ public sealed class CrewQueueWorker : IHostedService, IDisposable
 
                     if (commitsAhead == 0)
                     {
+                        nothingToDeliver = true;
                         this.logger.LogWarning(
                             "Branch has 0 commits ahead of {Base} — agent produced no changes. Skipping push + PR: wi={Wi}",
                             baseBranch, workItemId);
@@ -2632,6 +2634,12 @@ public sealed class CrewQueueWorker : IHostedService, IDisposable
                     // exits the in-review transition without trying to find a
                     // new PR row that doesn't exist.
                     prCreatedInThisExecution = true;
+                }
+                else if (nothingToDeliver)
+                {
+                    // The provider refuses a PR with no commits (GitHub 422
+                    // "No commits between ..."); don't ask it.
+                    prErrorDetail = $"nothing to deliver: the branch has no commits ahead of {baseBranch}";
                 }
                 else
                 try
@@ -2898,7 +2906,9 @@ public sealed class CrewQueueWorker : IHostedService, IDisposable
                 }
                 else
                 {
-                    var deliveryReason = !branchPushed
+                    var deliveryReason = nothingToDeliver
+                        ? $"Nothing to deliver: the branch has no commits ahead of {baseBranch}, so no PR was opened."
+                        : !branchPushed
                         ? "Branch not pushed to remote"
                         : !string.IsNullOrEmpty(prErrorDetail)
                             ? $"PR creation failed: {prErrorDetail}"

@@ -3329,6 +3329,46 @@ public sealed class StorySpawnOrchestrator
     /// <c>.gitignore</c> blockers, sloppy-3-attempts, build-gate
     /// failures, merge-PR Phase 79c exhaustion, etc.</para>
     /// </summary>
+    /// <summary>
+    /// Stall reason prefix for a stage whose pass left its branch with no
+    /// changes against base. The pass-stall auto-heal skips these.
+    /// </summary>
+    internal const string NothingToDeliverStallPrefix = "Nothing to deliver:";
+
+    private const string DeferredHeading = "Deferred (outside this stage):";
+
+    internal static bool IsNothingToDeliverStall(string? stallReason)
+        => stallReason is not null && stallReason.StartsWith(NothingToDeliverStallPrefix, StringComparison.Ordinal);
+
+    /// <summary>
+    /// The stall reason for a pass with nothing to deliver: which iteration
+    /// passed, that no PR was opened, what the reviewer deferred (the thing the
+    /// stage is waiting on), and what the operator does next.
+    /// </summary>
+    internal static string ComposeNothingToDeliverReason(DeliverableRow? finalDel, string branch, string baseBranch)
+    {
+        var sb = new System.Text.StringBuilder(NothingToDeliverStallPrefix);
+        sb.Append(finalDel is null
+            ? " the stage passed"
+            : $" iteration {finalDel.Iter} passed with score {finalDel.Score}");
+        sb.Append($", but {branch} has no changes against {baseBranch}, so no PR was opened.");
+
+        var notes = finalDel?.Notes ?? string.Empty;
+        var start = notes.IndexOf(DeferredHeading, StringComparison.OrdinalIgnoreCase);
+        if (start >= 0)
+        {
+            var deferred = notes[(start + DeferredHeading.Length)..];
+            var end = deferred.IndexOf("Why this score", StringComparison.OrdinalIgnoreCase);
+            if (end >= 0) deferred = deferred[..end];
+            deferred = System.Text.RegularExpressions.Regex.Replace(deferred, @"\s+", " ").Trim();
+            if (deferred.Length > 700) deferred = deferred[..700] + "...";
+            if (deferred.Length > 0) sb.Append($" The reviewer deferred: {deferred}");
+        }
+
+        sb.Append(" Restart the stage once what it is waiting on is resolved.");
+        return sb.ToString();
+    }
+
     private async Task<bool> TryAutoHealPassStalledAsync(
         ControlDbContext control, ProductDbContext db, WorkstreamRow w,
         CancellationToken ct)
@@ -3340,6 +3380,10 @@ public sealed class StorySpawnOrchestrator
         // race against the open PR.
         var prsList = ParseStringList(w.PrsJson);
         if (prsList.Count > 0) return false;
+
+        // A pass with nothing to deliver is waiting on something outside the
+        // stage; re-running gen-eval would only pass the same empty branch again.
+        if (IsNothingToDeliverStall(w.StallReason)) return false;
 
         // SQLite cannot translate ORDER BY on DateTimeOffset; materialize
         // then sort client-side (mirrors SloppyReassignmentReconciler.cs:184
@@ -3799,6 +3843,33 @@ public sealed class StorySpawnOrchestrator
         // feature/xraft) and merging the wrong branch produces
         // spurious "behind" deltas on the PR.
         await this.git.MergeUpstreamIntoBranchAsync(repo, w.Branch, baseBranch, ct: ct);
+
+        // A pass that left the branch with nothing against base has nothing to
+        // deliver: GitHub refuses the PR ("No commits between ...") and every
+        // later drive re-read the same pass and failed the same way. Seen on
+        // harness:DSH-M3 stage 1.4 2026-11-29: the stage was blocked on M1/M2
+        // closure, the reviewer deferred all of it and passed an empty
+        // iteration, and the drive re-failed 48 times over five hours. Stall
+        // with the reviewer's deferred list instead, under a reason the
+        // pass-stall auto-heal leaves alone (re-running gen-eval cannot add
+        // what the stage is waiting on).
+        if (!await this.git.BranchHasChangesVsBaseAsync(repo, w.Branch, baseBranch, ct))
+        {
+            var emptyRow = await db2.Workstreams.FirstOrDefaultAsync(ws => ws.Id == w.Id, ct);
+            if (emptyRow is not null && emptyRow.Status is not "cancelled" and not "complete")
+            {
+                emptyRow.Status = WorkstreamStatuses.Stalled;
+                emptyRow.StallReason = ComposeNothingToDeliverReason(finalDel, w.Branch, baseBranch);
+                await db2.SaveChangesAsync(ct);
+                await EmitChange(hub, "ws-stalled", spawn, ct);
+            }
+
+            this.logger?.LogWarning(
+                "Workstream {WsId} passed (iter {Iter}, score {Score}) but {Branch} has no diff vs {Base}; "
+                + "stalled as nothing to deliver instead of opening an empty PR.",
+                w.Id, finalDel?.Iter, finalDel?.Score, w.Branch, baseBranch);
+            return;
+        }
 
         if (finalDel is not null)
         {
