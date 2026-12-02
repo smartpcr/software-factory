@@ -5839,6 +5839,11 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             // scope. Null for repos that configure neither (direct exec).
             initCommand: ResolveInitCommand(repo),
             restoreCommand: ResolveRestoreCommand(repo),
+            // 2026-12-02 — keep the e2e worktree on the current base between
+            // iterations too, not only at pickup (MergeUpstreamIntoBranchAsync above).
+            // The QA agent commits and pushes its own work, so the merge finds the
+            // branch published; uncommitted or unpushed work skips it for that iteration.
+            iterationBaseBranch: repo is null ? null : baseBranch,
             ct: ct);
 
         // Phase 74 follow-up — DeliverableLoop fast-failed because another qa-e2e
@@ -7453,7 +7458,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// owns it" for "the agent produced nothing".
     /// </summary>
     /// <summary>
-    /// Merge the current base into an impl worktree before an iteration's generator
+    /// Merge the current base into an impl or e2e worktree before an iteration's generator
     /// turn (see <see cref="IStoryGitOps.MergeBaseAtIterationStartAsync"/>), record the
     /// outcome as a <c>task.iteration.base-merge</c> event, and return a note for the
     /// generator prompt when the base came in or conflicts, or null when there is
@@ -7625,13 +7630,16 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // review-fix callers) = no base refresh.
         Func<int, CancellationToken, Task>? refreshBaseBeforePostPassGate = null,
         // 2026-12-02 — base branch merged into the worktree at the start of every
-        // impl iteration after the first (see IStoryGitOps.MergeBaseAtIterationStartAsync).
+        // iteration after the first (see IStoryGitOps.MergeBaseAtIterationStartAsync).
+        // Passed by the engineer impl and qa-e2e callers; an e2e stage's suite runs
+        // against its impl sibling and every upstream stage, which keep landing on
+        // the base while the stage iterates.
         // Without it a drive works against the base as it was when the branch was cut,
         // and an evaluator that requires acceptance on current main holds the score
         // forever: the engineer may not rebase or merge, and the pass-time refresh above
         // only runs once the evaluator has already passed. Observed 2026-12-01 on
         // harness:DSH-VET-BASE, four stages held at 89 for hours on "rebase onto main".
-        // Null (plan-doc / qa / review-fix callers) = no per-iteration merge.
+        // Null (plan-doc / review-fix callers) = no per-iteration merge.
         string? iterationBaseBranch = null,
         // #2 — the workstream's DECLARED target files (the engineer impl path's
         // `targets` list from ExtractTargetPaths + architect fallback). Drives the
@@ -7932,7 +7940,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 throw new ParkedByAnswerException(park.ExternalId, park.Answer!.Trim());
             }
 
-            var baseMergeNote = isImplPhase && iter > 1 && !string.IsNullOrWhiteSpace(iterationBaseBranch)
+            var baseMergeNote = iter > 1 && !string.IsNullOrWhiteSpace(iterationBaseBranch)
                 ? await this.MergeBaseAtIterationStartAsync(workItemId, workspace, iterationBaseBranch!, iter, genAgentId, crew.Id, iterCt)
                 : null;
 

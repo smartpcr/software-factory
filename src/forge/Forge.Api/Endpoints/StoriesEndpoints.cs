@@ -1755,6 +1755,17 @@ public static class StoriesEndpoints
             .ToListAsync();
         var costByWsMap = costByWs.ToDictionary(x => x.TaskId, x => x.Cost, StringComparer.OrdinalIgnoreCase);
 
+        // When each agent pair began driving a workstream: the loop opens the
+        // pair-assignment row before iteration 1's generator turn, so it carries
+        // the real start of the run (see ResolveWorkstreamStartedAt).
+        var pairStarts = await db.AgentPairAssignments.AsNoTracking()
+            .Where(p => wsIds.Contains(p.WorkItemId))
+            .Select(p => new { p.WorkItemId, p.StartedAt })
+            .ToListAsync();
+        var pairStartsByWs = pairStarts
+            .GroupBy(p => p.WorkItemId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.Select(p => p.StartedAt).ToList(), StringComparer.OrdinalIgnoreCase);
+
         // Unanswered question counts per workstream — batch query, dedupe
         // in memory to match the DeliverableLoop's CountUnansweredQuestionsAsync.
         var allQuestions = await db.DeliverableQuestions.AsNoTracking()
@@ -1960,12 +1971,13 @@ public static class StoriesEndpoints
                 // E9/LL → ZC/WJ → YS4/JZ → YL3/ZK. Empty/1-element on a stable ws.
                 agentPairs = BuildAgentPairsForWorkstream(wsDeliverables),
                 lastActiveAt = latest?.CreatedAt.ToString("O"),
-                // Start of the gen↔eval loop for this workstream: the earliest
-                // deliverable's timestamp. deliverablesByWs is ordered latest-first
-                // (OrderByDescending(CreatedAt)), so the first deliverable is
-                // LastOrDefault. Null until the first iteration produces a
-                // deliverable. Surfaced in the swarm phase-board metrics row.
-                startedAt = wsDeliverables.LastOrDefault()?.CreatedAt.ToString("O"),
+                // Start of the gen↔eval run the card's iterations belong to, from the
+                // pair-assignment rows (see ResolveWorkstreamStartedAt). Surfaced in the
+                // swarm phase-board metrics row. deliverablesByWs is ordered latest-first,
+                // so the earliest deliverable is LastOrDefault.
+                startedAt = ResolveWorkstreamStartedAt(
+                    pairStartsByWs.TryGetValue(w.Id, out var wsPairStarts) ? wsPairStarts : null,
+                    wsDeliverables.LastOrDefault()?.CreatedAt)?.ToString("O"),
                 costUsd = (double)wsCost,
                 // Local build / test gate outcomes (passed | failed) — durable
                 // mirror written by CrewStoryArtifactStrategy.PersistGateOutcomeAsync,
@@ -2017,6 +2029,41 @@ public static class StoriesEndpoints
             qaPrMerged,
             workstreams = wsByStatus,
         });
+    }
+
+    /// <summary>
+    /// When the run behind a workstream card started: the start of the agent pair
+    /// that produced its earliest remaining iteration, or of the pair now running
+    /// when no iteration has been recorded yet.
+    /// <para>
+    /// A deliverable is written when its iteration finishes, so the earliest
+    /// deliverable's time is the end of iteration 1, not the start (harness:DSH-VET-BASE
+    /// 2.2-e2e, 2026-12-02: the agent started at 22:12, the card said 22:38). The
+    /// loop opens a pair-assignment row before iteration 1's generator turn. A sloppy
+    /// reassignment wipes the old pair's deliverables but keeps its row, and a resume
+    /// after a Forge restart opens a new row without wiping anything, so the right row
+    /// is the latest one that started at or before the earliest remaining deliverable.
+    /// </para>
+    /// </summary>
+    /// <param name="pairStarts">StartedAt of every pair-assignment row for the workstream; null or empty when none.</param>
+    /// <param name="earliestDeliverableAt">CreatedAt of the earliest remaining deliverable; null when none.</param>
+    /// <returns>The run's start, the earliest deliverable's time when no pair row predates it, or null.</returns>
+    internal static DateTimeOffset? ResolveWorkstreamStartedAt(
+        IReadOnlyCollection<DateTimeOffset>? pairStarts,
+        DateTimeOffset? earliestDeliverableAt)
+    {
+        if (pairStarts is null || pairStarts.Count == 0)
+        {
+            return earliestDeliverableAt;
+        }
+
+        if (earliestDeliverableAt is not DateTimeOffset firstDone)
+        {
+            return pairStarts.Max();
+        }
+
+        var before = pairStarts.Where(s => s <= firstDone).ToList();
+        return before.Count > 0 ? before.Max() : firstDone;
     }
 
     private static List<object> BuildAgentPairsForWorkstream(IReadOnlyCollection<DeliverableRow> deliverables)
