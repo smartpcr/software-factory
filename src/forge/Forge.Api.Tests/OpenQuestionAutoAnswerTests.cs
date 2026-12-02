@@ -183,6 +183,14 @@ public sealed class OpenQuestionAutoAnswerTests : IAsyncDisposable
             Assert.Equal(2, await db.ChatActionReceipts.CountAsync(r => r.TargetId == "ws-auto-parked" && r.Action == OpenQuestionAutoAnswer.ReceiptAction));
 
             Assert.Null((await db.DeliverableQuestions.AsNoTracking().SingleAsync(q => q.WorkItemId == "ws-auto-fresh")).Answer);
+
+            // One chat notice for the stage, naming both questions and the options picked.
+            var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
+            var notice = await control.ChatNotifications.AsNoTracking()
+                .SingleAsync(n => n.Kind == Forge.Api.Services.Chat.ChatEventCatalog.QuestionsAutoAnswered);
+            Assert.Equal("ws-auto-parked", notice.WorkItemId);
+            Assert.Contains("Question cache-mode\n  → Skip the cache (★ recommended)", notice.Body);
+            Assert.Contains("Question naming\n  → " + QuestionOptions.BestJudgmentChoice, notice.Body);
         }
     }
 

@@ -27,6 +27,11 @@ public sealed class ChatEngineNotifier(ChatNotifier legacy, ChatTelegramSliceSer
     public Task<bool> EnqueueHumanInteractionAsync(HumanInteractionAlert alert, CancellationToken ct)
         => this.EnqueueAsync(new("human-interaction", alert.InteractionKey, LegacyDedupeKey: "interaction:" + alert.InteractionKey),
             () => legacy.EnqueueHumanInteractionAsync(alert, ct), ct);
+    // The Telegram slice carries only setup and open-questions messages, so it has no notice to send.
+    public Task<bool> EnqueueQuestionsAutoAnsweredAsync(QuestionsAutoAnsweredAlert alert, CancellationToken ct)
+        => this.EnqueueAsync(new(ChatEventCatalog.QuestionsAutoAnswered, $"{alert.WorkItemId}:{ChatEventCatalog.Hash(alert.AnswerKey)}", alert.ProductId,
+            alert.SpawnId, alert.WorkItemId, Detail: alert.Body, LegacyDedupeKey: $"auto-answer:{alert.WorkItemId}:{ChatNotifier.StableHash(alert.AnswerKey)}"),
+            () => legacy.EnqueueQuestionsAutoAnsweredAsync(alert, ct), ct, () => Task.FromResult(false));
     // Metadata-only notifications promise no remote controls or resolution edits in Stage 1S.
     public Task<int> MarkOpenQuestionsResolvedAsync(string workItemId, CancellationToken ct)
         => this.RouteAsync(() => this.Legacy ? legacy.MarkOpenQuestionsResolvedAsync(workItemId, ct) : Task.FromResult(0), ct);

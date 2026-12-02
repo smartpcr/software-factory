@@ -21,7 +21,14 @@ public static class ChatEventCatalog
     public const string SpawnHalted = "spawn-halted";
     /// <summary>Story-scope events that carry operator controls.</summary>
     public static readonly IReadOnlyList<string> SpawnAlerts = new[] { "open-questions", "workstream-stalled", SpawnHalted };
-    public static bool Known(string kind) => SpawnAlerts.Contains(kind) || HostDefaults.Contains(kind);
+    /// <summary>
+    /// Forge answered open questions itself because nobody answered in time. A notice with no
+    /// controls, routed to every subscription that takes open-question alerts.
+    /// </summary>
+    public const string QuestionsAutoAnswered = "questions-auto-answered";
+    /// <summary>Story-scope notices: no controls to retire, never superseded, done once sent.</summary>
+    public static bool Informational(string kind) => kind == QuestionsAutoAnswered;
+    public static bool Known(string kind) => SpawnAlerts.Contains(kind) || HostDefaults.Contains(kind) || Informational(kind);
     public static bool Matches(ChatSubscriptionRow subscription, string kind)
     {
         if (subscription.CatalogVersion != Version || !Known(kind)) return false;
@@ -30,7 +37,8 @@ public static class ChatEventCatalog
             var kinds = JsonSerializer.Deserialize<string[]>(subscription.EventKindsJson) ?? [];
             // A halted story is the story-level form of a stall: anyone receiving stall alerts gets it,
             // without migrating every saved event filter.
-            return kinds.Contains(kind, StringComparer.Ordinal) || kind == SpawnHalted && kinds.Contains("workstream-stalled", StringComparer.Ordinal);
+            return kinds.Contains(kind, StringComparer.Ordinal) || kind == SpawnHalted && kinds.Contains("workstream-stalled", StringComparer.Ordinal)
+                || kind == QuestionsAutoAnswered && kinds.Contains("open-questions", StringComparer.Ordinal);
         }
         catch (JsonException) { return false; }
     }

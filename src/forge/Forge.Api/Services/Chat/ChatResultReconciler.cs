@@ -45,7 +45,7 @@ public sealed class ChatResultReconciler(ControlDbContext control, IProductDbCon
                     catch (Microsoft.Data.Sqlite.SqliteException) { continue; }
                 }
             }
-            if (notification.ScopeKind == "spawn" && notification.Kind is not ("open-questions" or "setup"))
+            if (notification.ScopeKind == "spawn" && notification.Kind is not ("open-questions" or "setup") && !ChatEventCatalog.Informational(notification.Kind))
             {
                 var product = await control.Products.AsNoTracking().SingleOrDefaultAsync(p => p.Id == notification.ProductId, ct);
                 if (product is not null && resolver.ProductAvailable(product))
@@ -60,6 +60,16 @@ public sealed class ChatResultReconciler(ControlDbContext control, IProductDbCon
                 var expired = notification.ExpiresAt <= clock.GetUtcNow();
                 var retired = reason is not null || expired || notification.Status is "superseded" or "expired" or "resolved";
                 var messages = await control.ChatDeliveryMessages.Where(m => m.DeliveryId == delivery.Id).ToListAsync(ct);
+                if (ChatEventCatalog.Informational(notification.Kind) && !retired)
+                {
+                    // A notice has no controls to retire: it is done once every part is sent.
+                    if (delivery.State == "sent" && messages.Count > 0 && messages.All(m => m.State == "sent"))
+                    {
+                        delivery.State = "resolved";
+                        delivery.TerminalAt = clock.GetUtcNow().ToUnixTimeMilliseconds();
+                    }
+                    continue;
+                }
                 foreach (var part in messages)
                 {
                     var questionClosed = part.QuestionId is not null && latest is not null
@@ -81,6 +91,14 @@ public sealed class ChatResultReconciler(ControlDbContext control, IProductDbCon
                     delivery.TerminalAt = clock.GetUtcNow().ToUnixTimeMilliseconds();
                     if (reason is not null || delivery.State != "uncertain") delivery.LastError = reason;
                 }
+            }
+            if (ChatEventCatalog.Informational(notification.Kind) && notification.Status is "pending" or "sent"
+                && group.All(d => !states.Contains(d.State)))
+            {
+                // Every delivery of the notice is done (those outside this batch are checked in the store).
+                var batch = group.Select(d => d.Id).ToList();
+                if (!await control.ChatDeliveries.AnyAsync(d => d.NotificationId == notification.Id && !batch.Contains(d.Id) && states.Contains(d.State), ct))
+                    notification.Status = "resolved";
             }
             if (control.ChangeTracker.HasChanges()) await budget.SaveAsync(control, ct);
             if (notification.RespondedAt is null && !await control.ChatDeliveryMessages.AnyAsync(m => !m.ControlsRetired

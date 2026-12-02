@@ -7,6 +7,8 @@
 namespace Forge.Api.Services;
 
 using Forge.Api.Persistence;
+using Forge.Api.Services.Chat;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 
 /// <summary>
@@ -24,6 +26,11 @@ using Microsoft.Extensions.Options;
 /// <c>AnsweredBy</c> = <see cref="OpenQuestionAutoAnswer.Actor"/> so the UI and
 /// the agent's next prompt show the answer was automatic. The operator can still
 /// change it afterwards from the Questions panel.</para>
+///
+/// <para>Each work item with new automatic answers gets one chat notice
+/// (<see cref="IChatNotifier.EnqueueQuestionsAutoAnsweredAsync"/>) naming the
+/// questions and the options picked, so the operator who missed the question
+/// sees what was decided for them.</para>
 /// </summary>
 public sealed class OpenQuestionAutoAnswerReconciler : BackgroundService
 {
@@ -71,12 +78,24 @@ public sealed class OpenQuestionAutoAnswerReconciler : BackgroundService
                         workItem.Select(d => new OpenQuestionAnswer(d.ExternalId, d.Choice, d.Revision)).ToList(),
                         fct);
                     Interlocked.Add(ref answered, result.AcceptedCount);
-                    foreach (var d in workItem)
+                    if (result.AcceptedCount == 0) continue;
+
+                    // Only the questions this call answered (an operator may have answered some first).
+                    var revisions = workItem.Select(d => d.Revision).ToList();
+                    var productDb = productScope.ServiceProvider.GetRequiredService<ProductDbContext>();
+                    var answeredNow = await productDb.DeliverableQuestions.AsNoTracking()
+                        .Where(q => revisions.Contains(q.Id) && q.AnsweredBy == OpenQuestionAutoAnswer.Actor)
+                        .Select(q => q.Id)
+                        .ToListAsync(fct);
+                    var picked = workItem.Where(d => answeredNow.Contains(d.Revision)).ToList();
+                    foreach (var d in picked)
                     {
                         this.logger.LogInformation(
                             "Auto-answered question {QuestionId} on {WorkItemId} (product {Slug}) with '{Choice}' ({Basis}); unanswered since {FirstAskedAt:O}. Unanswered left: {Unanswered}, resume scheduled: {Resumed}.",
                             d.ExternalId, d.WorkItemId, slug, d.Choice, d.Basis, d.FirstAskedAt, result.UnansweredCount, result.ResumeScheduled);
                     }
+
+                    await this.NotifyAsync(productScope.ServiceProvider, productDb, slug, workItem.Key, picked, timeout, fct);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -86,6 +105,51 @@ public sealed class OpenQuestionAutoAnswerReconciler : BackgroundService
         }, ct);
 
         return answered;
+    }
+
+    /// <summary>
+    /// The chat notice for one work item's automatic answers: each question, the option
+    /// picked and whether it was the agent's recommendation. The chat pipeline redacts it
+    /// and shows the question text only where the content policy allows; otherwise the
+    /// notice says that questions were auto-answered.
+    /// </summary>
+    internal static QuestionsAutoAnsweredAlert BuildNotice(
+        string productId, string workItemId, string? spawnId, IReadOnlyList<DueAutoAnswer> picked, TimeSpan timeout)
+    {
+        var wait = timeout.TotalMinutes < 120 ? $"{timeout.TotalMinutes:0} min" : $"{timeout.TotalHours:0.#} h";
+        var title = picked.Count == 1 ? "⏱ Forge auto-answered 1 question" : $"⏱ Forge auto-answered {picked.Count} questions";
+        var lines = new List<string> { $"Nobody answered within {wait}, so Forge picked the default:" };
+        foreach (var d in picked)
+        {
+            var text = string.IsNullOrWhiteSpace(d.Text) ? d.ExternalId : d.Text.Trim();
+            if (text.Length > 140) text = text[..140] + "…";
+            var basis = d.Basis == OpenQuestionAutoAnswer.BasisRecommended ? " (★ recommended)" : string.Empty;
+            lines.Add(string.Empty);
+            lines.Add($"• {text}");
+            lines.Add($"  → {d.Choice}{basis}");
+        }
+
+        var answerKey = string.Join(",", picked.Select(d => d.Revision).OrderBy(r => r));
+        return new QuestionsAutoAnsweredAlert(productId, workItemId, spawnId, answerKey, title, string.Join("\n", lines));
+    }
+
+    private async Task NotifyAsync(
+        IServiceProvider services, ProductDbContext db, string slug, string workItemId, IReadOnlyList<DueAutoAnswer> picked, TimeSpan timeout, CancellationToken ct)
+    {
+        if (picked.Count == 0) return;
+        try
+        {
+            var notifier = services.GetService<IChatNotifier>();
+            if (notifier is null) return;
+            var spawnId = await db.Workstreams.AsNoTracking().Where(w => w.Id == workItemId).Select(w => w.StorySpawnId).FirstOrDefaultAsync(ct);
+            var sent = await notifier.EnqueueQuestionsAutoAnsweredAsync(BuildNotice(slug, workItemId, spawnId, picked, timeout), ct);
+            this.logger.LogInformation("Auto-answer chat notice for {WorkItemId} (product {Slug}): {Outcome}.", workItemId, slug, sent ? "enqueued" : "not enqueued");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // The answers are recorded; a chat hiccup must not undo or retry them.
+            this.logger.LogWarning(ex, "Auto-answer chat notice failed for {WorkItemId} (product {Slug}).", workItemId, slug);
+        }
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)

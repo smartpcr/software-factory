@@ -38,6 +38,13 @@ public interface IChatNotifier
     /// </summary>
     Task<bool> EnqueueHumanInteractionAsync(HumanInteractionAlert alert, CancellationToken ct);
 
+    /// <summary>
+    /// Tell the operator Forge answered open questions itself because nobody answered in
+    /// time (<see cref="Forge.Api.Services.OpenQuestionAutoAnswerReconciler"/>). A notice
+    /// only: it carries no controls. Returns false when deduped or not delivered.
+    /// </summary>
+    Task<bool> EnqueueQuestionsAutoAnsweredAsync(QuestionsAutoAnsweredAlert alert, CancellationToken ct);
+
     /// <summary>Flip open open-questions notifications for a work item toward resolved. Returns rows affected.</summary>
     Task<int> MarkOpenQuestionsResolvedAsync(string workItemId, CancellationToken ct);
 
@@ -55,6 +62,18 @@ public sealed record OpenQuestionsAlert(
     string Body,
     IReadOnlyList<ChatButton>? Buttons,
     string? SpawnId = null);
+
+/// <summary>
+/// Producer input for a questions-auto-answered notice. <see cref="AnswerKey"/> identifies
+/// the answered question revisions and drives the dedupe key.
+/// </summary>
+public sealed record QuestionsAutoAnsweredAlert(
+    string ProductId,
+    string WorkItemId,
+    string? SpawnId,
+    string AnswerKey,
+    string Title,
+    string Body);
 
 /// <summary>Producer input for a stalled-workstream alert.</summary>
 public sealed record WorkstreamStalledAlert(

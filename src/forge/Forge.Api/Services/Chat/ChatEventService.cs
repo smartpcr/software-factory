@@ -120,7 +120,8 @@ public sealed class ChatEventService(ControlDbContext control, IProductDbContext
                 }
             }
             // Supersession is per exact domain target; old retries never restore stale controls.
-            if (spawnScope && (owned.WorkItemId is not null || owned.WorkstreamId is not null))
+            // A notice has no controls, so an earlier one still says something true: keep it.
+            if (spawnScope && (owned.WorkItemId is not null || owned.WorkstreamId is not null) && !ChatEventCatalog.Informational(input.Kind))
             {
                 var older = await control.ChatNotifications.Where(n => n.Platform == "plugins" && n.ProductId == notification.ProductId
                     && n.SpawnId == notification.SpawnId && n.Kind == input.Kind && n.WorkItemId == notification.WorkItemId

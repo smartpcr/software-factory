@@ -114,7 +114,7 @@ public static class OpenQuestionAutoAnswer
             if (now - firstAsked < timeout) continue;
             if (PickDefault(all) is not { } pick) continue;
             var latest = all.OrderByDescending(q => q.Iter).ThenByDescending(q => q.Id).First();
-            due.Add(new DueAutoAnswer(group.Key.WorkItemId, latest.ExternalId, latest.Id, pick.Choice, pick.Basis, firstAsked));
+            due.Add(new DueAutoAnswer(group.Key.WorkItemId, latest.ExternalId, latest.Id, pick.Choice, pick.Basis, firstAsked, latest.Text));
         }
 
         return due;
@@ -155,4 +155,4 @@ public static class OpenQuestionAutoAnswer
 public sealed record AutoAnswerPick(string Choice, string Basis);
 
 /// <summary>An overdue question and the option to answer it with. <paramref name="Revision"/> is the latest row's id.</summary>
-public sealed record DueAutoAnswer(string WorkItemId, string ExternalId, long Revision, string Choice, string Basis, DateTimeOffset FirstAskedAt);
+public sealed record DueAutoAnswer(string WorkItemId, string ExternalId, long Revision, string Choice, string Basis, DateTimeOffset FirstAskedAt, string Text = "");

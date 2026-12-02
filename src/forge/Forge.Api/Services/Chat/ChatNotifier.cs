@@ -30,6 +30,7 @@ public sealed class ChatNotifier : IChatNotifier
     private const string KindWorkstreamStalled = "workstream-stalled";
     private const string KindQueueStrain = "queue-strain";
     private const string KindHumanInteraction = "human-interaction";
+    private const string KindQuestionsAutoAnswered = ChatEventCatalog.QuestionsAutoAnswered;
 
     private readonly ControlDbContext control;
     private readonly IOptionsMonitor<ChatBridgeOptions> options;
@@ -138,6 +139,23 @@ public sealed class ChatNotifier : IChatNotifier
             Title = alert.Title,
             Body = alert.Body,
             ActionsJson = ChatActions.Serialize(alert.Buttons),
+        };
+        return this.EnqueueAsync(row, ct);
+    }
+
+    /// <inheritdoc/>
+    public Task<bool> EnqueueQuestionsAutoAnsweredAsync(QuestionsAutoAnsweredAlert alert, CancellationToken ct)
+    {
+        var row = new ChatNotificationRow
+        {
+            Kind = KindQuestionsAutoAnswered,
+            ProductId = alert.ProductId,
+            WorkItemId = alert.WorkItemId,
+            SpawnId = alert.SpawnId,
+            DedupeKey = $"auto-answer:{alert.WorkItemId}:{StableHash(alert.AnswerKey)}",
+            Title = alert.Title,
+            Body = alert.Body,
+            ActionsJson = ChatActions.Serialize(null),
         };
         return this.EnqueueAsync(row, ct);
     }

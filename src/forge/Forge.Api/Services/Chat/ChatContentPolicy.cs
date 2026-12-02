@@ -25,9 +25,12 @@ public sealed class ChatContentPolicy(IOptions<ChatPluginOptions> options)
         {
             "open-questions" => "Forge · Open questions", "workstream-stalled" => "Forge · Workstream needs attention",
             "queue-strain" => "Forge · Queue pressure", "human-interaction" => "Forge · Host action needed",
-            "setup" => "Forge · Chat enabled", ChatEventCatalog.SpawnHalted => "Forge · Story halted", _ => "Forge notification",
+            "setup" => "Forge · Chat enabled", ChatEventCatalog.SpawnHalted => "Forge · Story halted",
+            ChatEventCatalog.QuestionsAutoAnswered => "Forge · Questions auto-answered", _ => "Forge notification",
         };
-        var body = part.ControlsRetired ? "This request is closed. Open Forge for the current status." : "Open Forge to review the current status.";
+        var informational = ChatEventCatalog.Informational(row.Kind);
+        var body = informational ? "Nobody answered in time, so Forge picked the default option and the work continues. Open Forge to review or change the answer."
+            : part.ControlsRetired ? "This request is closed. Open Forge for the current status." : "Open Forge to review the current status.";
         var payload = ChatPayloadConverter.Read(row);
         if (row.Kind == "setup" && !part.ControlsRetired) body = !string.IsNullOrEmpty(payload?.Body) && payload.Body != "Chat is enabled for this parent and every current and future child."
             ? payload.Body
@@ -53,6 +56,10 @@ public sealed class ChatContentPolicy(IOptions<ChatPluginOptions> options)
                 ? $"\n\n★ Recommended: {choices[rec]}" : "";
             body = questionText + recommended + "\n\n" + body;
         }
+        // The questions and the options Forge picked (redacted at enqueue) lead a notice where content
+        // is allowed. A notice has no controls, so retiring it never hides what was picked.
+        if (informational && this.AllowsQuestions(row.ScopeKind == "host" ? null : row.ProductId, subscriptionMode)
+            && payload?.Body is { Length: > 0 } picked && picked != row.Body) body = picked + "\n\n" + body;
         // A halted story's reason (redacted at enqueue) leads the message where content is allowed.
         if (allow && row.Kind == ChatEventCatalog.SpawnHalted && part.ConfirmationActorId is null && payload?.Body is { Length: > 0 } reason
             && reason != row.Body) body = reason + "\n\n" + body;
