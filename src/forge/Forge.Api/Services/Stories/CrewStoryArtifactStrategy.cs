@@ -695,9 +695,36 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// workstream on its next iteration. A catalog failure is logged and the
     /// prompt goes on without catalog rules; it never fails the iteration.
     /// </summary>
-    internal static async Task<string> BuildDecisionPinsBlockAsync(IServiceScopeFactory scopeFactory, string workItemId, CancellationToken ct, ILogger? logger = null)
+    /// <param name="scopeFactory">Scope factory for the product and control DBs.</param>
+    /// <param name="workItemId">Work item the prompt is for.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <param name="logger">Logger for lookup failures.</param>
+    /// <param name="planReferenceText">
+    /// The stage's brief. When set, answers to the story's plan-doc questions
+    /// that the brief names are added after the pins
+    /// (<see cref="BuildPlanQuestionAnswersBlockAsync"/>).
+    /// </param>
+    internal static async Task<string> BuildDecisionPinsBlockAsync(IServiceScopeFactory scopeFactory, string workItemId, CancellationToken ct, ILogger? logger = null, string? planReferenceText = null)
     {
         var pins = await BuildSpawnPinsBlockAsync(scopeFactory, workItemId, ct);
+        if (!string.IsNullOrEmpty(planReferenceText))
+        {
+            try
+            {
+                var planAnswers = await BuildPlanQuestionAnswersBlockAsync(scopeFactory, workItemId, planReferenceText, ct);
+                if (planAnswers.Length > 0)
+                {
+                    pins = pins.Length == 0 ? planAnswers : pins + Environment.NewLine + planAnswers;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger?.LogWarning(ex,
+                    "Plan-question answers could not be loaded for {WorkItemId}; this iteration's prompt has the pins only.",
+                    workItemId);
+            }
+        }
+
         var rules = string.Empty;
         if (!string.IsNullOrEmpty(workItemId) && !workItemId.StartsWith("plan-doc:", StringComparison.Ordinal))
         {
@@ -718,6 +745,81 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
 
         if (pins.Length == 0) return rules;
         return rules.Length == 0 ? pins : pins + Environment.NewLine + rules;
+    }
+
+    /// <summary>
+    /// The operator's answers to the story's plan-doc questions that a stage's
+    /// brief names, rendered as a binding block; empty when there are none.
+    /// <para>
+    /// A plan doc raises questions while it is written (work item
+    /// <c>plan-doc:{spawnId}:{file}</c>), and its stages may say "blocked until
+    /// the operator answers X". An answer given after that doc merged is stored
+    /// on the finished plan-doc work item, and the stage's own answers block
+    /// only reads the stage's work item, so the stage never saw it.
+    /// harness:DSH-VET-BASE Stage 3.4 (2026-12-02): answered at 23:38, the stage
+    /// still treated itself as blocked, wrote notes only, passed at 96 with no
+    /// diff and stalled with nothing to deliver.
+    /// </para>
+    /// <para>
+    /// Only questions whose id the brief names are included: an answer the
+    /// planner received while writing was folded into the docs then, and the
+    /// ones a stage waits on are the ones its text names. Latest answer per id
+    /// across the story's plan docs.
+    /// </para>
+    /// </summary>
+    /// <param name="scopeFactory">Scope factory for the product DB.</param>
+    /// <param name="workItemId">The stage's workstream id; plan-doc work items get nothing.</param>
+    /// <param name="referenceText">The stage's brief, searched for question ids.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The rendered block, or empty.</returns>
+    internal static async Task<string> BuildPlanQuestionAnswersBlockAsync(
+        IServiceScopeFactory scopeFactory, string workItemId, string referenceText, CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(workItemId)
+            || string.IsNullOrEmpty(referenceText)
+            || workItemId.StartsWith("plan-doc:", StringComparison.Ordinal))
+        {
+            return string.Empty;
+        }
+
+        using var scope = scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        var spawnId = await db.Workstreams.AsNoTracking()
+            .Where(w => w.Id == workItemId)
+            .Select(w => w.StorySpawnId)
+            .FirstOrDefaultAsync(ct);
+        if (string.IsNullOrEmpty(spawnId)) return string.Empty;
+
+        var prefix = $"plan-doc:{spawnId}:";
+        var rows = await db.DeliverableQuestions.AsNoTracking()
+            .Where(q => q.WorkItemId.StartsWith(prefix) && q.Answer != null && q.Answer != string.Empty)
+            .ToListAsync(ct);
+        var named = rows
+            .Where(q => !string.IsNullOrWhiteSpace(q.ExternalId)
+                && System.Text.RegularExpressions.Regex.IsMatch(
+                    referenceText,
+                    @"(?<![A-Za-z0-9_-])" + System.Text.RegularExpressions.Regex.Escape(q.ExternalId) + @"(?![A-Za-z0-9_-])"))
+            .GroupBy(q => q.ExternalId, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.OrderByDescending(q => q.Id).First())
+            .OrderBy(q => q.ExternalId, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (named.Count == 0) return string.Empty;
+
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine("## Operator answers to the plan's questions (binding)");
+        sb.AppendLine();
+        sb.AppendLine("The plan raised these questions and the operator has answered them.");
+        sb.AppendLine("Where the brief says a step waits for one of these answers, it has");
+        sb.AppendLine("arrived: apply the answer instead of treating the step as blocked.");
+        foreach (var q in named)
+        {
+            var doc = q.WorkItemId.Substring(prefix.Length);
+            sb.AppendLine();
+            sb.AppendLine($"- **{q.ExternalId}** (raised in {doc}): {q.Text}");
+            sb.AppendLine($"  → {q.Answer}");
+        }
+
+        return sb.ToString();
     }
 
     private static async Task<string> BuildSpawnPinsBlockAsync(IServiceScopeFactory scopeFactory, string workItemId, CancellationToken ct)
@@ -896,7 +998,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// demanding work the operator had deferred. Read fresh each iteration.
     /// A lookup failure is logged and the block keeps the rule alone.
     /// </summary>
-    internal static async Task<string> BuildEvaluatorOperatorContextBlockAsync(IServiceScopeFactory scopeFactory, string workItemId, CancellationToken ct, ILogger? logger = null)
+    internal static async Task<string> BuildEvaluatorOperatorContextBlockAsync(IServiceScopeFactory scopeFactory, string workItemId, CancellationToken ct, ILogger? logger = null, string? planReferenceText = null)
     {
         const string Separator = "────────────────────────────────────────────────────────────";
         var sb = new System.Text.StringBuilder();
@@ -904,7 +1006,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         {
             try
             {
-                var pins = await BuildDecisionPinsBlockAsync(scopeFactory, workItemId, ct, logger);
+                var pins = await BuildDecisionPinsBlockAsync(scopeFactory, workItemId, ct, logger, planReferenceText);
                 using var scope = scopeFactory.CreateScope();
                 var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
                 var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
@@ -7924,6 +8026,9 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         var postPassRecoveryAttempts = 0;
         const int MaxRecoveryAttempts = 3;
         var isImplPhase = phaseTag.StartsWith("impl:", StringComparison.Ordinal);
+        // The stage's brief, searched for plan-question ids whose answers the
+        // stage must see (BuildPlanQuestionAnswersBlockAsync).
+        var planReferenceText = generatorPrompt + "\n" + evaluatorPrompt;
 
         async Task<GeneratorRunOutput> GeneratorDelegate(int iter, string evalNotes, CancellationToken iterCt)
         {
@@ -7973,7 +8078,9 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             // generator turn. Cheap query -- one row read + JSON parse.
             // Filtered to pins scoped to this work item (workItemId match)
             // OR globally-scoped pins (workItemId == null).
-            var decisionPinsBlock = await BuildDecisionPinsBlockAsync(this.scopeFactory, workItemId, iterCt, this.logger);
+            // The stage brief also names plan questions it waits on; their
+            // answers ride along with the pins.
+            var decisionPinsBlock = await BuildDecisionPinsBlockAsync(this.scopeFactory, workItemId, iterCt, this.logger, planReferenceText);
 
             // Phase 55 (docs/forge/sloppy_guard.md Phase A) -- read the
             // agent's own working notes from the prior iteration. Each
@@ -9482,7 +9589,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
 
             // The evaluator scores against the operator's pins and answers,
             // and defers what only something outside the stage can unblock.
-            iterEvaluatorPrompt = await BuildEvaluatorOperatorContextBlockAsync(this.scopeFactory, workItemId, iterCt, this.logger)
+            iterEvaluatorPrompt = await BuildEvaluatorOperatorContextBlockAsync(this.scopeFactory, workItemId, iterCt, this.logger, planReferenceText)
                 + iterEvaluatorPrompt;
 
             // Phase 92 -- the evaluator must score against the same human
