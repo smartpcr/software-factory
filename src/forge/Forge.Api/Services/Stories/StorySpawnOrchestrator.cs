@@ -6341,7 +6341,9 @@ public sealed class StorySpawnOrchestrator
                 "generator-max-turns" =>
                     "Raise WorkItem.Points (each point adds 30 turns) and Restart.",
                 "generator-timeout" =>
-                    "Raise WorkItem.Points (each point adds 2 min wall-clock) or split the stage, then Restart.",
+                    "Check the transcript for what the turn spent its time on (long build or test runs), "
+                    + "narrow that work with a pin, raise WorkItem.Points (each point adds 2 min wall-clock) "
+                    + "or split the stage, then Restart.",
                 "generator-inactive" =>
                     "Transport silent — check whether a long tool call (e.g. dotnet build) is exceeding "
                     + "Forge:Agents:InactivityTimeout. Raise the option or Restart.",

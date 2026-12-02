@@ -1136,9 +1136,10 @@ public sealed class DeliverableLoop : IDeliverableLoop
             //
             // Transient failures (timeout, inactive transport) use
             // verdict="iterate" so the loop auto-retries with a fresh
-            // budget on the next iter — the sloppy detectors (Phase 61
-            // ConsecutiveScoreZero, Phase 67 NoProgressScoreZero) catch
-            // persistent failures after ≤3 retries.
+            // budget on the next iter. This path `continue`s before the
+            // score-based sloppy detectors run, so they never see these
+            // rows; repeated timeouts are capped here instead
+            // (ScoringConstants.GeneratorTimeoutStallThreshold).
             //
             // Non-transient failures (max-turns cap, CLI crash, provider
             // error, stuck tool) use verdict="stalled" — these need
@@ -1154,15 +1155,36 @@ public sealed class DeliverableLoop : IDeliverableLoop
                 // Transient failures auto-retry; non-transient stall.
                 var isTransient = failKind is GeneratorFailureKinds.Timeout
                     or GeneratorFailureKinds.Inactive;
-                var failVerdict = isTransient ? "iterate" : "stalled";
 
-                var failNote = $"GENERATOR FAILED ({failKind}): {gen.FailureReason}\n\n"
+                // A timeout repeated turn after turn is not transient: the
+                // turn's own work does not fit the budget, and every retry
+                // pays for another full turn that hits the same wall.
+                var consecutiveTimeouts = failKind == GeneratorFailureKinds.Timeout
+                    ? 1 + await CountTrailingTimeoutsAsync(this.db, request.WorkItemId, workItemRow?.PairAttemptCount ?? 1, ct)
+                    : 0;
+                var repeatedTimeout = consecutiveTimeouts >= ScoringConstants.GeneratorTimeoutStallThreshold;
+                if (repeatedTimeout)
+                {
+                    isTransient = false;
+                }
+
+                var failVerdict = isTransient ? "iterate" : "stalled";
+                var failReason = repeatedTimeout
+                    ? $"{consecutiveTimeouts} generator turns in a row exceeded the wall-clock budget (latest: {gen.FailureReason})"
+                    : gen.FailureReason;
+
+                var failNote = $"GENERATOR FAILED ({failKind}): {failReason}\n\n"
                     + "The evaluator was skipped to avoid burning tokens against a "
                     + "known-broken generator output. "
                     + (isTransient
                         ? "Auto-retrying on next iteration (transient failure)."
                         : failKind switch
                         {
+                            GeneratorFailureKinds.Timeout =>
+                                "Stalled instead of retrying: another turn would hit the same wall. "
+                                + "Check the transcript for what the turn spent its time on (long build "
+                                + "or test runs, waits on background commands), narrow that work with a "
+                                + "pin, raise WorkItem.Points or split the stage, then Restart.",
                             GeneratorFailureKinds.ModelUnavailable =>
                                 "The crew/agent is pinned to a model the Copilot backend will not serve "
                                 + "(retired or not in the live catalog). Repoint crew.Model / "
@@ -1196,7 +1218,7 @@ public sealed class DeliverableLoop : IDeliverableLoop
                     GenCostUsd = gen.CostUsd,
                     EvalCostUsd = 0m,
                     FailureKind = failKind,
-                    FailureReason = gen.FailureReason,
+                    FailureReason = failReason,
                     CreatedAt = DateTimeOffset.UtcNow,
                 };
                 this.db.Deliverables.Add(failRow);
@@ -1224,6 +1246,7 @@ public sealed class DeliverableLoop : IDeliverableLoop
                     genOutputTokens = gen.OutputTokens,
                     totalCostUsd = totalCost,
                     autoRetry = isTransient,
+                    consecutiveTimeouts,
                 }, ct);
 
                 if (!isTransient)
@@ -2107,6 +2130,50 @@ public sealed class DeliverableLoop : IDeliverableLoop
             sb.AppendLine($"  → {q.Answer}");
         }
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// Count the work item's most recent deliverable rows, newest first, that
+    /// are generator timeouts in a row for the current pair. Counting stops at
+    /// the first row that is not a timeout, at a row from another pair attempt
+    /// (a reassigned pair starts fresh), and at a stalled row: a stall hands
+    /// the work item to the operator, so the turns after their Restart are a
+    /// new run of attempts. The rows are persisted, so the count carries
+    /// across a Forge restart that resumes the loop.
+    /// </summary>
+    /// <param name="db">Product DB holding the deliverables.</param>
+    /// <param name="workItemId">Work item (workstream) id.</param>
+    /// <param name="pairAttempt">Current pair attempt of the work item.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>Number of trailing timeout rows, excluding the turn being recorded.</returns>
+    internal static async Task<int> CountTrailingTimeoutsAsync(
+        ProductDbContext db,
+        string workItemId,
+        int pairAttempt,
+        CancellationToken ct)
+    {
+        var recent = await db.Deliverables.AsNoTracking()
+            .Where(d => d.WorkItemId == workItemId)
+            .OrderByDescending(d => d.Iter)
+            .ThenByDescending(d => d.Id)
+            .Select(d => new { d.FailureKind, d.Verdict, d.PairAttempt })
+            .Take(ScoringConstants.GeneratorTimeoutStallThreshold + 8)
+            .ToListAsync(ct);
+
+        var count = 0;
+        foreach (var d in recent)
+        {
+            if (d.FailureKind != GeneratorFailureKinds.Timeout
+                || d.Verdict == "stalled"
+                || (d.PairAttempt ?? 1) != pairAttempt)
+            {
+                break;
+            }
+
+            count++;
+        }
+
+        return count;
     }
 
     /// <summary>

@@ -279,6 +279,20 @@ public static class ScoringConstants
     /// </summary>
     public const int SloppyConsecutiveZeroThreshold = 3;
 
+    /// <summary>
+    /// Consecutive generator turns that hit the wall-clock budget
+    /// (<c>generator-timeout</c>) before the loop stops retrying and stalls
+    /// the work item for the operator. A timed-out turn never reaches the
+    /// evaluator, so the score-based sloppy triggers above never see it.
+    /// One timeout can be a slow machine; two in a row means the turn's own
+    /// work (typically long build or test runs) does not fit the budget, and
+    /// a third attempt would hit the same wall.
+    /// <para>harness:DSH-VET-BASE (2026-12-02): four e2e stages each ran a
+    /// 9-10 minute suite two or three times per turn; 9 of 13 iterations
+    /// timed out at 24 minutes and auto-retried for hours with no stall.</para>
+    /// </summary>
+    public const int GeneratorTimeoutStallThreshold = 2;
+
     // ── Phase 90 — flat-score-plateau sloppy trigger ────────────────────
 
     /// <summary>
