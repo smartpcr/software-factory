@@ -19,7 +19,21 @@ interface QuestionItem {
   answeredAt: string | null;
   answerRevision?: string | null;
   answeredBy: string | null;
+  /** True when Forge picked the answer because the operator did not answer in time. */
+  autoAnswered?: boolean;
+  /** When Forge will pick autoAnswerChoice if the question is still unanswered. */
+  autoAnswerAt?: string | null;
+  autoAnswerChoice?: string | null;
   explanation: QuestionExplanation | null;
+}
+
+/** "3:15 PM" for today, else "Dec 2, 3:15 PM". */
+function formatAutoAnswerTime(iso: string): string {
+  const at = new Date(iso);
+  const sameDay = at.toDateString() === new Date().toDateString();
+  return at.toLocaleString(undefined, sameDay
+    ? { hour: 'numeric', minute: '2-digit' }
+    : { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 }
 
 interface Props {
@@ -257,6 +271,11 @@ export function OpenQuestionsWizard({ workItemId, onAnswered, pollMs = 8_000 }: 
                     </button>
                   </div>
                   <div className="oq-wizard__q-text">{q.text}</div>
+                  {q.autoAnswerAt && q.autoAnswerChoice && (
+                    <div className="oq-wizard__q-auto" data-testid="oq-auto-answer-at">
+                      ⏱ If unanswered, Forge picks “{q.autoAnswerChoice}” at {formatAutoAnswerTime(q.autoAnswerAt)} so the work can continue.
+                    </div>
+                  )}
                   {q.kind === 'choice' && q.choices.length > 0 ? (
                     <div className="oq-wizard__q-choices">
                       {q.choices.map((c) => {
@@ -329,6 +348,15 @@ export function OpenQuestionsWizard({ workItemId, onAnswered, pollMs = 8_000 }: 
                     <div className="oq-wizard__q-meta">
                       <span className="oq-wizard__q-id">{q.externalId}</span>
                       <span className="oq-wizard__q-iter">iter {q.iter}</span>
+                      {q.autoAnswered && (
+                        <span
+                          className="oq-wizard__q-auto-tag"
+                          data-testid="oq-auto-answered-tag"
+                          title="Nobody answered in time, so Forge picked this default option. Edit it to change the answer."
+                        >
+                          ⏱ auto-answered
+                        </span>
+                      )}
                       <button
                         type="button"
                         className="oq-wizard__q-explain"

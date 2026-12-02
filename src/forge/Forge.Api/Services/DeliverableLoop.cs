@@ -2128,6 +2128,10 @@ public sealed class DeliverableLoop : IDeliverableLoop
             sb.AppendLine();
             sb.AppendLine($"- **{q.ExternalId}**: {q.Text}");
             sb.AppendLine($"  → {q.Answer}");
+            if (OpenQuestionAutoAnswer.IsAutoAnswered(q.AnsweredBy))
+            {
+                sb.AppendLine("  (Auto-answered: the operator did not answer in time, so Forge picked this default option. Apply it, and say in your notes if it looks wrong for this work.)");
+            }
         }
         return sb.ToString();
     }

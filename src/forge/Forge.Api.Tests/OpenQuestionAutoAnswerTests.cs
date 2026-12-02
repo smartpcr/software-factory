@@ -1,0 +1,283 @@
+// -----------------------------------------------------------------------
+// <copyright file="OpenQuestionAutoAnswerTests.cs" company="Microsoft Corp.">
+//     Copyright (c) Microsoft Corp. All rights reserved.
+// </copyright>
+// -----------------------------------------------------------------------
+
+namespace Forge.Api.Tests;
+
+using System.Text.Json;
+using Forge.Api.Persistence;
+using Forge.Api.Services;
+using Forge.Api.Tests.Infrastructure;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Xunit;
+
+/// <summary>
+/// An open question nobody answers within the timeout (30 minutes) gets its
+/// default option picked by Forge, recorded as <see cref="OpenQuestionAutoAnswer.Actor"/>,
+/// so the workstream continues instead of waiting on the operator.
+/// </summary>
+public sealed class OpenQuestionAutoAnswerTests : IAsyncDisposable
+{
+    private static readonly TimeSpan Timeout = TimeSpan.FromMinutes(30);
+    private static readonly DateTimeOffset Now = new(2026, 12, 2, 12, 0, 0, TimeSpan.Zero);
+    private static readonly string[] Options = { "Use the cache", "Skip the cache", QuestionOptions.BestJudgmentChoice, QuestionOptions.DeferChoice };
+
+    private readonly List<SqliteConnection> openConns = new();
+
+    public async ValueTask DisposeAsync()
+    {
+        foreach (var c in this.openConns) await c.DisposeAsync();
+    }
+
+    [Fact]
+    public void Default_Is_The_Recommendation_Then_Best_Judgment_Then_The_First_Option_Not_Defer()
+    {
+        Assert.Equal(
+            new AutoAnswerPick("Skip the cache", OpenQuestionAutoAnswer.BasisRecommended),
+            OpenQuestionAutoAnswer.PickDefault(new[] { Row("q", Options, Explanation(recommendation: " skip THE cache ")) }));
+        Assert.Equal(
+            new AutoAnswerPick(QuestionOptions.BestJudgmentChoice, OpenQuestionAutoAnswer.BasisBestJudgment),
+            OpenQuestionAutoAnswer.PickDefault(new[] { Row("q", Options, Explanation(recommendation: "Not one of the options")) }));
+        Assert.Equal(
+            new AutoAnswerPick("Use the cache", OpenQuestionAutoAnswer.BasisFirstOption),
+            OpenQuestionAutoAnswer.PickDefault(new[] { Row("q", new[] { QuestionOptions.DeferChoice, "Use the cache" }, null) }));
+        Assert.Equal(
+            new AutoAnswerPick(QuestionOptions.DeferChoice, OpenQuestionAutoAnswer.BasisFirstOption),
+            OpenQuestionAutoAnswer.PickDefault(new[] { Row("q", new[] { QuestionOptions.DeferChoice }, null) }));
+    }
+
+    [Fact]
+    public void Default_Never_Parks_The_Work_And_Needs_An_Option()
+    {
+        // The recommendation parks the workstream, so the next default is used.
+        var parksRecommended = Explanation(recommendation: "Use the cache", parks: new[] { "use the cache" });
+        Assert.Equal(
+            QuestionOptions.BestJudgmentChoice,
+            OpenQuestionAutoAnswer.PickDefault(new[] { Row("q", Options, parksRecommended) })!.Choice);
+
+        Assert.Null(OpenQuestionAutoAnswer.PickDefault(new[] { Row("q", new[] { "Wait for PR #12" }, Explanation(null, new[] { "Wait for PR #12" })) }));
+        Assert.Null(OpenQuestionAutoAnswer.PickDefault(new[] { Row("q", Array.Empty<string>(), null) }));
+        Assert.Null(OpenQuestionAutoAnswer.PickDefault(Array.Empty<DeliverableQuestionRow>()));
+    }
+
+    [Fact]
+    public void Default_Reads_The_Explanation_From_Any_Row_And_Options_From_The_Newest()
+    {
+        var older = Row("q", Options, Explanation(recommendation: "Skip the cache"), iter: 1);
+        var newer = Row("q", Options, null, iter: 2);
+
+        Assert.Equal("Skip the cache", OpenQuestionAutoAnswer.PickDefault(new[] { newer, older })!.Choice);
+    }
+
+    [Fact]
+    public async Task Only_Questions_Waiting_Past_The_Timeout_On_Running_Work_Are_Due()
+    {
+        await using var sp = await this.BuildServicesAsync();
+        using var scope = sp.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+
+        db.Workstreams.AddRange(
+            new WorkstreamRow { Id = "ws-active", Name = "active", Status = "active" },
+            new WorkstreamRow { Id = "ws-complete", Name = "complete", Status = "complete" },
+            new WorkstreamRow { Id = "ws-planning", Name = "planning", Status = "planning" },
+            new WorkstreamRow { Id = "ws-parked", Name = "parked", Status = "stalled", StallReason = "Evaluator terminal verdict 'stalled-questions' at iter 4" },
+            new WorkstreamRow { Id = "ws-stalled-other", Name = "stalled", Status = "stalled", StallReason = "2 generator turns in a row exceeded the wall-clock budget" });
+        db.WorkItems.AddRange(
+            new WorkItemRow { Id = "wi-awaiting", ExecutionStatus = ExecutionStatuses.AwaitingAnswers },
+            new WorkItemRow { Id = "wi-completed", ExecutionStatus = ExecutionStatuses.Completed });
+
+        Add(db, "ws-active", "overdue", Now.AddMinutes(-31), recommendation: "Skip the cache");
+        Add(db, "ws-active", "fresh", Now.AddMinutes(-29));
+        // Re-asked recently, but first asked 45 minutes ago: the wait runs from the first ask.
+        Add(db, "ws-active", "re-asked", Now.AddMinutes(-45), iter: 1);
+        Add(db, "ws-active", "re-asked", Now.AddMinutes(-2), iter: 3);
+        // Answered on an older row; the re-asked row is blank but the question is answered.
+        Add(db, "ws-active", "answered-earlier", Now.AddHours(-2), iter: 1, answer: "Use the cache");
+        Add(db, "ws-active", "answered-earlier", Now.AddHours(-1), iter: 2);
+        Add(db, "ws-active", "parks-only", Now.AddHours(-1), choices: new[] { "Wait for PR #12" }, parks: new[] { "Wait for PR #12" });
+        Add(db, "ws-parked", "parked-q", Now.AddHours(-1));
+        Add(db, "wi-awaiting", "bare-q", Now.AddHours(-1));
+        Add(db, "ws-complete", "old", Now.AddDays(-30));
+        Add(db, "ws-planning", "not-started", Now.AddHours(-1));
+        Add(db, "ws-stalled-other", "timeouts", Now.AddHours(-1));
+        Add(db, "wi-completed", "done", Now.AddHours(-1));
+        Add(db, "plan-doc:spawn-x:architecture.md", "design", Now.AddHours(-1));
+        await db.SaveChangesAsync();
+
+        var due = await OpenQuestionAutoAnswer.FindDueAsync(db, Now, Timeout, default);
+
+        Assert.Equal(
+            new[] { "wi-awaiting/bare-q", "ws-active/overdue", "ws-active/re-asked", "ws-parked/parked-q" },
+            due.Select(d => $"{d.WorkItemId}/{d.ExternalId}").OrderBy(s => s, StringComparer.Ordinal));
+        var overdue = due.Single(d => d.ExternalId == "overdue");
+        Assert.Equal("Skip the cache", overdue.Choice);
+        Assert.Equal(OpenQuestionAutoAnswer.BasisRecommended, overdue.Basis);
+        var reAsked = due.Single(d => d.ExternalId == "re-asked");
+        Assert.Equal(Now.AddMinutes(-45), reAsked.FirstAskedAt);
+        Assert.Equal(
+            await db.DeliverableQuestions.Where(q => q.ExternalId == "re-asked" && q.Iter == 3).Select(q => q.Id).SingleAsync(),
+            reAsked.Revision);
+    }
+
+    [Fact]
+    public async Task Next_Prompt_Says_Which_Answers_Were_Picked_Automatically()
+    {
+        await using var sp = await this.BuildServicesAsync();
+        using var scope = sp.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
+        Add(db, "ws-a", "by-operator", Now, answer: "Use the cache");
+        var auto = Add(db, "ws-a", "by-forge", Now, answer: "Skip the cache");
+        auto.AnsweredBy = OpenQuestionAutoAnswer.Actor;
+        await db.SaveChangesAsync();
+
+        var block = await DeliverableLoop.BuildOperatorAnswersBlockAsync(control, db, "ws-a", default);
+
+        var operatorPart = block[block.IndexOf("**by-operator**", StringComparison.Ordinal)..];
+        var forgePart = block[block.IndexOf("**by-forge**", StringComparison.Ordinal)..block.IndexOf("**by-operator**", StringComparison.Ordinal)];
+        Assert.Contains("→ Skip the cache", forgePart);
+        Assert.Contains("Auto-answered", forgePart);
+        Assert.DoesNotContain("Auto-answered", operatorPart);
+    }
+
+    [Fact]
+    public async Task Reconciler_Answers_Overdue_Questions_Resumes_The_Stage_And_Leaves_The_Rest()
+    {
+        await using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot + migrations */ }
+        await f.SeedProductAsync();
+
+        using (var scope = f.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            db.WorkItems.Add(new WorkItemRow { Id = "ws-auto-parked", RepoId = "repo-p", ExecutionStatus = ExecutionStatuses.AwaitingAnswers });
+            db.Workstreams.AddRange(
+                new WorkstreamRow { Id = "ws-auto-parked", RepoId = "repo-p", Status = "stalled", StallReason = "Evaluator terminal verdict 'stalled-questions' at iter 3" },
+                new WorkstreamRow { Id = "ws-auto-fresh", RepoId = "repo-p", Status = "active" });
+            Add(db, "ws-auto-parked", "cache-mode", Now.AddMinutes(-40), recommendation: "Skip the cache");
+            Add(db, "ws-auto-parked", "naming", Now.AddMinutes(-35));
+            Add(db, "ws-auto-fresh", "fresh", Now.AddMinutes(-5));
+            await db.SaveChangesAsync();
+        }
+
+        var reconciler = f.Services.GetRequiredService<OpenQuestionAutoAnswerReconciler>();
+        Assert.Equal(2, await reconciler.RunOnceAsync(Now, default));
+        Assert.Equal(0, await reconciler.RunOnceAsync(Now, default)); // nothing left to answer
+
+        using (var scope = f.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            var parked = await db.DeliverableQuestions.AsNoTracking().Where(q => q.WorkItemId == "ws-auto-parked").ToListAsync();
+            Assert.Equal("Skip the cache", parked.Single(q => q.ExternalId == "cache-mode").Answer);
+            Assert.Equal(QuestionOptions.BestJudgmentChoice, parked.Single(q => q.ExternalId == "naming").Answer);
+            Assert.All(parked, q => Assert.Equal(OpenQuestionAutoAnswer.Actor, q.AnsweredBy));
+
+            var ws = await db.Workstreams.AsNoTracking().SingleAsync(w => w.Id == "ws-auto-parked");
+            Assert.Equal("active", ws.Status);
+            Assert.Null(ws.StallReason);
+            Assert.Equal(ExecutionStatuses.Queued, (await db.WorkItems.AsNoTracking().SingleAsync(w => w.Id == "ws-auto-parked")).ExecutionStatus);
+            Assert.Equal(2, await db.ChatActionReceipts.CountAsync(r => r.TargetId == "ws-auto-parked" && r.Action == OpenQuestionAutoAnswer.ReceiptAction));
+
+            Assert.Null((await db.DeliverableQuestions.AsNoTracking().SingleAsync(q => q.WorkItemId == "ws-auto-fresh")).Answer);
+        }
+    }
+
+    [Fact]
+    public async Task Auto_Answer_Never_Overwrites_An_Operator_Answer()
+    {
+        await using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot + migrations */ }
+        await f.SeedProductAsync();
+
+        long revision;
+        using (var scope = f.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            db.Workstreams.Add(new WorkstreamRow { Id = "ws-auto-race", RepoId = "repo-p", Status = "active" });
+            var q = Add(db, "ws-auto-race", "cache-mode", Now.AddHours(-1), answer: "Use the cache");
+            q.AnsweredBy = "operator";
+            await db.SaveChangesAsync();
+            revision = q.Id;
+        }
+
+        using var productScope = ProductDbContextFactory.PushAsyncLocalSlug("p");
+        OpenQuestionAnswerResult result;
+        using (var scope = f.Services.CreateScope())
+        {
+            var svc = scope.ServiceProvider.GetRequiredService<IOpenQuestionService>();
+            result = await svc.AutoAnswerAsync("ws-auto-race", new[] { new OpenQuestionAnswer("cache-mode", "Skip the cache", revision, EditExisting: true) }, default);
+        }
+
+        Assert.Equal(0, result.AcceptedCount);
+        using (var scope = f.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            var q = await db.DeliverableQuestions.AsNoTracking().SingleAsync(x => x.WorkItemId == "ws-auto-race");
+            Assert.Equal("Use the cache", q.Answer);
+            Assert.Equal("operator", q.AnsweredBy);
+        }
+    }
+
+    private static DeliverableQuestionRow Add(
+        ProductDbContext db, string workItemId, string id, DateTimeOffset createdAt, int iter = 1, string? answer = null,
+        string? recommendation = null, string[]? choices = null, string[]? parks = null)
+    {
+        var row = Row(id, choices ?? Options, Explanation(recommendation, parks), iter);
+        row.WorkItemId = workItemId;
+        row.CreatedAt = createdAt;
+        row.Answer = answer;
+        row.AnsweredAt = answer is null ? null : createdAt;
+        db.DeliverableQuestions.Add(row);
+        return row;
+    }
+
+    private static DeliverableQuestionRow Row(string id, string[] choices, string? explanationJson, int iter = 1) => new()
+    {
+        ExternalId = id,
+        WorkItemId = "ws",
+        Iter = iter,
+        Kind = "choice",
+        Text = "Question " + id,
+        ChoicesJson = JsonSerializer.Serialize(choices),
+        ExplanationJson = explanationJson,
+        CreatedAt = Now,
+    };
+
+    private static string? Explanation(string? recommendation, string[]? parks = null)
+    {
+        if (recommendation is null && parks is null) return null;
+        var explanation = new Dictionary<string, object>();
+        if (recommendation is not null) explanation["recommendation"] = recommendation;
+        if (parks is not null) explanation["parks"] = parks;
+        return JsonSerializer.Serialize(explanation);
+    }
+
+    private async Task<ServiceProvider> BuildServicesAsync()
+    {
+        var conn = new SqliteConnection("DataSource=:memory:");
+        await conn.OpenAsync();
+        this.openConns.Add(conn);
+
+        var services = new ServiceCollection();
+        services.AddDbContext<ControlDbContext>(opt => opt.UseSqlite(conn));
+        services.AddDbContext<ProductDbContext>(opt => opt.UseSqlite(conn));
+        var sp = services.BuildServiceProvider();
+
+        using var scope = sp.CreateScope();
+        await scope.ServiceProvider.GetRequiredService<ControlDbContext>().Database.EnsureCreatedAsync();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        foreach (var stmt in db.Database.GenerateCreateScript().Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var trimmed = stmt.Trim();
+            if (trimmed.Length == 0) continue;
+            try { await db.Database.ExecuteSqlRawAsync(trimmed); }
+            catch { /* tables Control already created */ }
+        }
+
+        return sp;
+    }
+}

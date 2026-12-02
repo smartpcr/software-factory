@@ -84,6 +84,7 @@ public static class TaskExecutionEndpoints
         ControlDbContext control,
         ProductDbContext db,
         IQuestionOptionsSynthesizer questionOptions,
+        Microsoft.Extensions.Options.IOptionsMonitor<OpenQuestionAutoAnswerOptions> autoAnswer,
         CancellationToken ct)
     {
         var rows = await db.DeliverableQuestions.AsNoTracking()
@@ -107,6 +108,19 @@ public static class TaskExecutionEndpoints
             .OrderBy(q => q.Iter).ThenBy(q => q.ExternalId)
             .ToList();
         await BackfillQuestionOptionsAsync(db, latestPerId, rows, questionOptions, ct);
+
+        // When each unanswered question will be answered with its default option
+        // if the operator does not answer first (OpenQuestionAutoAnswerReconciler).
+        var autoOptions = autoAnswer.CurrentValue;
+        var rowsById = rows.GroupBy(q => q.ExternalId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => (IReadOnlyCollection<DeliverableQuestionRow>)g.ToList(), StringComparer.OrdinalIgnoreCase);
+        var autoAnswerLive = autoOptions.Enabled
+            && !id.StartsWith("plan-doc:", StringComparison.Ordinal)
+            && latestPerId.Any(q => string.IsNullOrEmpty(q.Answer))
+            && (await OpenQuestionAutoAnswer.LiveWorkItemIdsAsync(db, new[] { id }, ct)).Count > 0;
+        AutoAnswerPick? AutoPick(DeliverableQuestionRow q) =>
+            autoAnswerLive && string.IsNullOrEmpty(q.Answer) ? OpenQuestionAutoAnswer.PickDefault(rowsById[q.ExternalId]) : null;
+
         var items = latestPerId.Select(q => new
         {
             id = q.Id,
@@ -121,6 +135,9 @@ public static class TaskExecutionEndpoints
             answeredAt = q.AnsweredAt,
             answerRevision = q.AnsweredAt == null ? null : q.AnsweredAt.Value.ToString("O"),
             answeredBy = q.AnsweredBy,
+            autoAnswered = OpenQuestionAutoAnswer.IsAutoAnswered(q.AnsweredBy),
+            autoAnswerAt = AutoPick(q) is null ? (DateTimeOffset?)null : OpenQuestionAutoAnswer.FirstAskedAt(rowsById[q.ExternalId]) + autoOptions.Timeout,
+            autoAnswerChoice = AutoPick(q)?.Choice,
             // Parsed operator-facing rationale (terms / per-choice logic /
             // recommendation) — null until agent-authored or generated.
             explanation = string.IsNullOrEmpty(q.ExplanationJson)

@@ -3474,6 +3474,11 @@ export const forgeApi = {
       answeredAt: string | null;
       answerRevision?: string | null;
       answeredBy: string | null;
+      /** True when Forge picked the answer because the operator did not answer in time. */
+      autoAnswered?: boolean;
+      /** When Forge will pick autoAnswerChoice if the question is still unanswered; null when it will not. */
+      autoAnswerAt?: string | null;
+      autoAnswerChoice?: string | null;
       /** Operator-facing rationale (terms / per-choice logic / recommendation);
        *  null until agent-authored or generated via explainQuestion. */
       explanation: QuestionExplanation | null;

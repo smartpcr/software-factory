@@ -555,6 +555,13 @@ builder.Services.Configure<Forge.Api.Services.SloppyReassignmentOptions>(
     builder.Configuration.GetSection(Forge.Api.Services.SloppyReassignmentOptions.SectionName));
 builder.Services.AddSingleton<Forge.Api.Services.SloppyReassignmentReconciler>();
 if (enableBackground) builder.Services.AddHostedService(sp => sp.GetRequiredService<Forge.Api.Services.SloppyReassignmentReconciler>());
+// Open questions on running work that the operator leaves unanswered for
+// Forge:Questions:AutoAnswer:Timeout (30 min) get their default option
+// picked automatically (AnsweredBy = forge:auto-answer) so the work carries on.
+builder.Services.Configure<Forge.Api.Services.OpenQuestionAutoAnswerOptions>(
+    builder.Configuration.GetSection(Forge.Api.Services.OpenQuestionAutoAnswerOptions.SectionName));
+builder.Services.AddSingleton<Forge.Api.Services.OpenQuestionAutoAnswerReconciler>();
+if (enableBackground) builder.Services.AddHostedService(sp => sp.GetRequiredService<Forge.Api.Services.OpenQuestionAutoAnswerReconciler>());
 // 2026-05-15 — auto-recovery sweep for workstreams wrongly demoted from
 // `complete`/`merging` to `stalled` by a stale sloppy-reassignment tick.
 // Root cause fixed in SloppyReassignmentReconciler.MarkTerminalFailedAsync;

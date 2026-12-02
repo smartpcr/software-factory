@@ -3153,6 +3153,18 @@
   letter-spacing: 0.12em; text-transform: uppercase;
   color: var(--sc-amber);
 }
+/* When Forge will pick the default option for an unanswered question. */
+.swarm-ctrl .oq-wizard__q-auto {
+  margin: 4px 0 6px;
+  font-size: 11px;
+  color: var(--sc-amber);
+}
+/* An answer Forge picked because nobody answered in time. */
+.swarm-ctrl .oq-wizard__q-auto-tag {
+  font-family: var(--sc-font-display); font-size: 8px;
+  letter-spacing: 0.12em; text-transform: uppercase;
+  color: var(--sc-amber);
+}
 
 /* Phase 91 — Explain popup. */
 .swarm-ctrl .oq-explain__overlay {

@@ -41,6 +41,15 @@ public interface IOpenQuestionService
     /// </summary>
     Task<OpenQuestionAnswerResult> DismissAsync(
         string workItemId, IReadOnlyList<string> externalIds, string actor, CancellationToken ct);
+
+    /// <summary>
+    /// Forge's own answer to questions the operator left unanswered past the
+    /// auto-answer timeout (<see cref="OpenQuestionAutoAnswerReconciler"/>). Same
+    /// record and resume path as <see cref="AnswerAsync"/>, recorded as
+    /// <see cref="OpenQuestionAutoAnswer.Actor"/>; it never overwrites an answer.
+    /// </summary>
+    Task<OpenQuestionAnswerResult> AutoAnswerAsync(
+        string workItemId, IReadOnlyList<OpenQuestionAnswer> answers, CancellationToken ct);
 }
 
 /// <summary>An operator answer to a single open question.</summary>
@@ -91,64 +100,86 @@ public sealed class OpenQuestionService : IOpenQuestionService
         string workItemId, IReadOnlyList<OpenQuestionAnswer> answers, string actor, CancellationToken ct)
     {
         var verifiedActor = await this.actionContext.RequireAsync(ForgeCapabilities.QuestionAnswer, new(WorkItemId: workItemId), ct);
-        actor = verifiedActor.UserId;
         await this.chatRuntime.DomainGate.WaitAsync(ct);
         try
         {
             await this.actionContext.RequireAsync("question.answer", new(WorkItemId: workItemId), ct);
-            using var limits = ChatDbBudget.Limit(this.db);
-            var now = DateTimeOffset.UtcNow;
-            var productId = await this.control.Products.Where(p => p.Slug == this.db.ProductSlug).Select(p => p.Id).SingleAsync(ct);
-            var accepted = 0;
-            var newAnswers = 0;
-            var conflict = false;
-            var notAnOption = 0;
-            ChatActionReceiptRow? resume = null;
-            int unanswered;
-            await using (var tx = await this.db.Database.BeginTransactionAsync(ct))
-            {
-                var byExtId = await this.LatestByExternalIdAsync(workItemId, ct);
-                foreach (var answer in answers)
-                {
-                    if (string.IsNullOrEmpty(answer.ExternalId) || string.IsNullOrWhiteSpace(answer.Answer)
-                        || !byExtId.TryGetValue(answer.ExternalId, out var latest)) continue;
-                    if (answer.ExpectedRevision is { } revision && revision != latest.Id) { conflict = true; continue; }
-                    var editing = !string.IsNullOrEmpty(latest.Answer);
-                    if (editing && (!answer.EditExisting || verifiedActor.Source != "browser")) continue;
-                    if (editing && (answer.ExpectedAnswerRevision is null || answer.ExpectedAnswerRevision != latest.AnsweredAt?.ToString("O"))) { conflict = true; continue; }
-                    // Operator rule: answers are picked, never typed. Store the option's own text.
-                    var chosen = answer.Answer == DismissSentinel ? DismissSentinel : MatchOption(latest, answer.Answer!);
-                    if (chosen is null) { notAnOption++; continue; }
-                    var actionKey = editing ? $"question-edit:{workItemId}:{latest.Id}:{answer.ExpectedAnswerRevision}" : $"question:{workItemId}:{latest.Id}";
-                    latest.Answer = chosen; latest.AnsweredAt = now; latest.AnsweredBy = actor;
-                    this.db.ChatActionReceipts.Add(new() { ProductId = productId, ActionKey = ChatEventCatalog.Hash(actionKey),
-                        Action = editing ? "question.edit" : "question.answer", TargetId = workItemId, ExpectedRevision = latest.Id, ActorId = actor,
-                        CreatedAt = now.ToUnixTimeMilliseconds(), TerminalAt = now.ToUnixTimeMilliseconds() });
-                    accepted++;
-                    if (!editing) newAnswers++;
-                }
-                unanswered = byExtId.Values.Count(q => string.IsNullOrEmpty(q.Answer));
-                if (newAnswers > 0 && unanswered == 0)
-                {
-                    resume = new() { ProductId = productId, ActionKey = "resume:" + Guid.NewGuid().ToString("N"), Action = "questions.resume",
-                        TargetId = workItemId, ActorId = actor, State = "executing", Result = "pending", OperationId = Guid.NewGuid().ToString("N"),
-                        OwnerProcessInstanceId = this.chatRuntime.ProcessId, CreatedAt = now.ToUnixTimeMilliseconds() };
-                    this.db.ChatActionReceipts.Add(resume);
-                }
-                await this.db.SaveChangesAsync(ct);
-                await tx.CommitAsync(ct);
-            }
-            var scheduled = false;
-            if (resume is not null)
-            {
-                try { scheduled = await this.TryUnparkAndResumeAsync(workItemId, ct); resume.State = "completed"; resume.Result = scheduled ? "scheduled" : "no-resume-needed"; resume.TerminalAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(); }
-                catch { resume.State = "uncertain"; resume.Result = "resume-outcome-unknown"; }
-                await this.db.SaveChangesAsync(ct);
-            }
-            this.chatRuntime.Signal();
-            return new(unanswered, scheduled, accepted, conflict, notAnOption);
+            return await this.RecordAsync(workItemId, answers, verifiedActor.UserId, canEdit: verifiedActor.Source == "browser", automatic: false, ct);
         }
         finally { this.chatRuntime.DomainGate.Release(); }
+    }
+
+    /// <inheritdoc/>
+    public async Task<OpenQuestionAnswerResult> AutoAnswerAsync(
+        string workItemId, IReadOnlyList<OpenQuestionAnswer> answers, CancellationToken ct)
+    {
+        await this.chatRuntime.DomainGate.WaitAsync(ct);
+        try
+        {
+            var picks = answers.Where(a => a.Answer != DismissSentinel).Select(a => a with { EditExisting = false }).ToArray();
+            return await this.RecordAsync(workItemId, picks, OpenQuestionAutoAnswer.Actor, canEdit: false, automatic: true, ct);
+        }
+        finally { this.chatRuntime.DomainGate.Release(); }
+    }
+
+    /// <summary>
+    /// Store the answers and, once nothing is left unanswered, resume the work.
+    /// Callers hold <see cref="ChatRuntimeState.DomainGate"/> and have checked the actor.
+    /// </summary>
+    private async Task<OpenQuestionAnswerResult> RecordAsync(
+        string workItemId, IReadOnlyList<OpenQuestionAnswer> answers, string actor, bool canEdit, bool automatic, CancellationToken ct)
+    {
+        using var limits = ChatDbBudget.Limit(this.db);
+        var now = DateTimeOffset.UtcNow;
+        var productId = await this.control.Products.Where(p => p.Slug == this.db.ProductSlug).Select(p => p.Id).SingleAsync(ct);
+        var accepted = 0;
+        var newAnswers = 0;
+        var conflict = false;
+        var notAnOption = 0;
+        ChatActionReceiptRow? resume = null;
+        int unanswered;
+        await using (var tx = await this.db.Database.BeginTransactionAsync(ct))
+        {
+            var byExtId = await this.LatestByExternalIdAsync(workItemId, ct);
+            foreach (var answer in answers)
+            {
+                if (string.IsNullOrEmpty(answer.ExternalId) || string.IsNullOrWhiteSpace(answer.Answer)
+                    || !byExtId.TryGetValue(answer.ExternalId, out var latest)) continue;
+                if (answer.ExpectedRevision is { } revision && revision != latest.Id) { conflict = true; continue; }
+                var editing = !string.IsNullOrEmpty(latest.Answer);
+                if (editing && (!answer.EditExisting || !canEdit)) continue;
+                if (editing && (answer.ExpectedAnswerRevision is null || answer.ExpectedAnswerRevision != latest.AnsweredAt?.ToString("O"))) { conflict = true; continue; }
+                // Operator rule: answers are picked, never typed. Store the option's own text.
+                var chosen = answer.Answer == DismissSentinel ? DismissSentinel : MatchOption(latest, answer.Answer!);
+                if (chosen is null) { notAnOption++; continue; }
+                var actionKey = editing ? $"question-edit:{workItemId}:{latest.Id}:{answer.ExpectedAnswerRevision}" : $"question:{workItemId}:{latest.Id}";
+                latest.Answer = chosen; latest.AnsweredAt = now; latest.AnsweredBy = actor;
+                this.db.ChatActionReceipts.Add(new() { ProductId = productId, ActionKey = ChatEventCatalog.Hash(actionKey),
+                    Action = automatic ? OpenQuestionAutoAnswer.ReceiptAction : editing ? "question.edit" : "question.answer", TargetId = workItemId, ExpectedRevision = latest.Id, ActorId = actor,
+                    CreatedAt = now.ToUnixTimeMilliseconds(), TerminalAt = now.ToUnixTimeMilliseconds() });
+                accepted++;
+                if (!editing) newAnswers++;
+            }
+            unanswered = byExtId.Values.Count(q => string.IsNullOrEmpty(q.Answer));
+            if (newAnswers > 0 && unanswered == 0)
+            {
+                resume = new() { ProductId = productId, ActionKey = "resume:" + Guid.NewGuid().ToString("N"), Action = "questions.resume",
+                    TargetId = workItemId, ActorId = actor, State = "executing", Result = "pending", OperationId = Guid.NewGuid().ToString("N"),
+                    OwnerProcessInstanceId = this.chatRuntime.ProcessId, CreatedAt = now.ToUnixTimeMilliseconds() };
+                this.db.ChatActionReceipts.Add(resume);
+            }
+            await this.db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
+        }
+        var scheduled = false;
+        if (resume is not null)
+        {
+            try { scheduled = await this.TryUnparkAndResumeAsync(workItemId, ct); resume.State = "completed"; resume.Result = scheduled ? "scheduled" : "no-resume-needed"; resume.TerminalAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(); }
+            catch { resume.State = "uncertain"; resume.Result = "resume-outcome-unknown"; }
+            await this.db.SaveChangesAsync(ct);
+        }
+        this.chatRuntime.Signal();
+        return new(unanswered, scheduled, accepted, conflict, notAnOption);
     }
 
     /// <summary>The question's option equal to <paramref name="answer"/> (trimmed, case-insensitive), or null.</summary>

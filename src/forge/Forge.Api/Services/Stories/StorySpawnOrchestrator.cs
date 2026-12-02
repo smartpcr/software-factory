@@ -3594,8 +3594,10 @@ public sealed class StorySpawnOrchestrator
             // gen↔eval loop at iter N+1.
             if (string.Equals(lastDel.Verdict, "stalled-questions", StringComparison.Ordinal))
             {
-                var hasUnanswered = await db2.DeliverableQuestions.AsNoTracking()
-                    .AnyAsync(q => q.WorkItemId == w.Id && q.AnsweredAt == null, ct);
+                // A question id is answered when any of its rows is: agents re-ask every
+                // iteration and an answer lands on the newest row only, so the older
+                // rows stay blank and must not keep the stage parked.
+                var hasUnanswered = await DeliverableLoop.CountUnansweredQuestionsAsync(control2, db2, w.Id, ct) > 0;
                 if (hasUnanswered)
                 {
                     this.logger?.LogInformation(
