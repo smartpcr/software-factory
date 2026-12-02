@@ -3165,6 +3165,99 @@ public sealed class RealStoryGitOps : IStoryGitOps
             baseBranch, branch, mergeCode, Trim(mergeOut, 150), Trim(mergeErr, 150));
     }
 
+    /// <inheritdoc/>
+    public async Task<IterationBaseMerge> MergeBaseAtIterationStartAsync(string worktreePath, string baseBranch, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(baseBranch) || string.IsNullOrEmpty(worktreePath) || !Directory.Exists(worktreePath))
+        {
+            return new IterationBaseMerge(IterationBaseMergeOutcome.UpToDate, null, "no base branch or worktree");
+        }
+
+        var (headCode, headOut, _) = await this.RunGitCaptureAsync(worktreePath, ct, "rev-parse", "--abbrev-ref", "HEAD");
+        var branch = headOut.Trim();
+        if (headCode != 0 || string.IsNullOrEmpty(branch) || branch == "HEAD")
+        {
+            return new IterationBaseMerge(IterationBaseMergeOutcome.SkippedUnpublished, null, "HEAD is not on a branch");
+        }
+
+        var (fetchCode, _, fetchErr) = await this.RunGitCaptureAsync(worktreePath, ct, "fetch", "origin", baseBranch);
+        if (fetchCode != 0)
+        {
+            return new IterationBaseMerge(IterationBaseMergeOutcome.Failed, null, $"fetch origin {baseBranch} failed: {Trim(fetchErr, 200)}");
+        }
+
+        var (baseCode, baseOut, _) = await this.RunGitCaptureAsync(worktreePath, ct, "rev-parse", $"refs/remotes/origin/{baseBranch}");
+        var baseSha = baseCode == 0 ? baseOut.Trim() : null;
+        if (baseSha is null)
+        {
+            return new IterationBaseMerge(IterationBaseMergeOutcome.Failed, null, $"origin/{baseBranch} does not resolve");
+        }
+
+        var (ancestorCode, _, _) = await this.RunGitCaptureAsync(worktreePath, ct, "merge-base", "--is-ancestor", baseSha, "HEAD");
+        if (ancestorCode == 0)
+        {
+            return new IterationBaseMerge(IterationBaseMergeOutcome.UpToDate, baseSha, null);
+        }
+
+        // Only a fully published branch is merged: the push below must be a plain
+        // fast-forward, and the per-iteration change count diffs against
+        // origin/{branch}, so a local commit origin lacks would be lost from it.
+        await this.RunGitCaptureAsync(worktreePath, ct, "fetch", "origin", branch);
+        var (originCode, originOut, _) = await this.RunGitCaptureAsync(worktreePath, ct, "rev-parse", "--verify", $"refs/remotes/origin/{branch}");
+        var (localCode, localOut, _) = await this.RunGitCaptureAsync(worktreePath, ct, "rev-parse", "HEAD");
+        if (originCode != 0 || localCode != 0)
+        {
+            return new IterationBaseMerge(IterationBaseMergeOutcome.SkippedUnpublished, baseSha, $"{branch} is not on origin");
+        }
+
+        var preMergeSha = localOut.Trim();
+        if (!string.Equals(originOut.Trim(), preMergeSha, StringComparison.OrdinalIgnoreCase))
+        {
+            return new IterationBaseMerge(IterationBaseMergeOutcome.SkippedUnpublished, baseSha,
+                $"{branch} at {ShortSha(preMergeSha)} differs from origin/{branch} at {ShortSha(originOut.Trim())}");
+        }
+
+        // .forge/ holds Forge's own per-iteration scratch (iter notes, waiting.json),
+        // which may be tracked and edited between iterations; it never blocks the merge.
+        var (statusCode, statusOut, _) = await this.RunGitCaptureAsync(
+            worktreePath, ct, "status", "--porcelain", "--untracked-files=no", "--", ".", ":(exclude).forge");
+        if (statusCode != 0 || !string.IsNullOrWhiteSpace(statusOut))
+        {
+            return new IterationBaseMerge(IterationBaseMergeOutcome.SkippedDirty, baseSha,
+                statusCode != 0 ? "git status failed" : $"uncommitted edits: {Trim(statusOut.Replace('\n', ' '), 200)}");
+        }
+
+        var (mergeCode, mergeOut, mergeErr) = await this.RunGitCaptureAsync(
+            worktreePath, ct,
+            "-c", "user.email=forge-merger@local",
+            "-c", "user.name=Forge",
+            "merge", "--no-edit", $"origin/{baseBranch}");
+        if (mergeCode != 0)
+        {
+            var (_, unmergedOut, _) = await this.RunGitCaptureAsync(worktreePath, ct, "diff", "--name-only", "--diff-filter=U");
+            await this.RunGitCaptureAsync(worktreePath, ct, "merge", "--abort");
+            var conflicted = unmergedOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            return conflicted.Length > 0
+                ? new IterationBaseMerge(IterationBaseMergeOutcome.Conflict, baseSha, $"conflicts in {string.Join(", ", conflicted.Take(10))}")
+                : new IterationBaseMerge(IterationBaseMergeOutcome.Failed, baseSha, $"merge failed: {Trim(mergeErr + " " + mergeOut, 200)}");
+        }
+
+        var (pushCode, _, pushErr) = await this.RunGitCaptureAsync(worktreePath, ct, "push", "origin", branch);
+        if (pushCode != 0)
+        {
+            await this.RunGitCaptureAsync(worktreePath, ct, "reset", "--keep", preMergeSha);
+            return new IterationBaseMerge(IterationBaseMergeOutcome.Failed, baseSha,
+                $"push of the merge failed, branch reset to {ShortSha(preMergeSha)}: {Trim(pushErr, 200)}");
+        }
+
+        this.logger?.LogInformation(
+            "Iteration base merge: merged origin/{Base} ({BaseSha}) into {Branch} and pushed.",
+            baseBranch, ShortSha(baseSha), branch);
+        return new IterationBaseMerge(IterationBaseMergeOutcome.Merged, baseSha, null);
+    }
+
+    private static string ShortSha(string? sha) => string.IsNullOrEmpty(sha) ? "(none)" : sha.Length > 8 ? sha[..8] : sha;
+
     /// <summary>
     /// 2026-05-21 — robustly delete an orphaned worktree directory. Clears
     /// read-only attributes (git pack files + build outputs are frequently

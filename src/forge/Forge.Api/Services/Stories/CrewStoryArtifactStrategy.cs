@@ -4920,6 +4920,9 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     merged,
                 }, ct: refreshCt);
             },
+            // 2026-12-02 — and keep the worktree on the current base between
+            // iterations, not only at pickup and pass time.
+            iterationBaseBranch: repo is null ? null : baseBranch,
             declaredTargets: targets,
             ct: ct);
 
@@ -7449,6 +7452,61 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// (the plan-doc producer) use the bool to avoid mistaking "another run
     /// owns it" for "the agent produced nothing".
     /// </summary>
+    /// <summary>
+    /// Merge the current base into an impl worktree before an iteration's generator
+    /// turn (see <see cref="IStoryGitOps.MergeBaseAtIterationStartAsync"/>), record the
+    /// outcome as a <c>task.iteration.base-merge</c> event, and return a note for the
+    /// generator prompt when the base came in or conflicts, or null when there is
+    /// nothing to say. Best-effort: a git failure is logged and reported, never thrown,
+    /// so the iteration runs on the tree it already had.
+    /// </summary>
+    internal async Task<string?> MergeBaseAtIterationStartAsync(
+        string workItemId, string workspace, string baseBranch, int iter, string? agentId, string? crewId, CancellationToken ct)
+    {
+        IterationBaseMerge result;
+        try
+        {
+            result = await this.git.MergeBaseAtIterationStartAsync(workspace, baseBranch, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            this.logger?.LogWarning(ex,
+                "Iteration base merge threw for wi={Wi} iter={Iter}; the iteration runs on the current tree.",
+                workItemId, iter);
+            result = new IterationBaseMerge(IterationBaseMergeOutcome.Failed, null, ex.Message);
+        }
+
+        if (result.Outcome != IterationBaseMergeOutcome.UpToDate)
+        {
+            await this.taskChannel.EmitAsync(workItemId, "task.iteration.base-merge", new
+            {
+                iter,
+                baseBranch,
+                outcome = result.Outcome.ToString(),
+                baseSha = result.BaseSha,
+                detail = result.Detail,
+            }, agentId: agentId, crewId: crewId, ct: ct);
+        }
+
+        var shortBase = result.BaseSha is { Length: > 8 } sha ? sha[..8] : result.BaseSha;
+        return result.Outcome switch
+        {
+            IterationBaseMergeOutcome.Merged =>
+                $"BASE UPDATE: before this iteration Forge merged the current origin/{baseBranch} ({shortBase}) "
+                + "into this branch and pushed the merge. Changes that landed on the base since the last iteration "
+                + "are now in the worktree; re-run the checks your acceptance depends on against this tree.",
+            IterationBaseMergeOutcome.Conflict =>
+                $"BASE UPDATE: the current origin/{baseBranch} ({shortBase}) conflicts with this branch ({result.Detail}), "
+                + "so Forge left the branch unchanged. Do not merge or rebase yourself; Forge resolves base "
+                + "conflicts when it merges the PR.",
+            _ => null,
+        };
+    }
+
     private async Task<bool> RunGenEvalLoopAsync(
         string team,
         string workItemId,
@@ -7566,6 +7624,15 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // origin/{branch} is a no-op data-wise. Null (plan-doc / qa /
         // review-fix callers) = no base refresh.
         Func<int, CancellationToken, Task>? refreshBaseBeforePostPassGate = null,
+        // 2026-12-02 — base branch merged into the worktree at the start of every
+        // impl iteration after the first (see IStoryGitOps.MergeBaseAtIterationStartAsync).
+        // Without it a drive works against the base as it was when the branch was cut,
+        // and an evaluator that requires acceptance on current main holds the score
+        // forever: the engineer may not rebase or merge, and the pass-time refresh above
+        // only runs once the evaluator has already passed. Observed 2026-12-01 on
+        // harness:DSH-VET-BASE, four stages held at 89 for hours on "rebase onto main".
+        // Null (plan-doc / qa / review-fix callers) = no per-iteration merge.
+        string? iterationBaseBranch = null,
         // #2 — the workstream's DECLARED target files (the engineer impl path's
         // `targets` list from ExtractTargetPaths + architect fallback). Drives the
         // off-task wandering guard: when the agent's per-iter diff is overwhelmingly
@@ -7865,6 +7932,10 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 throw new ParkedByAnswerException(park.ExternalId, park.Answer!.Trim());
             }
 
+            var baseMergeNote = isImplPhase && iter > 1 && !string.IsNullOrWhiteSpace(iterationBaseBranch)
+                ? await this.MergeBaseAtIterationStartAsync(workItemId, workspace, iterationBaseBranch!, iter, genAgentId, crew.Id, iterCt)
+                : null;
+
             // Phase 49 follow-up -- assemble the iter prompt from up to
             // THREE layered sections so the generator sees the most
             // actionable feedback first:
@@ -7905,7 +7976,8 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             var priorNotesBlock = await ReadPriorIterNotesAsync(workspace, iterCt);
             var hasPriorNotes = !string.IsNullOrEmpty(priorNotesBlock);
 
-            if (string.IsNullOrEmpty(decisionPinsBlock) && !hasPriorNotes && !hasGateFeedback && !hasEvalFeedback)
+            if (string.IsNullOrEmpty(decisionPinsBlock) && !hasPriorNotes && !hasGateFeedback && !hasEvalFeedback
+                && string.IsNullOrEmpty(baseMergeNote))
             {
                 iterPrompt = generatorPrompt;
             }
@@ -7920,6 +7992,11 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 {
                     sb.AppendLine(decisionPinsBlock);
                     sb.AppendLine("────────────────────────────────────────────────────────────");
+                    sb.AppendLine();
+                }
+                if (!string.IsNullOrEmpty(baseMergeNote))
+                {
+                    sb.AppendLine(baseMergeNote);
                     sb.AppendLine();
                 }
                 if (hasPriorNotes)

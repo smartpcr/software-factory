@@ -121,6 +121,25 @@ public interface IStoryGitOps
     Task<bool> MergeUpstreamIntoBranchAsync(RepoRow? repo, string branch, string upstreamBranch, bool force = true, CancellationToken ct = default);
 
     /// <summary>
+    /// Bring an impl worktree up to the current <c>origin/{baseBranch}</c> at the start
+    /// of a gen/eval iteration, so the engineer and the evaluator work against what the
+    /// PR will merge into rather than the base as it was when the branch was cut. Without
+    /// it an evaluator that requires acceptance on current main can never be satisfied:
+    /// the engineer may not rebase or merge, and Forge otherwise merges the base only
+    /// when it creates the worktree or after a pass.
+    /// <para>
+    /// Never destructive. It merges only when the tracked tree is clean (outside
+    /// <c>.forge/</c>) and every local commit is already on <c>origin/{branch}</c>;
+    /// otherwise it reports why it skipped. A conflicting merge is aborted (no
+    /// <c>-X ours</c>) and left for the delivery-time resolver. A merge commit is pushed
+    /// at once so the per-iteration change count, which diffs against
+    /// <c>origin/{branch}</c>, does not count the base's files as the engineer's; if that
+    /// push fails the branch is reset to its pre-merge commit.
+    /// </para>
+    /// </summary>
+    Task<IterationBaseMerge> MergeBaseAtIterationStartAsync(string worktreePath, string baseBranch, CancellationToken ct = default);
+
+    /// <summary>
     /// Returns <c>true</c> when <paramref name="branch"/> carries any file diff
     /// on top of <paramref name="baseBranch"/> (three-dot, from the merge-base
     /// to the branch tip). The qa-e2e / impl drivers call this after committing
@@ -562,6 +581,37 @@ public sealed record MergeResult(
 /// so the agent has full context for resolution.
 /// </summary>
 public sealed record ConflictedFile(string Path, string Content);
+
+/// <summary>
+/// Outcome of <see cref="IStoryGitOps.MergeBaseAtIterationStartAsync"/>.
+/// </summary>
+public enum IterationBaseMergeOutcome
+{
+    /// <summary>The base was already contained in the branch; nothing changed.</summary>
+    UpToDate,
+
+    /// <summary>The base was merged in and the merge commit pushed.</summary>
+    Merged,
+
+    /// <summary>Tracked files outside <c>.forge/</c> had uncommitted edits; not touched.</summary>
+    SkippedDirty,
+
+    /// <summary>The branch is not on origin, or has commits origin lacks; not touched.</summary>
+    SkippedUnpublished,
+
+    /// <summary>The merge conflicted and was aborted; the branch is unchanged.</summary>
+    Conflict,
+
+    /// <summary>Fetch, merge or push failed for another reason; the branch is unchanged.</summary>
+    Failed,
+}
+
+/// <summary>
+/// Result of <see cref="IStoryGitOps.MergeBaseAtIterationStartAsync"/>. <see cref="BaseSha"/>
+/// is the <c>origin/{base}</c> commit considered (null when it could not be resolved);
+/// <see cref="Detail"/> says why a merge was skipped or failed.
+/// </summary>
+public sealed record IterationBaseMerge(IterationBaseMergeOutcome Outcome, string? BaseSha, string? Detail);
 
 /// <summary>
 /// Phase 65 — return shape of <see cref="IStoryGitOps.SnapshotBranchHeadAsync"/>.

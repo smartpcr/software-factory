@@ -443,6 +443,13 @@ public sealed class InMemoryStoryGitOps : IStoryGitOps
         return Task.FromResult(true);
     }
 
+    /// <summary>
+    /// In-memory worktrees are plain directories with no git history, so there is
+    /// never a base to merge at iteration start.
+    /// </summary>
+    public Task<IterationBaseMerge> MergeBaseAtIterationStartAsync(string worktreePath, string baseBranch, CancellationToken ct = default)
+        => Task.FromResult(new IterationBaseMerge(IterationBaseMergeOutcome.UpToDate, null, "in-memory worktree"));
+
     private static string Key(RepoRow? repo, string branch) =>
         $"{repo?.Id ?? "_default"}@{branch}";
 
