@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { forgeApi } from '@/api/forgeApi';
 import {
   useTaskLiveStore,
   __setRefetchSnapshotImplForTest,
@@ -374,5 +375,162 @@ describe('useTaskLiveStore iter-boundary snapshot refresh', () => {
     } finally {
       restore();
     }
+  });
+});
+
+// 2026-12-01 — DSH-M3 2.11's Conversation tab stayed empty after events had
+// been recorded. The entry was cached from a view before the workstream
+// started; the pane then detached (refCount 0, SignalR group left), missed
+// every event, and on remount ensureLoaded returned early on the cached
+// snapshot. Only a page reload showed the conversation.
+describe('useTaskLiveStore ensureLoaded on remount', () => {
+  const wi = 'ws-remount';
+  const evt = (id: number): TaskTranscriptEvent => ({
+    id, workItemId: wi, kind: 'task.agent.message', agentId: null, crewId: null,
+    payload: { text: `event ${id}` }, at: '2026-12-01T20:00:00Z',
+  });
+  const snapshotWith = (recentTranscript: TaskTranscriptEvent[]): TaskExecutionSnapshot => ({
+    workItemId: wi,
+    currentIteration: recentTranscript.length > 0 ? 1 : 0,
+    currentScore: null,
+    currentVerdict: null,
+    generatorCostUsd: 0,
+    evaluatorCostUsd: 0,
+    totalCostUsd: 0,
+    generatorInputTokens: 0,
+    generatorOutputTokens: 0,
+    evaluatorInputTokens: 0,
+    evaluatorOutputTokens: 0,
+    deliverables: [],
+    recentTranscript,
+    worktree: null,
+    executionStatus: recentTranscript.length > 0 ? 'live' : 'idle',
+    transcriptTotalCount: recentTranscript.length,
+  });
+  const seed = (refCount: number) => {
+    useTaskLiveStore.setState({
+      entries: {
+        [wi]: {
+          snapshot: snapshotWith([]),
+          transcript: [],
+          worktree: null,
+          loading: false,
+          lastEventId: 0,
+          refCount,
+          transcriptTotalCount: 0,
+          loadingOlder: false,
+        },
+      },
+    });
+  };
+
+  beforeEach(() => {
+    useTaskLiveStore.setState({ entries: {} });
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('refetches a cached snapshot when no viewer is attached', async () => {
+    seed(0);
+    const fetchSpy = vi.spyOn(forgeApi, 'getWorkItemExecution')
+      .mockResolvedValue(snapshotWith([evt(1), evt(2)]));
+
+    await useTaskLiveStore.getState().ensureLoaded(wi);
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const entry = useTaskLiveStore.getState().entries[wi];
+    expect(entry.transcript.map((e) => e.id)).toEqual([1, 2]);
+    expect(entry.transcriptTotalCount).toBe(2);
+    expect(entry.snapshot?.executionStatus).toBe('live');
+    expect(entry.loading).toBe(false);
+  });
+
+  it('reuses the cached snapshot while another viewer keeps it live', async () => {
+    seed(1);
+    const fetchSpy = vi.spyOn(forgeApi, 'getWorkItemExecution')
+      .mockResolvedValue(snapshotWith([evt(1)]));
+
+    await useTaskLiveStore.getState().ensureLoaded(wi);
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(useTaskLiveStore.getState().entries[wi].transcript).toEqual([]);
+  });
+
+  it('keeps the stale content on screen while the refetch is in flight', async () => {
+    useTaskLiveStore.setState({
+      entries: {
+        [wi]: {
+          snapshot: snapshotWith([evt(1)]), transcript: [evt(1)], worktree: null, loading: false,
+          lastEventId: 1, refCount: 0, transcriptTotalCount: 1, loadingOlder: false,
+        },
+      },
+    });
+    let resolve!: (s: TaskExecutionSnapshot) => void;
+    vi.spyOn(forgeApi, 'getWorkItemExecution')
+      .mockReturnValue(new Promise<TaskExecutionSnapshot>((r) => { resolve = r; }));
+
+    const pending = useTaskLiveStore.getState().ensureLoaded(wi);
+    const during = useTaskLiveStore.getState().entries[wi];
+    expect(during.loading).toBe(true);
+    expect(during.transcript.map((e) => e.id)).toEqual([1]);
+
+    resolve(snapshotWith([evt(1), evt(2)]));
+    await pending;
+    expect(useTaskLiveStore.getState().entries[wi].transcript.map((e) => e.id)).toEqual([1, 2]);
+  });
+
+  it('keeps live events pushed while the refetch was in flight', async () => {
+    seed(0);
+    let resolve!: (s: TaskExecutionSnapshot) => void;
+    vi.spyOn(forgeApi, 'getWorkItemExecution')
+      .mockReturnValue(new Promise<TaskExecutionSnapshot>((r) => { resolve = r; }));
+
+    const pending = useTaskLiveStore.getState().ensureLoaded(wi);
+    // Pushed after Subscribe: one the fetch also returns, one it missed.
+    useTaskLiveStore.getState().appendEvent(wi, evt(2));
+    useTaskLiveStore.getState().appendEvent(wi, evt(3));
+    resolve(snapshotWith([evt(1), evt(2)]));
+    await pending;
+
+    const entry = useTaskLiveStore.getState().entries[wi];
+    expect(entry.transcript.map((e) => e.id)).toEqual([1, 2, 3]);
+    expect(entry.transcriptTotalCount).toBe(3);
+  });
+
+  it('does not start a second fetch while one is in flight', async () => {
+    seed(0);
+    let resolve!: (s: TaskExecutionSnapshot) => void;
+    const fetchSpy = vi.spyOn(forgeApi, 'getWorkItemExecution')
+      .mockReturnValue(new Promise<TaskExecutionSnapshot>((r) => { resolve = r; }));
+
+    // StrictMode remount: ensureLoaded, attach, detach, ensureLoaded, attach.
+    const store = useTaskLiveStore.getState();
+    const first = store.ensureLoaded(wi);
+    store.attach(wi);
+    store.detach(wi);
+    const second = store.ensureLoaded(wi);
+    resolve(snapshotWith([evt(1)]));
+    await Promise.all([first, second]);
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(useTaskLiveStore.getState().entries[wi].transcript.map((e) => e.id)).toEqual([1]);
+  });
+
+  it('drops cached events the server no longer returns', async () => {
+    useTaskLiveStore.setState({
+      entries: {
+        [wi]: {
+          snapshot: snapshotWith([evt(7), evt(8)]), transcript: [evt(7), evt(8)], worktree: null, loading: false,
+          lastEventId: 8, refCount: 0, transcriptTotalCount: 2, loadingOlder: false,
+        },
+      },
+    });
+    // The workstream was restarted elsewhere; the server transcript is new.
+    vi.spyOn(forgeApi, 'getWorkItemExecution').mockResolvedValue(snapshotWith([evt(20)]));
+
+    await useTaskLiveStore.getState().ensureLoaded(wi);
+
+    expect(useTaskLiveStore.getState().entries[wi].transcript.map((e) => e.id)).toEqual([20]);
   });
 });

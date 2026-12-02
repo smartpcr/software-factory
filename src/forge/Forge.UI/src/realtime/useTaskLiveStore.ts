@@ -371,21 +371,41 @@ export const useTaskLiveStore = create<TaskLiveStore>((set, get) => ({
 
   ensureLoaded: async (workItemId) => {
     const cur = get().entries[workItemId];
-    if (cur?.snapshot) return; // already hydrated
+    // A cached snapshot is kept current only by the SignalR events of a live
+    // subscription. detach() keeps the entry but leaves the group when the
+    // last viewer goes, so an entry with refCount 0 has missed every event
+    // since then: a pane that remounts on it (selection changed away and
+    // back, card scrolled off and on) showed the stale transcript — empty,
+    // for a workstream first viewed before it started — until a full page
+    // reload. Reuse the cache only while another viewer is still attached;
+    // otherwise refetch. The stale content stays on screen while the
+    // refetch runs, so a remount does not flash an empty pane.
+    if (cur?.snapshot && cur.refCount > 0) return;
+    // One load at a time per work item: StrictMode's double mount and a
+    // parent and child pane mounting together would otherwise each fetch.
+    if (cur?.loading) return;
+    const idsBeforeFetch = new Set((cur?.transcript ?? []).map((e) => e.id));
     set({ entries: { ...get().entries, [workItemId]: cur ? { ...cur, loading: true, error: undefined } : { snapshot: null, transcript: [], worktree: null, loading: true, lastEventId: 0, refCount: 0, transcriptTotalCount: 0, loadingOlder: false } } });
     try {
       const snap: TaskExecutionSnapshot = await forgeApi.getWorkItemExecution(workItemId) as TaskExecutionSnapshot;
+      const fetched = snap.recentTranscript ?? [];
+      // Keep live events pushed while the fetch was in flight (the caller
+      // subscribes right after calling this) unless the fetch already
+      // returned them; events cached from before the fetch are replaced.
+      const fetchedIds = new Set(fetched.map((e) => e.id));
+      const arrivedDuringFetch = (get().entries[workItemId]?.transcript ?? [])
+        .filter((e) => !idsBeforeFetch.has(e.id) && !fetchedIds.has(e.id));
       set({
         entries: {
           ...get().entries,
           [workItemId]: {
             snapshot: snap,
-            transcript: snap.recentTranscript ?? [],
+            transcript: [...fetched, ...arrivedDuringFetch],
             worktree: snap.worktree ?? null,
             loading: false,
             lastEventId: 0,
             refCount: get().entries[workItemId]?.refCount ?? 0,
-            transcriptTotalCount: snap.transcriptTotalCount ?? (snap.recentTranscript?.length ?? 0),
+            transcriptTotalCount: (snap.transcriptTotalCount ?? fetched.length) + arrivedDuringFetch.length,
             loadingOlder: false,
           },
         },
