@@ -228,8 +228,12 @@ function pairMember(id: string | null | undefined, model: string | null | undefi
 }
 
 function workstreamRect(w: StorySpawnWorkstreamSummary): Rect {
-  const gen = pairMember(w.latestGenAgentId, w.latestGenModel);
-  const evl = pairMember(w.latestEvalAgentId, w.latestEvalModel);
+  // The assigned pair shows before its first iteration; the server's models
+  // belong to the latest deliverable's pair, so drop them for a new pair.
+  const genId = w.currentGenAgentId ?? w.latestGenAgentId;
+  const evalId = w.currentEvalAgentId ?? w.latestEvalAgentId;
+  const gen = pairMember(genId, genId === w.latestGenAgentId ? w.latestGenModel : null);
+  const evl = pairMember(evalId, evalId === w.latestEvalAgentId ? w.latestEvalModel : null);
   const extras: string[] = [];
   if (typeof w.iter === 'number' && w.iter > 0) extras.push(`iter: ${w.iter}`);
   if (typeof w.latestScore === 'number') extras.push(`score: ${w.latestScore}`);

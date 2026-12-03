@@ -1760,11 +1760,22 @@ public static class StoriesEndpoints
         // the real start of the run (see ResolveWorkstreamStartedAt).
         var pairStarts = await db.AgentPairAssignments.AsNoTracking()
             .Where(p => wsIds.Contains(p.WorkItemId))
-            .Select(p => new { p.WorkItemId, p.StartedAt })
+            .Select(p => new { p.Id, p.WorkItemId, p.StartedAt, p.GeneratorAgentId, p.EvaluatorAgentId, p.Outcome })
             .ToListAsync();
         var pairStartsByWs = pairStarts
             .GroupBy(p => p.WorkItemId, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.Select(p => p.StartedAt).ToList(), StringComparer.OrdinalIgnoreCase);
+
+        // The pair running each workstream now, from its open pair-assignment
+        // row: the loop opens it before iteration 1, so the card can show the
+        // pair while iteration 1 is still running.
+        var openPairsByWs = pairStarts
+            .Where(p => p.Outcome == AgentPairAssignmentOutcomes.InProgress)
+            .GroupBy(p => p.WorkItemId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(
+                g => g.Key,
+                g => g.Select(p => new OpenAgentPair(p.GeneratorAgentId, p.EvaluatorAgentId, p.StartedAt, p.Id)).ToList(),
+                StringComparer.OrdinalIgnoreCase);
 
         // Unanswered question counts per workstream — batch query, dedupe
         // in memory to match the DeliverableLoop's CountUnansweredQuestionsAsync.
@@ -1881,6 +1892,9 @@ public static class StoriesEndpoints
             var latest = wsDeliverables.FirstOrDefault();
             var wsCost = costByWsMap.TryGetValue(w.Id, out var c) ? c : 0m;
             var wsUnanswered = unansweredByWs.TryGetValue(w.Id, out var uq) ? uq : 0;
+            var currentPair = ResolveCurrentAgentPair(
+                openPairsByWs.TryGetValue(w.Id, out var wsOpenPairs) ? wsOpenPairs : null,
+                latest);
 
             // Override the workstream's persisted Status to "stalled" when
             // its latest deliverable hit the iter cap with verdict="stalled"
@@ -1969,7 +1983,11 @@ public static class StoriesEndpoints
                 // (transport-death recovery, sloppy rotation, operator Retry),
                 // not just the latest pair. Observed BEYOND-AST 3.1:
                 // E9/LL → ZC/WJ → YS4/JZ → YL3/ZK. Empty/1-element on a stable ws.
-                agentPairs = BuildAgentPairsForWorkstream(wsDeliverables),
+                agentPairs = BuildAgentPairsForWorkstream(wsDeliverables, currentPair),
+                // The pair assigned now, before its first iteration is recorded;
+                // null when no pair is running.
+                currentGenAgentId = currentPair?.GeneratorAgentId,
+                currentEvalAgentId = currentPair?.EvaluatorAgentId,
                 lastActiveAt = latest?.CreatedAt.ToString("O"),
                 // Start of the gen↔eval run the card's iterations belong to, from the
                 // pair-assignment rows (see ResolveWorkstreamStartedAt). Surfaced in the
@@ -2066,12 +2084,55 @@ public static class StoriesEndpoints
         return before.Count > 0 ? before.Max() : firstDone;
     }
 
-    private static List<object> BuildAgentPairsForWorkstream(IReadOnlyCollection<DeliverableRow> deliverables)
+    /// <summary>A pair-assignment row that is still in progress.</summary>
+    internal sealed record OpenAgentPair(string GeneratorAgentId, string EvaluatorAgentId, DateTimeOffset StartedAt, long Id);
+
+    /// <summary>
+    /// The agent pair running a workstream now: its newest in-progress
+    /// pair-assignment row. The loop opens that row before iteration 1's
+    /// generator turn, while a deliverable is written only when an iteration
+    /// ends, so this shows the pair as soon as it is assigned.
+    /// <para>
+    /// A resume after a Forge restart opens a new row and can leave the old
+    /// one in progress. An open row whose pair differs from the latest
+    /// deliverable's and that started before that deliverable is such a
+    /// leftover: a later iteration came from another pair. It is ignored.
+    /// </para>
+    /// </summary>
+    /// <param name="openPairs">The workstream's in-progress pair-assignment rows; null or empty when none.</param>
+    /// <param name="latestDeliverable">The workstream's newest deliverable; null when none.</param>
+    /// <returns>The running pair, or null.</returns>
+    internal static OpenAgentPair? ResolveCurrentAgentPair(
+        IReadOnlyCollection<OpenAgentPair>? openPairs,
+        DeliverableRow? latestDeliverable)
+    {
+        if (openPairs is null || openPairs.Count == 0)
+        {
+            return null;
+        }
+
+        var newest = openPairs
+            .Where(p => !string.IsNullOrEmpty(p.GeneratorAgentId) || !string.IsNullOrEmpty(p.EvaluatorAgentId))
+            .OrderByDescending(p => p.StartedAt)
+            .ThenByDescending(p => p.Id)
+            .FirstOrDefault();
+        if (newest is null || latestDeliverable is null)
+        {
+            return newest;
+        }
+
+        var samePair = string.Equals(newest.GeneratorAgentId, latestDeliverable.GeneratorAgentId, StringComparison.Ordinal)
+            && string.Equals(newest.EvaluatorAgentId, latestDeliverable.EvaluatorAgentId, StringComparison.Ordinal);
+        return samePair || newest.StartedAt >= latestDeliverable.CreatedAt ? newest : null;
+    }
+
+    internal static List<object> BuildAgentPairsForWorkstream(IReadOnlyCollection<DeliverableRow> deliverables, OpenAgentPair? currentPair = null)
     {
         // Distinct (generator, evaluator) pairs that produced a deliverable for
         // this workstream, oldest first, deduped on consecutive repeats. Lets the
         // swarm card render the full pair history when the ws was reassigned
-        // mid-run instead of only the latest pair.
+        // mid-run instead of only the latest pair. The pair running now comes
+        // last, before it has recorded an iteration.
         var pairs = new List<object>();
         string? lastGen = null;
         string? lastEval = null;
@@ -2095,6 +2156,17 @@ public static class StoriesEndpoints
             });
             lastGen = d.GeneratorAgentId;
             lastEval = d.EvaluatorAgentId;
+        }
+
+        if (currentPair is not null
+            && !(string.Equals(currentPair.GeneratorAgentId, lastGen, StringComparison.Ordinal)
+                && string.Equals(currentPair.EvaluatorAgentId, lastEval, StringComparison.Ordinal)))
+        {
+            pairs.Add(new
+            {
+                gen = string.IsNullOrEmpty(currentPair.GeneratorAgentId) ? null : currentPair.GeneratorAgentId,
+                eval = string.IsNullOrEmpty(currentPair.EvaluatorAgentId) ? null : currentPair.EvaluatorAgentId,
+            });
         }
 
         return pairs;

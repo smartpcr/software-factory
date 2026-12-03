@@ -404,10 +404,14 @@ export interface StorySpawnWorkstreamSummary {
   // means the workstream was reassigned mid-run — the swarm card shows the
   // prior pairs faded before the current one so the switches are visible.
   agentPairs?: Array<{ gen: string | null; eval: string | null }>;
+  /** The pair running the workstream now, from its open pair assignment, so
+   *  the card shows it before iteration 1 is recorded. Null when none runs. */
+  currentGenAgentId?: string | null;
+  currentEvalAgentId?: string | null;
   lastActiveAt?: string | null;
-  /** Phase 28+ — ISO timestamp of the workstream's first deliverable (when the
-   *  gen↔eval loop started). Null until the first iteration runs. Surfaced in
-   *  the swarm phase-board metrics row alongside iter / score / cost. */
+  /** When the gen↔eval run started: the pair assignment's start, set as soon
+   *  as a pair is assigned. Surfaced in the swarm phase-board metrics row
+   *  alongside iter / score / cost. */
   startedAt?: string | null;
   costUsd?: number;
   /** Local per-iteration build / test gate outcomes (`passed` | `failed` |

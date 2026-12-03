@@ -630,8 +630,8 @@ function SwarmGridPane({ mode, detail, artifacts, selection }: SwarmGridProps) {
       .filter((w) => selection.kind !== 'phase' || selection.id === w.id)
       .map<PairCard>((w, i) => {
         const showPair = isCurrentlyAssigned(w.status);
-        const genId = showPair ? (w.latestGenAgentId ?? w.agents?.[0] ?? null) : null;
-        const evlId = showPair ? (w.latestEvalAgentId ?? w.agents?.[1] ?? null) : null;
+        const genId = showPair ? (w.currentGenAgentId ?? w.latestGenAgentId ?? w.agents?.[0] ?? null) : null;
+        const evlId = showPair ? (w.currentEvalAgentId ?? w.latestEvalAgentId ?? w.agents?.[1] ?? null) : null;
         const kpi = wsKpis[w.id];
         const team: PairCard['team'] = mode === 'release' ? 'qa' : 'eng';
         return {
@@ -1328,10 +1328,10 @@ function AgentOverviewPane({ detail, selection, workItemId }: AgentOverviewProps
   const promptGenId = latestPrompts.gen?.agentId ?? null;
   const promptEvalId = latestPrompts.ev?.agentId ?? null;
   const fallbackGenId = isWorkstream
-    ? (snapshot?.generatorAgentId ?? wsRowForOverview?.latestGenAgentId ?? wsRowForOverview?.agents?.[0] ?? null)
+    ? (snapshot?.generatorAgentId ?? wsRowForOverview?.currentGenAgentId ?? wsRowForOverview?.latestGenAgentId ?? wsRowForOverview?.agents?.[0] ?? null)
     : (docGen?.agentId ?? null);
   const fallbackEvalId = isWorkstream
-    ? (snapshot?.evaluatorAgentId ?? wsRowForOverview?.latestEvalAgentId ?? wsRowForOverview?.agents?.[1] ?? null)
+    ? (snapshot?.evaluatorAgentId ?? wsRowForOverview?.currentEvalAgentId ?? wsRowForOverview?.latestEvalAgentId ?? wsRowForOverview?.agents?.[1] ?? null)
     : (docEval?.agentId ?? null);
   const rawGenId = promptGenId ?? fallbackGenId;
   const rawEvalId = promptEvalId ?? fallbackEvalId;

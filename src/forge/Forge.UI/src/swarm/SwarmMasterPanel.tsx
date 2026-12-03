@@ -494,10 +494,13 @@ function PhaseCard({ ws, stageNum, stageNumOf, wsNameById, selected, onSelect, v
   const variantCls = variant === 'qae2e' ? ' phase--qae2e' : '';
   // Phase 28+ runtime metrics (mirrors the doc-card metrics row): show the
   // gen↔eval avatars + iter / cost / score on a second line so the long stage
-  // title keeps the first line to itself. Only when the workstream has run.
+  // title keeps the first line to itself. Shown once a pair is assigned,
+  // before iteration 1 is recorded.
   const iter = ws.iter ?? 0;
   const cost = ws.costUsd ?? 0;
-  const hasRun = iter > 0 || cost > 0 || !!ws.latestGenAgentId || !!ws.latestEvalAgentId;
+  const genAgentId = ws.currentGenAgentId ?? ws.latestGenAgentId;
+  const evalAgentId = ws.currentEvalAgentId ?? ws.latestEvalAgentId;
+  const hasRun = iter > 0 || cost > 0 || !!genAgentId || !!evalAgentId;
   const scoreTone = verdictTone(ws.latestVerdict ?? '');
 
   return (
@@ -575,9 +578,9 @@ function PhaseCard({ ws, stageNum, stageNumOf, wsNameById, selected, onSelect, v
                 </span>
               ) : (
                 <>
-                  <PhaseAgentAvatar id={ws.latestGenAgentId} role="generator" />
+                  <PhaseAgentAvatar id={genAgentId} role="generator" />
                   <span className="doc-agents-link">⇄</span>
-                  <PhaseAgentAvatar id={ws.latestEvalAgentId} role="evaluator" />
+                  <PhaseAgentAvatar id={evalAgentId} role="evaluator" />
                 </>
               )}
             </div>
