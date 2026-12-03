@@ -64,6 +64,32 @@ public static class WorkstreamScopeGuard
     public const string RepoRootScopeKey = ".";
 
     /// <summary>
+    /// Lowest evaluator <c>scope</c> dimension (0..10) on the latest scored
+    /// iteration at which the off-task guard stands down. The evaluator judges
+    /// scope against the brief itself, so a good scope score means the agent is on
+    /// the brief's files and a declared scope that disagrees is an incomplete
+    /// target list (harness DSH-M4 stage 6.9, 2026-12-02: the brief's extracted
+    /// targets named only the plan, CI and evidence files, the stage built a new
+    /// SDK under src/sdk/python, scope dim 7/10, the guard stalled it).
+    /// </summary>
+    public const int OffTaskEvaluatorScopeSuppress = 7;
+
+    /// <summary>
+    /// True for paths that go along with every kind of work and so say nothing
+    /// about a workstream's area: documents (<c>*.md</c>) and CI configuration
+    /// (<c>.github/**</c>). They never define the declared scope, and changes to
+    /// them never count as off-task. Same reasoning as the root-only rule in
+    /// <see cref="ScopeKeysFromTargets"/>.
+    /// </summary>
+    public static bool IsAncillaryPath(string path)
+    {
+        var p = path.Replace('\\', '/').Trim().Trim('/');
+        return p.EndsWith(".md", StringComparison.OrdinalIgnoreCase)
+            || p.Equals(".github", StringComparison.OrdinalIgnoreCase)
+            || p.StartsWith(".github/", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
     /// Compute the set of declared scope KEYS from the workstream's DECLARED
     /// TARGET file paths (the <c>targets</c> list the loop already derives via
     /// <c>ExtractTargetPaths</c> + the architect-targets fallback). Each key is a
@@ -89,9 +115,9 @@ public static class WorkstreamScopeGuard
 
         foreach (var raw in targetPaths)
         {
-            if (string.IsNullOrWhiteSpace(raw))
+            if (string.IsNullOrWhiteSpace(raw) || IsAncillaryPath(raw))
             {
-                continue;
+                continue; // docs and CI config carry no scoping signal
             }
 
             var p = raw.Replace('\\', '/').Trim().Trim('/');
@@ -149,6 +175,11 @@ public static class WorkstreamScopeGuard
         }
 
         var trimmed = changedPath.Replace('\\', '/').Trim('/');
+        if (IsAncillaryPath(trimmed))
+        {
+            return true; // docs and CI config accompany every kind of work
+        }
+
         if (!trimmed.Contains('/'))
         {
             return scopeKeys.Contains(RepoRootScopeKey);
@@ -361,6 +392,42 @@ public static class WorkstreamScopeGuard
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// True when a tripped off-task check should stand down because the work is
+    /// evidently on the brief: the best score so far reaches
+    /// <see cref="OffTaskHealthyScoreSuppress"/>, or the evaluator's scope score on
+    /// the latest scored iteration reaches <see cref="OffTaskEvaluatorScopeSuppress"/>.
+    /// </summary>
+    public static bool ShouldSuppressOffTask(int bestPriorScore, int? latestScopeDim) =>
+        bestPriorScore >= OffTaskHealthyScoreSuppress || latestScopeDim >= OffTaskEvaluatorScopeSuppress;
+
+    /// <summary>
+    /// The evaluator's <c>scope</c> dimension (0..10) from a deliverable's
+    /// <c>DimsJson</c>, or null when absent or malformed.
+    /// </summary>
+    public static int? ReadEvaluatorScopeDim(string? dimsJson)
+    {
+        if (string.IsNullOrWhiteSpace(dimsJson))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(dimsJson);
+            return doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("scope", out var scope)
+                && scope.ValueKind == System.Text.Json.JsonValueKind.Number
+                && scope.TryGetInt32(out var value)
+                ? value
+                : null;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return null;
+        }
     }
 
     /// <summary>Count of DISTINCT edited paths that fall outside the declared

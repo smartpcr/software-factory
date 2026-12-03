@@ -8975,7 +8975,11 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     // (BEYOND-AST 5.2: scored 79→92→88 on the real behavioral/summary
                     // files while its declared scope was a bogus `src/CodeIntelligence`
                     // path in a Go repo — the guard wrongly stalled near-passing work.)
+                    // The evaluator also scores scope against the brief: a good scope
+                    // score on the latest scored iteration means the declared scope is
+                    // an incomplete target list, not the agent wandering (DSH-M4 6.9).
                     var bestPriorScore = 0;
+                    int? latestScopeDim = null;
                     if (offTaskTriggered)
                     {
                         try
@@ -8986,6 +8990,13 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                                 .Where(d => d.WorkItemId == workItemId)
                                 .Select(d => (int?)d.Score)
                                 .MaxAsync(iterCt) ?? 0;
+                            var latestDims = await scoreDb.Deliverables.AsNoTracking()
+                                .Where(d => d.WorkItemId == workItemId && d.FailureKind == null && d.DimsJson != null)
+                                .OrderByDescending(d => d.Iter)
+                                .ThenByDescending(d => d.Id)
+                                .Select(d => d.DimsJson)
+                                .FirstOrDefaultAsync(iterCt);
+                            latestScopeDim = WorkstreamScopeGuard.ReadEvaluatorScopeDim(latestDims);
                         }
                         catch (Exception scoreEx) when (scoreEx is not OperationCanceledException)
                         {
@@ -8994,16 +9005,19 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         }
                     }
 
-                    if (offTaskTriggered && bestPriorScore >= WorkstreamScopeGuard.OffTaskHealthyScoreSuppress)
+                    if (offTaskTriggered && WorkstreamScopeGuard.ShouldSuppressOffTask(bestPriorScore, latestScopeDim))
                     {
                         consecutiveOffTask = 0;
                         await this.taskChannel.EmitAsync(workItemId, "task.off-task.suppressed", new
                         {
                             iter,
                             bestPriorScore,
+                            latestScopeDim,
                             outOfScopeEdits,
                             declaredScope = string.Join(",", offTaskScopeKeys),
-                            reason = "deliverable scoring well — declared scope likely wrong, not off-task",
+                            reason = bestPriorScore >= WorkstreamScopeGuard.OffTaskHealthyScoreSuppress
+                                ? "deliverable scoring well — declared scope likely wrong, not off-task"
+                                : "evaluator scored scope well — declared scope likely incomplete, not off-task",
                         }, agentId: genAgentId, crewId: crew.Id, ct: iterCt);
                     }
                     else if (offTaskTriggered)

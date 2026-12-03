@@ -367,4 +367,67 @@ public class WorkstreamScopeGuardTests
         Assert.Equal(0, WorkstreamScopeGuard.CountOutOfScope(
             new[] { "internal/a.go", "internal/b.go" }, new HashSet<string>()));
     }
+
+    [Fact]
+    public void ScopeKeys_DocsAndCiTargets_DoNotArmTheGuard()
+    {
+        // harness DSH-M4 6.9 (2026-12-02): the brief's extracted targets were the plan,
+        // the release workflow and an evidence note; the stage built src/sdk/python/**
+        // and was stalled as off-task with scope {., .github}.
+        var scope = WorkstreamScopeGuard.ScopeKeysFromTargets(new[]
+        {
+            "implementation-plan.md", ".github/workflows/release.yml", "evidence/DH-S-37.md",
+        });
+
+        Assert.Empty(scope);
+        Assert.False(WorkstreamScopeGuard.IsOffTask(
+            new[] { "src/sdk/python/dsh_sdk/client.py", "src/sdk/python/dsh_sdk/errors.py", "src/sdk/python/tests/test_client.py" },
+            scope, out _, out _));
+    }
+
+    [Fact]
+    public void ScopeKeys_DocsAndCiTargets_DoNotNarrowACodeScope()
+    {
+        var scope = WorkstreamScopeGuard.ScopeKeysFromTargets(new[]
+        {
+            "docs/stories/x/implementation-plan.md", ".github/workflows/ci.yml", "src/harness/internal/release/pywheel/pywheel.go",
+        });
+
+        Assert.Equal(new[] { "src/harness/internal/release" }, scope);
+    }
+
+    [Fact]
+    public void IsInScope_DocsAndCiChanges_NeverCountAsOffTask()
+    {
+        var scope = WorkstreamScopeGuard.ScopeKeysFromTargets(new[] { "internal/pattern/match.go" });
+
+        Assert.True(WorkstreamScopeGuard.IsInScope(".github/workflows/release.yml", scope));
+        Assert.True(WorkstreamScopeGuard.IsInScope("evidence/DH-S-37.md", scope));
+        Assert.True(WorkstreamScopeGuard.IsInScope("README.md", scope));
+        Assert.False(WorkstreamScopeGuard.IsInScope("cmd/tool/main.go", scope));
+        Assert.Equal(0, WorkstreamScopeGuard.CountOutOfScope(new[] { ".github\\workflows\\a.yml", "docs/guide.md" }, scope));
+    }
+
+    [Theory]
+    [InlineData(64, 7, true)]   // DSH-M4 6.9 at iteration 3: evaluator scope 7/10
+    [InlineData(52, 4, false)]  // weak score and weak scope: the guard keeps counting
+    [InlineData(80, null, true)] // healthy score, as before
+    [InlineData(74, 6, false)]
+    [InlineData(0, null, false)]
+    public void ShouldSuppressOffTask_OnAHealthyScoreOrAGoodEvaluatorScopeScore(int best, int? scopeDim, bool expected)
+    {
+        Assert.Equal(expected, WorkstreamScopeGuard.ShouldSuppressOffTask(best, scopeDim));
+    }
+
+    [Theory]
+    [InlineData("{\"correctness\":24,\"quality\":18,\"tests\":9,\"scope\":7,\"risk\":6}", 7)]
+    [InlineData("{\"correctness\":16,\"scope\":4}", 4)]
+    [InlineData("{\"correctness\":16}", null)]
+    [InlineData("{\"scope\":\"high\"}", null)]
+    [InlineData("not json", null)]
+    [InlineData(null, null)]
+    public void ReadEvaluatorScopeDim_ReadsTheScopeDimension(string? dimsJson, int? expected)
+    {
+        Assert.Equal(expected, WorkstreamScopeGuard.ReadEvaluatorScopeDim(dimsJson));
+    }
 }
