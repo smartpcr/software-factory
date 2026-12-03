@@ -1358,10 +1358,11 @@ public sealed record TaskExecutionSnapshot(
     /// <summary>
     /// Phase 54 — per-iteration prompt-size samples (generator + evaluator)
     /// computed from the <c>agent_usage</c> ledger ordered by
-    /// <c>StartedAt</c> within each <c>CostCategory</c>. The UI plots the
-    /// growth curve (<c>InputTokens</c> across iterations) and surfaces
-    /// the iteration-over-iteration delta as a warning when it crosses
-    /// <see cref="ScoringConstants.PromptBloatGrowthThreshold"/>.
+    /// <c>StartedAt</c> within each <c>CostCategory</c>. The UI plots
+    /// <c>InputTokens</c> across iterations and warns when the context
+    /// size grows by more than
+    /// <see cref="ScoringConstants.PromptBloatGrowthThreshold"/> between
+    /// iterations.
     /// </summary>
     IReadOnlyList<IterationPromptGrowth>? PromptGrowth = null,
     /// <summary>
@@ -1389,7 +1390,15 @@ public sealed record IterationPromptGrowth(
     long EvaluatorOutputTokens,
     /// <summary>Raw JSON array of per-AssistantUsageEvent samples; null when not captured.</summary>
     string? GeneratorTurnSamplesJson = null,
-    string? EvaluatorTurnSamplesJson = null);
+    string? EvaluatorTurnSamplesJson = null,
+    /// <summary>
+    /// Context size the generator / evaluator ended the run with
+    /// (<c>agent_usage.ConversationTokens</c>); null when the backend does
+    /// not report it. Iteration-over-iteration growth of this value is what
+    /// <see cref="ScoringConstants.PromptBloatGrowthThreshold"/> gates.
+    /// </summary>
+    long? GeneratorContextTokens = null,
+    long? EvaluatorContextTokens = null);
 
 // ─── Phase 82 — Per-iteration prompt audit (durable trail) ────────────────
 

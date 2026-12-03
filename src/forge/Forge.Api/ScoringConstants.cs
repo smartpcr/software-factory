@@ -245,13 +245,12 @@ public static class ScoringConstants
     // ── Phase 54 — per-turn prompt-size growth guard ────────────────────
 
     /// <summary>
-    /// Phase 54 — input-token growth threshold (per iteration, per role)
-    /// that triggers a <c>task.prompt-bloat</c> warning event. Under the
-    /// Phase 54 "1 invocation = 1 turn" definition, growth is computed as
-    /// <c>inputTokens[iter N] - inputTokens[iter N-1]</c> for the same role
-    /// (generator / evaluator) on the same work item. When the delta
-    /// exceeds this cap the loop emits an amber warning so the operator
-    /// can spot context-bloat before the SloppyDetector's 500K cap fires.
+    /// Phase 54 — context growth threshold (per iteration, per role) that
+    /// triggers a <c>task.prompt-bloat</c> warning event. Growth is the
+    /// role's context size at the end of iteration N minus at the end of
+    /// iteration N-1 (<c>ConversationTokens</c>), compared only when both
+    /// were reported in the same loop run. It is not the run's total input
+    /// tokens: those grow with the number of tool calls, not with context.
     /// Bloat detection is purely advisory — it does not abort the loop.
     /// </summary>
     public const long PromptBloatGrowthThreshold = 200_000;

@@ -916,6 +916,13 @@ public sealed class DeliverableLoop : IDeliverableLoop
         long priorEvalInputTokens = 0;
         long priorEvalOutputTokens = 0;
 
+        // Context size each role ended its previous run with. Null until a run
+        // of this loop has reported one: after a Forge restart or on a backend
+        // that reports no context size there is nothing to compare against, so
+        // no bloat warning is raised for that iteration.
+        long? priorGenContextTokens = null;
+        long? priorEvalContextTokens = null;
+
         // Phase 52 — load WorkItemRow.BudgetWindowStartUtc once (used by
         // the per-iter sloppy token-cap check). Phase 51 sets this on a
         // cooldown-elapsed resume to reset the cost meter; Phase 52
@@ -1401,6 +1408,8 @@ public sealed class DeliverableLoop : IDeliverableLoop
             var genDeltaOut = gen.OutputTokens - priorGenOutputTokens;
             var evalDeltaIn = eval.InputTokens - priorEvalInputTokens;
             var evalDeltaOut = eval.OutputTokens - priorEvalOutputTokens;
+            var genDeltaContext = ContextGrowth(gen.ConversationTokens, priorGenContextTokens);
+            var evalDeltaContext = ContextGrowth(eval.ConversationTokens, priorEvalContextTokens);
             await this.EmitAsync(request.WorkItemId, "task.iteration.prompt-growth", new
             {
                 iter,
@@ -1412,6 +1421,8 @@ public sealed class DeliverableLoop : IDeliverableLoop
                     outputTokens = gen.OutputTokens,
                     deltaInputTokens = genDeltaIn,
                     deltaOutputTokens = genDeltaOut,
+                    contextTokens = gen.ConversationTokens,
+                    deltaContextTokens = genDeltaContext,
                     turnSamplesJson = gen.TurnSamplesJson,
                 },
                 evaluator = new
@@ -1420,49 +1431,55 @@ public sealed class DeliverableLoop : IDeliverableLoop
                     outputTokens = eval.OutputTokens,
                     deltaInputTokens = evalDeltaIn,
                     deltaOutputTokens = evalDeltaOut,
+                    contextTokens = eval.ConversationTokens,
+                    deltaContextTokens = evalDeltaContext,
                     turnSamplesJson = eval.TurnSamplesJson,
                 },
                 threshold = ScoringConstants.PromptBloatGrowthThreshold,
             }, ct);
 
-            // Only fire prompt-bloat for iter >= 2 — the delta on iter 1
-            // is the absolute first-call size, which can be legitimately
-            // large (decision pins + brief + prior PR diff context).
-            // Bloat is iteration-over-iteration GROWTH, not absolute size.
-            if (iter >= 2)
+            // Bloat is growth of the context a role carries from one iteration
+            // to the next, not the run's total input: an agent that makes many
+            // tool calls re-reads its context on each one, so the total tracks
+            // how much work the run did. harness:DSH-M4 stage 2.7 (2026-12-02)
+            // warned on 6 of 8 checks while its context stayed at 60-120K.
+            // ContextGrowth is null without a prior from this loop, so the
+            // first iteration and the first one after a restart never warn.
+            if (genDeltaContext > ScoringConstants.PromptBloatGrowthThreshold)
             {
-                if (genDeltaIn > ScoringConstants.PromptBloatGrowthThreshold)
+                await this.EmitAsync(request.WorkItemId, "task.prompt-bloat", new
                 {
-                    await this.EmitAsync(request.WorkItemId, "task.prompt-bloat", new
-                    {
-                        iter,
-                        role = "generator",
-                        agentId = request.GeneratorAgentId,
-                        delta = genDeltaIn,
-                        threshold = ScoringConstants.PromptBloatGrowthThreshold,
-                        inputTokens = gen.InputTokens,
-                        priorInputTokens = priorGenInputTokens,
-                    }, ct);
-                }
-                if (evalDeltaIn > ScoringConstants.PromptBloatGrowthThreshold)
+                    iter,
+                    role = "generator",
+                    agentId = request.GeneratorAgentId,
+                    delta = genDeltaContext,
+                    threshold = ScoringConstants.PromptBloatGrowthThreshold,
+                    contextTokens = gen.ConversationTokens,
+                    priorContextTokens = priorGenContextTokens,
+                    inputTokens = gen.InputTokens,
+                }, ct);
+            }
+            if (evalDeltaContext > ScoringConstants.PromptBloatGrowthThreshold)
+            {
+                await this.EmitAsync(request.WorkItemId, "task.prompt-bloat", new
                 {
-                    await this.EmitAsync(request.WorkItemId, "task.prompt-bloat", new
-                    {
-                        iter,
-                        role = "evaluator",
-                        agentId = pinnedEvaluator,
-                        delta = evalDeltaIn,
-                        threshold = ScoringConstants.PromptBloatGrowthThreshold,
-                        inputTokens = eval.InputTokens,
-                        priorInputTokens = priorEvalInputTokens,
-                    }, ct);
-                }
+                    iter,
+                    role = "evaluator",
+                    agentId = pinnedEvaluator,
+                    delta = evalDeltaContext,
+                    threshold = ScoringConstants.PromptBloatGrowthThreshold,
+                    contextTokens = eval.ConversationTokens,
+                    priorContextTokens = priorEvalContextTokens,
+                    inputTokens = eval.InputTokens,
+                }, ct);
             }
 
             priorGenInputTokens = gen.InputTokens;
             priorGenOutputTokens = gen.OutputTokens;
             priorEvalInputTokens = eval.InputTokens;
             priorEvalOutputTokens = eval.OutputTokens;
+            priorGenContextTokens = gen.ConversationTokens is > 0 ? gen.ConversationTokens : priorGenContextTokens;
+            priorEvalContextTokens = eval.ConversationTokens is > 0 ? eval.ConversationTokens : priorEvalContextTokens;
 
             // 2026-05-07 — when the parser falls back to score 0 / iterate,
             // emit a transcript event carrying the exact AssistantText that
@@ -3057,6 +3074,14 @@ public sealed class DeliverableLoop : IDeliverableLoop
     /// header appears in notes).
     /// </para>
     /// </summary>
+    /// <summary>
+    /// How much a role's context grew since its previous run in this loop, or
+    /// null when either size is unknown (no prior run since the loop started,
+    /// or a backend that reports no context size).
+    /// </summary>
+    internal static long? ContextGrowth(long? contextTokens, long? priorContextTokens)
+        => contextTokens is > 0 && priorContextTokens is > 0 ? contextTokens.Value - priorContextTokens.Value : null;
+
     internal static string SanitizePriorIterMarkers(string? notes)
     {
         if (string.IsNullOrEmpty(notes)) return notes ?? string.Empty;

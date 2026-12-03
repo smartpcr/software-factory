@@ -6,7 +6,7 @@
 // for live updates via useTaskLive (Phase 16.13).
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
-import { useTaskLive, useTaskLiveStore, type TaskTranscriptEvent, type WorktreeSnapshot, type DeliverableShape } from '@/realtime/useTaskLiveStore';
+import { contextGrewPastThreshold, useTaskLive, useTaskLiveStore, type TaskTranscriptEvent, type WorktreeSnapshot, type DeliverableShape } from '@/realtime/useTaskLiveStore';
 import { forgeApi } from '@/api/forgeApi';
 import { useToastStore } from '@/state/useToastStore';
 import { BuildPane } from '@/swarm/BuildPane';
@@ -959,12 +959,14 @@ function TokensTab(props: { snap: TaskTranscriptEvent extends never ? never : im
 }
 
 /**
- * Phase 54 — prompt-size growth across iterations. Renders two inline
- * SVG sparklines (generator + evaluator) plotting `inputTokens` per
- * iteration. Numeric readout shows the latest absolute value and the
- * delta vs. the previous iteration; the delta is coloured amber when
- * |delta| > snap.promptBloatGrowthThreshold OR when a `task.prompt-bloat`
- * warning fired for that iteration (carries through `promptBloatRole`).
+ * Phase 54 — token use across iterations. Renders two inline SVG
+ * sparklines (generator + evaluator) plotting each run's total
+ * `inputTokens`, with the latest value and its delta vs. the previous
+ * iteration. Amber marks context bloat, not a busy run: the context a
+ * role ended the run with grew by at least snap.promptBloatGrowthThreshold
+ * since the previous iteration, or a `task.prompt-bloat` warning fired
+ * (carried through `promptBloatRole`). A run's total input grows with its
+ * number of tool calls, so its delta alone is not a bloat signal.
  */
 function PromptGrowthPanel(props: { snap: import('@/realtime/useTaskLiveStore').TaskExecutionSnapshot }): JSX.Element | null {
   const { snap } = props;
@@ -974,12 +976,13 @@ function PromptGrowthPanel(props: { snap: import('@/realtime/useTaskLiveStore').
   return (
     <div className="live-exec__prompt-growth" style={{ marginTop: 16, paddingTop: 12, borderTop: '1px solid var(--border-subtle)' }}>
       <div className="live-exec__prompt-growth-title" style={{ fontSize: 11, color: 'var(--text-tertiary)', textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: 8 }}>
-        Prompt size across iterations
+        Input tokens per iteration
       </div>
       <PromptGrowthRow
         label="Generator"
         series={series}
         accessor={(g) => g.generatorInputTokens}
+        contextAccessor={(g) => g.generatorContextTokens}
         threshold={threshold}
         warnRole="generator"
       />
@@ -987,11 +990,12 @@ function PromptGrowthPanel(props: { snap: import('@/realtime/useTaskLiveStore').
         label="Evaluator"
         series={series}
         accessor={(g) => g.evaluatorInputTokens}
+        contextAccessor={(g) => g.evaluatorContextTokens}
         threshold={threshold}
         warnRole="evaluator"
       />
       <div style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 6 }}>
-        amber Δ ≥ {threshold.toLocaleString()} input tokens (iteration-over-iteration)
+        amber: context grew ≥ {threshold.toLocaleString()} tokens since the previous iteration
       </div>
     </div>
   );
@@ -1001,17 +1005,18 @@ function PromptGrowthRow(props: {
   label: string;
   series: import('@/realtime/useTaskLiveStore').IterationPromptGrowth[];
   accessor: (g: import('@/realtime/useTaskLiveStore').IterationPromptGrowth) => number;
+  contextAccessor: (g: import('@/realtime/useTaskLiveStore').IterationPromptGrowth) => number | null | undefined;
   threshold: number;
   warnRole: 'generator' | 'evaluator';
 }): JSX.Element {
-  const { label, series, accessor, threshold, warnRole } = props;
+  const { label, series, accessor, contextAccessor, threshold, warnRole } = props;
   const values = series.map(accessor);
   const latest = values[values.length - 1] ?? 0;
   const prev = values.length >= 2 ? values[values.length - 2] : 0;
   const delta = latest - prev;
   const latestIter = series[series.length - 1];
   const hadBloat = latestIter?.promptBloatRole === warnRole;
-  const amber = (values.length >= 2 && Math.abs(delta) >= threshold) || hadBloat;
+  const amber = hadBloat || contextGrewPastThreshold(series, contextAccessor, threshold);
   const max = Math.max(1, ...values);
   const W = 200;
   const H = 36;

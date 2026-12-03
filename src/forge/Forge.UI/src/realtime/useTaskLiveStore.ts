@@ -232,9 +232,28 @@ export interface IterationPromptGrowth {
   /** Raw JSON array of per-AssistantUsageEvent samples; null when not captured. */
   generatorTurnSamplesJson?: string | null;
   evaluatorTurnSamplesJson?: string | null;
+  /** Context size each role ended the run with; null when the backend does not report it. */
+  generatorContextTokens?: number | null;
+  evaluatorContextTokens?: number | null;
   /** Set when a `task.prompt-bloat` warning fires for this iteration. */
   promptBloatRole?: 'generator' | 'evaluator';
   promptBloatDelta?: number;
+}
+
+/**
+ * True when the latest iteration's context grew by at least `threshold`
+ * over the previous iteration's. Unknown sizes (null / 0) never warn.
+ */
+export function contextGrewPastThreshold(
+  series: IterationPromptGrowth[],
+  contextAccessor: (g: IterationPromptGrowth) => number | null | undefined,
+  threshold: number,
+): boolean {
+  if (series.length < 2) return false;
+  const latest = contextAccessor(series[series.length - 1]);
+  const prev = contextAccessor(series[series.length - 2]);
+  if (!latest || !prev) return false;
+  return latest - prev >= threshold;
 }
 
 // ─── Store (one entry per work-item) ──────────────────────────────────────
@@ -530,6 +549,8 @@ export const useTaskLiveStore = create<TaskLiveStore>((set, get) => ({
           evaluatorOutputTokens: typeof ev.outputTokens === 'number'  ? ev.outputTokens  : 0,
           generatorTurnSamplesJson: typeof gen.turnSamplesJson === 'string' ? (gen.turnSamplesJson as string) : null,
           evaluatorTurnSamplesJson: typeof ev.turnSamplesJson === 'string'  ? (ev.turnSamplesJson as string)  : null,
+          generatorContextTokens: typeof gen.contextTokens === 'number' ? gen.contextTokens : null,
+          evaluatorContextTokens: typeof ev.contextTokens === 'number'  ? ev.contextTokens  : null,
         };
         const cur = snap.promptGrowth ?? [];
         const existingIdx = cur.findIndex((g) => g.iter === iter);

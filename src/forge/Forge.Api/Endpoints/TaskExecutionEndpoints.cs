@@ -728,7 +728,9 @@ public static class TaskExecutionEndpoints
                 EvaluatorInputTokens: e?.InputTokens ?? 0,
                 EvaluatorOutputTokens: e?.OutputTokens ?? 0,
                 GeneratorTurnSamplesJson: g?.TurnSamplesJson,
-                EvaluatorTurnSamplesJson: e?.TurnSamplesJson));
+                EvaluatorTurnSamplesJson: e?.TurnSamplesJson,
+                GeneratorContextTokens: g?.ConversationTokens,
+                EvaluatorContextTokens: e?.ConversationTokens));
         }
 
         // Phase 52 — windowed generator tokens for the sloppy-cap meter the

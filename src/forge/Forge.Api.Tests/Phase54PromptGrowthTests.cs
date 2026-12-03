@@ -26,8 +26,10 @@ using Xunit;
 ///   the optional <c>TurnSamplesJson</c> column.</description></item>
 ///  <item><description>The loop emits one <c>task.iteration.prompt-growth</c>
 ///   event per iter with role-split delta input/output tokens.</description></item>
-///  <item><description><c>task.prompt-bloat</c> fires only when iter &gt;= 2
-///   AND <c>deltaInputTokens &gt; PromptBloatGrowthThreshold</c>.</description></item>
+///  <item><description><c>task.prompt-bloat</c> fires only when the role's
+///   context size (<c>ConversationTokens</c>) grew by more than
+///   <c>PromptBloatGrowthThreshold</c> since its previous run in the same
+///   loop; a bigger run total alone never fires it.</description></item>
 ///  <item><description>The <c>GET /api/work-items/{id}/execution-snapshot</c>
 ///   endpoint returns a per-iter <c>promptGrowth</c> array ordered by
 ///   <c>StartedAt</c> within each cost category.</description></item>
@@ -210,14 +212,14 @@ public class Phase54PromptGrowthTests
             var loopDb = s.ServiceProvider.GetRequiredService<ProductDbContext>();
             var loop = new DeliverableLoop(control_loopDb, loopDb, s.ServiceProvider.GetService<TaskChannel>());
 
-            // Iter 1: gen 5K in. Iter 2: gen 250K in → delta 245K > 200K threshold.
+            // Generator context 5K after iter 1, 250K after iter 2 → grew 245K > 200K.
             // Pass on iter 2 to keep the loop short.
-            var genIn = new[] { 5_000L, 250_000L };
+            var genContext = new[] { 5_000L, 250_000L };
             var scores = new[] { 80, 95 };
             var req = new DeliverableLoopRequest(
                 "wi-p54-bloat", "crew-x", "G1", "E1",
-                Generator: (i, _, _) => Task.FromResult(new GeneratorRunOutput("out", 0m, genIn[i - 1], 100)),
-                Evaluator: (i, _, _) => Task.FromResult(new EvaluatorRunOutput(EvalJson(scores[i - 1]), 0m, 200, 50)));
+                Generator: (i, _, _) => Task.FromResult(new GeneratorRunOutput("out", 0m, 5_000, 100, ConversationTokens: genContext[i - 1])),
+                Evaluator: (i, _, _) => Task.FromResult(new EvaluatorRunOutput(EvalJson(scores[i - 1]), 0m, 200, 50, ConversationTokens: 40_000)));
 
             await loop.RunAsync(req, CancellationToken.None);
 
@@ -232,7 +234,61 @@ public class Phase54PromptGrowthTests
             Assert.Equal(2, p.GetProperty("iter").GetInt32());
             Assert.Equal("generator", p.GetProperty("role").GetString());
             Assert.Equal(245_000, p.GetProperty("delta").GetInt64());
+            Assert.Equal(250_000, p.GetProperty("contextTokens").GetInt64());
+            Assert.Equal(5_000, p.GetProperty("priorContextTokens").GetInt64());
             Assert.Equal(ScoringConstants.PromptBloatGrowthThreshold, p.GetProperty("threshold").GetInt64());
+
+            var growth = await db.TaskTranscriptEvents.AsNoTracking()
+                .Where(e => e.WorkItemId == "wi-p54-bloat" && e.Kind == "task.iteration.prompt-growth")
+                .OrderBy(e => e.Id)
+                .ToListAsync();
+            using var g1 = JsonDocument.Parse(growth[0].PayloadJson);
+            using var g2 = JsonDocument.Parse(growth[1].PayloadJson);
+            Assert.Equal(JsonValueKind.Null, g1.RootElement.GetProperty("generator").GetProperty("deltaContextTokens").ValueKind);
+            Assert.Equal(245_000, g2.RootElement.GetProperty("generator").GetProperty("deltaContextTokens").GetInt64());
+            Assert.Equal(0, g2.RootElement.GetProperty("evaluator").GetProperty("deltaContextTokens").GetInt64());
+        }
+        finally { scope.Dispose(); f.Dispose(); }
+    }
+
+    [Fact]
+    public async Task Loop_does_not_emit_prompt_bloat_for_a_busy_run_whose_context_did_not_grow()
+    {
+        var (f, scope, db) = await BootAsync();
+        var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
+        try
+        {
+            db.WorkItems.Add(new WorkItemRow
+            {
+                Id = "wi-p54-busy", Type = "step", Track = "design", State = "active",
+                Title = "T", CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
+            });
+            await control.SaveChangesAsync(); await db.SaveChangesAsync();
+
+            using var s = f.Services.CreateScope();
+            var control_loopDb = s.ServiceProvider.GetRequiredService<ControlDbContext>();
+            var loopDb = s.ServiceProvider.GetRequiredService<ProductDbContext>();
+            var loop = new DeliverableLoop(control_loopDb, loopDb, s.ServiceProvider.GetService<TaskChannel>());
+
+            // Shaped on harness:DSH-M4 stage 2.7 iters 13 → 14, where the run
+            // total rose 706K (more tool calls) while the context went 63K →
+            // 117K. Totals are scaled under the 500K sloppy token cap; the
+            // input delta (250K) still exceeds the 200K threshold.
+            var genIn = new[] { 50_000L, 300_000L };
+            var genContext = new[] { 63_398L, 117_442L };
+            var scores = new[] { 89, 94 };
+            var req = new DeliverableLoopRequest(
+                "wi-p54-busy", "crew-x", "G1", "E1",
+                Generator: (i, _, _) => Task.FromResult(new GeneratorRunOutput("out", 0m, genIn[i - 1], 100, ConversationTokens: genContext[i - 1])),
+                Evaluator: (i, _, _) => Task.FromResult(new EvaluatorRunOutput(EvalJson(scores[i - 1]), 0m, 20_000, 50, ConversationTokens: 43_153)));
+
+            var result = await loop.RunAsync(req, CancellationToken.None);
+            Assert.Equal(2, result.Iterations);
+
+            var bloat = await db.TaskTranscriptEvents.AsNoTracking()
+                .Where(e => e.WorkItemId == "wi-p54-busy" && e.Kind == "task.prompt-bloat")
+                .CountAsync();
+            Assert.Equal(0, bloat);
         }
         finally { scope.Dispose(); f.Dispose(); }
     }
@@ -301,7 +357,7 @@ public class Phase54PromptGrowthTests
             var scores = new[] { 70, 82, 95 };
             var req = new DeliverableLoopRequest(
                 "wi-p54-snap", "crew-x", "G1", "E1",
-                Generator: (i, _, _) => Task.FromResult(new GeneratorRunOutput("out", 0m, genIn[i - 1], 100)),
+                Generator: (i, _, _) => Task.FromResult(new GeneratorRunOutput("out", 0m, genIn[i - 1], 100, ConversationTokens: genIn[i - 1] / 10)),
                 Evaluator: (i, _, _) => Task.FromResult(new EvaluatorRunOutput(EvalJson(scores[i - 1]), 0m, evalIn[i - 1], 50)));
 
             await loop.RunAsync(req, CancellationToken.None);
@@ -324,6 +380,11 @@ public class Phase54PromptGrowthTests
             Assert.Equal(5_000, snap.PromptGrowth[2].GeneratorInputTokens);
             Assert.Equal(1_500, snap.PromptGrowth[2].EvaluatorInputTokens);
 
+            // Context size per run comes from the same ledger rows; null when unreported.
+            Assert.Equal(100, snap.PromptGrowth[0].GeneratorContextTokens);
+            Assert.Equal(500, snap.PromptGrowth[2].GeneratorContextTokens);
+            Assert.Null(snap.PromptGrowth[2].EvaluatorContextTokens);
+
             Assert.Equal(ScoringConstants.PromptBloatGrowthThreshold, snap.PromptBloatGrowthThreshold);
         }
         finally { scope.Dispose(); f.Dispose(); }
@@ -332,7 +393,7 @@ public class Phase54PromptGrowthTests
     [Fact]
     public void PromptBloatGrowthThreshold_constant_has_expected_value()
     {
-        // Documented contract: 30K input-token delta (iter-over-iter).
+        // Documented contract: 200K context-token growth (iter-over-iter).
         // If this changes, update docs/forge_implementation.md Phase 54 +
         // the LiveExecutionView amber-threshold comment.
         Assert.Equal(200_000L, ScoringConstants.PromptBloatGrowthThreshold);
