@@ -2440,14 +2440,123 @@ public sealed class DeliverableLoop : IDeliverableLoop
         return (looping, recurring);
     }
 
+    /// <summary>Fewest consecutive reviews, the latest included, that list an
+    /// item before the generator is told it is carried.</summary>
+    internal const int CarriedItemMinReviews = 3;
+
+    /// <summary>
+    /// Items in the latest review's "still needs work" list that the evaluator
+    /// also listed in each of the reviews just before it, with the number of
+    /// consecutive reviews that listed them, longest first. Reviews with no
+    /// list (a generator failure) are skipped rather than breaking the run.
+    ///
+    /// <para>The evaluator rewords an item every review, so this matches more
+    /// loosely than <see cref="DetectConvergenceLoop"/>: the same item may share
+    /// only 40 % of its words with its earlier wording. On harness:DSH-M4 stage
+    /// 6.5 (2026-12-03) three required items stayed open for six reviews at a
+    /// flat 89 while their wording overlapped 25-43 %; distinct items in one
+    /// review overlapped at most 28 %. The detector keeps its stricter test
+    /// because a match there stops the loop; here it only adds a warning to
+    /// the generator's prompt.</para>
+    /// </summary>
+    internal static IReadOnlyList<(string Text, int Reviews)> FindCarriedItems(
+        IReadOnlyList<(int Iter, int Score, string Verdict, string Notes)> chain)
+    {
+        if (chain.Count < CarriedItemMinReviews) return Array.Empty<(string, int)>();
+
+        var reviews = chain
+            .Select(c => ExtractCheckboxItems(c.Notes ?? string.Empty, proseFallback: false))
+            .Where(items => items.Count > 0)
+            .Select(items => items.Select(t => (Text: t, Tokens: TokenizeItem(t))).ToList())
+            .ToList();
+        if (reviews.Count < CarriedItemMinReviews) return Array.Empty<(string, int)>();
+
+        var latest = reviews[^1];
+        var carried = new List<(string Text, int Reviews, int Order)>();
+        for (var i = 0; i < latest.Count; i++)
+        {
+            var count = 1;
+            for (var r = reviews.Count - 2; r >= 0; r--)
+            {
+                if (!reviews[r].Any(prior => IsSameReviewItem(latest[i].Tokens, prior.Tokens))) break;
+                count++;
+            }
+
+            if (count >= CarriedItemMinReviews) carried.Add((latest[i].Text, count, i));
+        }
+
+        return carried
+            .OrderByDescending(c => c.Reviews)
+            .ThenBy(c => c.Order)
+            .Select(c => (c.Text, c.Reviews))
+            .ToList();
+    }
+
+    /// <summary>
+    /// True when two review items name the same problem: the detector's
+    /// Jaccard test, or, for items of at least eight words, 40 % of the
+    /// shorter item's words appearing in the other.
+    /// </summary>
+    private static bool IsSameReviewItem(HashSet<string> a, HashSet<string> b)
+    {
+        const int MinTokens = 4;
+        const int MinTokensForOverlap = 8;
+        if (a.Count < MinTokens || b.Count < MinTokens) return false;
+        if (JaccardSimilarity(a, b) >= 0.55) return true;
+        var shorter = Math.Min(a.Count, b.Count);
+        if (shorter < MinTokensForOverlap) return false;
+        var shared = a.Count(b.Contains);
+        return (double)shared / shorter >= 0.40;
+    }
+
+    /// <summary>
+    /// The generator-prompt block for <paramref name="carried"/> items: they
+    /// stay in the stage, come first, and are not deferred for being large.
+    /// </summary>
+    internal static string FormatCarriedItemsBlock(
+        IReadOnlyList<(string Text, int Reviews)> carried,
+        IReadOnlyList<(int Iter, int Score, string Verdict, string Notes)> chain)
+    {
+        const int MaxItems = 6;
+        const int MaxItemLength = 240;
+
+        var flatReviews = 1;
+        for (var i = chain.Count - 2; i >= 0 && chain[i].Score == chain[^1].Score; i--) flatReviews++;
+        var flat = flatReviews >= 2
+            ? $", and the score has stayed at {chain[^1].Score} for the last {flatReviews} reviews"
+            : string.Empty;
+
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine("---");
+        sb.AppendLine();
+        sb.AppendLine("## Open for several reviews: finish these first");
+        sb.AppendLine();
+        sb.AppendLine($"The evaluator has listed these items in several reviews in a row{flat}. The stage cannot pass while they stay open, so deferring them again only repeats the last iteration.");
+        sb.AppendLine();
+        var n = 0;
+        foreach (var (text, reviews) in carried.Take(MaxItems))
+        {
+            var shown = text.Length > MaxItemLength ? text[..(MaxItemLength - 3)] + "..." : text;
+            sb.AppendLine($"{++n}. (listed in the last {reviews} reviews) {shown}");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("This iteration:");
+        sb.AppendLine("- Work on these before the rest of the list, starting with the one listed longest. Being large, or touching several packages, is not a reason to defer them: they are part of this stage.");
+        sb.AppendLine("- If they cannot all be finished in one iteration, finish as many as you can completely rather than starting all of them.");
+        sb.AppendLine("- Mark one DEFERRED only when an operator answer or decision pin in this prompt moves it out of this stage, or when it waits on work outside this stage that you name.");
+        return sb.ToString();
+    }
+
     /// <summary>
     /// Extract one normalized string per checkbox / numbered / bulleted
     /// item under the evaluator's "What still needs work" /
     /// "Still needs improvement" section. Handles all three formats so
     /// legacy iters without the Phase 50 checkbox format still produce
-    /// useful items.
+    /// useful items. With <paramref name="proseFallback"/> false, notes
+    /// without that section or without list items give no items.
     /// </summary>
-    private static IReadOnlyList<string> ExtractCheckboxItems(string notes)
+    private static IReadOnlyList<string> ExtractCheckboxItems(string notes, bool proseFallback = true)
     {
         if (string.IsNullOrWhiteSpace(notes)) return Array.Empty<string>();
 
@@ -2468,6 +2577,9 @@ public sealed class DeliverableLoop : IDeliverableLoop
               )",
             System.Text.RegularExpressions.RegexOptions.Singleline);
 
+        // Without the prose fallback the caller wants only the evaluator's
+        // list: whole-notes bullets would count its "Improvements" too.
+        if (!sectionMatch.Success && !proseFallback) return Array.Empty<string>();
         var body = sectionMatch.Success ? sectionMatch.Groups["body"].Value : notes;
 
         var items = new List<string>();
@@ -2498,7 +2610,7 @@ public sealed class DeliverableLoop : IDeliverableLoop
         // near-identical feedback recurring across the window. Only runs when
         // the checkbox/bullet path found nothing, so the established
         // checklist-format behaviour is unchanged.
-        if (items.Count == 0)
+        if (items.Count == 0 && proseFallback)
         {
             foreach (var raw in System.Text.RegularExpressions.Regex.Split(body, @"(?<=[.!?])\s+|\n+"))
             {
@@ -3098,7 +3210,7 @@ public sealed class DeliverableLoop : IDeliverableLoop
         return sanitized;
     }
 
-    private static string FormatPriorChain(IReadOnlyList<(int Iter, int Score, string Verdict, string Notes)> chain)
+    internal static string FormatPriorChain(IReadOnlyList<(int Iter, int Score, string Verdict, string Notes)> chain)
     {
         if (chain.Count == 0) return string.Empty;
         var sb = new System.Text.StringBuilder();
@@ -3109,6 +3221,16 @@ public sealed class DeliverableLoop : IDeliverableLoop
         sb.AppendLine();
         sb.AppendLine(string.IsNullOrWhiteSpace(latest.Notes) ? "(no notes)" : SanitizePriorIterMarkers(latest.Notes));
         sb.AppendLine();
+
+        // Items the evaluator keeps listing review after review: the
+        // generator had been marking them DEFERRED every time, which the
+        // checklist below accepts, so the score froze below pass.
+        var carried = FindCarriedItems(chain);
+        if (carried.Count > 0)
+        {
+            sb.Append(FormatCarriedItemsBlock(carried, chain));
+            sb.AppendLine();
+        }
 
         // Phase 50 (2026-05-11) — explicit instruction to treat the
         // `## What still needs work` numbered items as a checklist.
@@ -3124,7 +3246,9 @@ public sealed class DeliverableLoop : IDeliverableLoop
         sb.AppendLine("**REQUIRED — Prior-feedback resolution checklist.** In your next iteration's `## Iteration Summary` / `## Change Summary`, add a `### Prior feedback resolution` subsection that mirrors EACH numbered item from the `## What still needs work` list above and marks it:");
         sb.AppendLine();
         sb.AppendLine("- `1. ADDRESSED — <one-line description of the fix + section/file ref>`");
-        sb.AppendLine("- `2. DEFERRED — <reason + which iter/workstream will handle it>`");
+        sb.AppendLine(carried.Count > 0
+            ? "- `2. DEFERRED — <reason + which iter/workstream will handle it>` (not for the items listed in several reviews above, unless an operator answer or pin moves them out of this stage)"
+            : "- `2. DEFERRED — <reason + which iter/workstream will handle it>`");
         sb.AppendLine();
         sb.AppendLine("Silently skipping items is the most common cause of score regression. If you fixed three of five points, the remaining two MUST appear as `DEFERRED` with a rationale.");
         sb.AppendLine();
