@@ -213,3 +213,30 @@ public class RulePolicyScopeRow
 
     public string? CreatedBy { get; set; }
 }
+
+/// <summary>
+/// Phase 111 — the operator's decision on one rule for every workstream of one
+/// story spawn: <see cref="On"/> true applies the rule to the whole story on
+/// its own, false keeps it out of the story even where a policy that contains
+/// it applies. A choice on one workstream (<see cref="WorkItemRuleRow"/>)
+/// still wins over it. No row means the policies and tags decide.
+/// </summary>
+public class RuleStoryChoiceRow
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+
+    /// <summary>Owning product (<c>products.Id</c>).</summary>
+    public string ProductId { get; set; } = string.Empty;
+
+    /// <summary>The rule (<see cref="CatalogRuleRow.Id"/>).</summary>
+    public string RuleId { get; set; } = string.Empty;
+
+    /// <summary>The story spawn (<c>story_spawns.Id</c>).</summary>
+    public string SpawnId { get; set; } = string.Empty;
+
+    public bool On { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+
+    public string? CreatedBy { get; set; }
+}

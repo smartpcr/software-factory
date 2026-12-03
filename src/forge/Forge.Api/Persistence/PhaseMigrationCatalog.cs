@@ -382,6 +382,11 @@ public static class PhaseMigrationCatalog
         new PhaseMigrationSpec(110, PhaseMigrationKind.Control,
             ControlTables: new[] { "agent_usage" },
             ProductTables: Array.Empty<string>()),
+        // Phase 111 — single rules picked for or kept out of a whole story.
+        // Product-only, one new table, no ordering dependency.
+        new PhaseMigrationSpec(111, PhaseMigrationKind.Product,
+            ControlTables: Array.Empty<string>(),
+            ProductTables: new[] { "rule_story_choices" }),
     };
 
     /// <summary>Lookup table keyed by phase number.</summary>

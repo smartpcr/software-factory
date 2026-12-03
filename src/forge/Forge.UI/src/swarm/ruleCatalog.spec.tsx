@@ -51,6 +51,13 @@ describe('ruleCatalogText', () => {
     expect(choiceStatus(rule('r', 'policy', ['Harness gate'], true, ['Harness gate'], ['gate']))).toBe('in policy Harness gate and by its tag gate');
     expect(choiceStatus(rule('r', 'tag', [], true, [], ['gate']))).toBe('added by its tag gate');
     expect(choiceStatus(rule('r', 'detached', ['Harness gate']))).toBe('removed here by hand (would come from policy Harness gate)');
+    // Phase 111 — a rule picked for, or kept out of, the item's whole story.
+    expect(choiceStatus({ ...rule('r', 'story', [], true), story: 'story harness:DSH-M4' })).toBe('picked for story harness:DSH-M4');
+    expect(choiceStatus({ ...rule('r', 'story-detached', ['Harness gate']), story: 'story harness:DSH-M4' }))
+      .toBe('left out of story harness:DSH-M4 (would come from policy Harness gate)');
+    // Unticking a story-picked rule on one item detaches it there; ticking a story-dropped one attaches it.
+    expect(choiceAction(rule('r', 'story', [], true), false)).toBe('off');
+    expect(choiceAction(rule('r', 'story-detached', ['Harness gate']), true)).toBe('on');
     expect(choiceStatus(rule('r', 'attached', [], true))).toBe('added here by hand');
     expect(choiceStatus(rule('r', 'disabled'))).toBe('disabled on the Policies page');
   });

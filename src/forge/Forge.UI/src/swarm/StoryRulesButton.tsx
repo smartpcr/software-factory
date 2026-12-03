@@ -180,15 +180,15 @@ function StoryRulesPanel({ storyId, pins, reload, onClose }: {
   return createPortal(
     <div className="swarm-ctrl sc-rules-layer" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="sc-rules" role="dialog" aria-modal="true" aria-labelledby={titleId}>
-        <header className="sc-rules__head">
+        <div className="sc-rules__head">
           <h2 id={titleId} className="sc-rules__title">Story pins · {storyId}</h2>
           <button type="button" className="sc-rules__close" aria-label="Close" onClick={onClose}>✕</button>
-        </header>
+        </div>
         <p className="sc-rules__help">
           A story pin is a one-off rule for this story only. A pin with no document or workstream goes into every
           iteration prompt of every plan doc and workstream in this story, from each one&apos;s next iteration.
           For rules that should follow a kind of work across stories, use{' '}
-          <Link to="/policies" onClick={onClose}>policies</Link>, and pick them per workstream on its Overview tab.
+          <Link to="/policies" onClick={onClose}>policies</Link>, and apply them to the whole story with the POLICIES button or per workstream on its Policies tab.
         </p>
         <div className="sc-rules__body">
           <StoryRulesList pins={pins} busy={busy} onRemove={(p) => void remove(p)} />

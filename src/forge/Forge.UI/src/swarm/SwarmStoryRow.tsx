@@ -9,6 +9,8 @@ import { StoryRunMetadata } from './StoryRunMetadata';
 import { CANONICAL_PHASES, phaseBadgeProps } from './storyPhaseBadge';
 import { computeStoryProgressPct } from './storyProgress';
 import { ChatRowControl } from './plugins/ChatRowControl';
+import { StoryPoliciesButton } from './StoryPoliciesButton';
+import { useProductsStore } from '@/state/useProductsStore';
 
 interface Props {
   spawn: StorySpawn;
@@ -45,6 +47,9 @@ export function SwarmStoryRow({ spawn, index, onDeleted, onDeleteFailed }: Props
   const tick = useSpawnStore((s) => s.ticks[spawn.storyId] ?? 0);
   const [detail, setDetail] = useState<StorySpawnDetail | null>(null);
   const [deleting, setDeleting] = useState(false);
+  // The all-products list names each spawn's product; otherwise it is the active one.
+  const activeProductId = useProductsStore((s) => s.activeProductId);
+  const policyProductId = spawn.productId || activeProductId;
 
   useEffect(() => {
     let cancelled = false;
@@ -311,6 +316,9 @@ export function SwarmStoryRow({ spawn, index, onDeleted, onDeleteFailed }: Props
         )}
       </button>
       {spawn.productId && <ChatRowControl key={`${spawn.productId}:${spawn.id}`} productId={spawn.productId} spawnId={spawn.id} title={spawn.storyTitle} summary={spawn.chatSummary} compact />}
+      {policyProductId && (
+        <StoryPoliciesButton productId={policyProductId} spawnId={spawn.id} storyId={spawn.storyId} title={spawn.storyTitle} variant="row" />
+      )}
     </div>
   );
 }

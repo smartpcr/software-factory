@@ -142,6 +142,7 @@ export function PoliciesView() {
   function exportCatalog() {
     const data = shown.map(({ productId, catalog }) => ({
       productId, policies: catalog.policies, rules: catalog.rules, tags: catalog.tags, policyScopes: catalog.policyScopes,
+      ruleStoryChoices: catalog.ruleStoryChoices,
     }));
     const blob = new Blob([JSON.stringify(data.length === 1 ? data[0] : data, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);

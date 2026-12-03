@@ -14,6 +14,7 @@ import { ChromeCollapseButton } from '@/shell/ChromeCollapseButton';
 import { Toaster } from '@/board/Toaster';
 import { ChatRowControl } from './plugins/ChatRowControl';
 import { StoryRulesButton } from './StoryRulesButton';
+import { StoryPoliciesButton } from './StoryPoliciesButton';
 
 /** Map the StorySpawn lifecycle phase to one of the three swarm-control modes. */
 function modeForPhase(p: StorySpawnPhase): SwarmMode {
@@ -420,6 +421,15 @@ export function SwarmStoryView() {
                 </button>
               )}
               <StoryRulesButton storyId={storyId} />
+              {(detail.spawn.productId || activeProductId) && (
+                <StoryPoliciesButton
+                  productId={(detail.spawn.productId || activeProductId)!}
+                  spawnId={detail.spawn.id}
+                  storyId={storyId}
+                  title={detail.spawn.storyTitle}
+                  variant="header"
+                />
+              )}
             </div>
           </div>
           {(() => {

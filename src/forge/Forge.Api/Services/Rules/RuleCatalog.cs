@@ -88,15 +88,21 @@ public sealed record PolicyChoice(string Id, string Name, bool Enabled, bool App
 /// (an applied policy contains it, named in <see cref="Via"/>), <c>tag</c>
 /// (one of the rule's own tags applies, named in <see cref="ViaTags"/>),
 /// <c>attached</c> (picked on its own) / <c>detached</c> (kept out here),
-/// <c>none</c> or <c>disabled</c>. <see cref="Policies"/> names every policy
-/// that contains it.
+/// <c>story</c> (picked for the item's whole story) / <c>story-detached</c>
+/// (kept out of the whole story), <c>none</c> or <c>disabled</c>.
+/// <see cref="Policies"/> names every policy that contains it, and
+/// <see cref="Story"/> the story whose choice decided it ("story harness:DSH-M4").
 /// </summary>
 public sealed record RuleChoice(
     string Id, string Title, string Text, bool Enabled, bool Applied, string Source,
-    IReadOnlyList<string> Via, IReadOnlyList<string> Policies, IReadOnlyList<string> ViaTags);
+    IReadOnlyList<string> Via, IReadOnlyList<string> Policies, IReadOnlyList<string> ViaTags, string? Story = null);
 
-/// <summary>A rule in the next prompt, with why: the applied policies and the rule's own tags that bring it, or picked on its own.</summary>
-public sealed record AppliedRule(string Id, string Title, string Text, IReadOnlyList<string> Via, bool Attached, IReadOnlyList<string> ViaTags);
+/// <summary>
+/// A rule in the next prompt, with why: the applied policies and the rule's own
+/// tags that bring it, picked on its own for this item, or picked for the
+/// item's whole <see cref="Story"/>.
+/// </summary>
+public sealed record AppliedRule(string Id, string Title, string Text, IReadOnlyList<string> Via, bool Attached, IReadOnlyList<string> ViaTags, string? Story = null);
 
 /// <summary>Every tag's, policy's and rule's standing on a work item, and the rules in its next prompt.</summary>
 public sealed record WorkItemRules(
@@ -194,10 +200,10 @@ public static class RuleTagMatcher
 /// Resolves which policies and rules reach a work item execution or a
 /// workstream, and renders the rules as the prompt block the generator sees on
 /// every iteration. Precedence, most specific first: the operator's choice on a
-/// rule for this item, then on a policy for this item, then a policy applied
-/// to the item's story or product, then the operator's choice on a tag for
-/// this item, then the tag's matchers. A rule also applies on its own where
-/// one of its own tags applies.
+/// rule for this item, then on a rule for the item's whole story, then on a
+/// policy for this item, then a policy applied to the item's story or product,
+/// then the operator's choice on a tag for this item, then the tag's matchers.
+/// A rule also applies on its own where one of its own tags applies.
 /// </summary>
 public static class RuleCatalogResolver
 {
@@ -213,7 +219,9 @@ public static class RuleCatalogResolver
         IReadOnlyDictionary<string, bool>? tagOverrides = null,
         IReadOnlyDictionary<string, bool>? policyOverrides = null,
         IReadOnlyDictionary<string, bool>? ruleOverrides = null,
-        IEnumerable<PolicyReach>? reach = null)
+        IEnumerable<PolicyReach>? reach = null,
+        IReadOnlyDictionary<string, bool>? storyRuleChoices = null,
+        string? storyLabel = null)
     {
         var reachByPolicy = (reach ?? Array.Empty<PolicyReach>())
             .OrderBy(r => r.Kind == PolicyScopes.Story ? 0 : 1)
@@ -222,6 +230,7 @@ public static class RuleCatalogResolver
         tagOverrides ??= NoOverrides;
         policyOverrides ??= NoOverrides;
         ruleOverrides ??= NoOverrides;
+        storyRuleChoices ??= NoOverrides;
 
         var appliedTags = new List<AppliedTag>();
         foreach (var tag in tags.OrderBy(t => t.Name, StringComparer.OrdinalIgnoreCase))
@@ -265,9 +274,16 @@ public static class RuleCatalogResolver
             var viaTags = rule.Tags.Where(tagNames.ContainsKey).Select(id => tagNames[id]).Distinct().ToList();
             var (source, applies) = Decide(
                 rule.Enabled, ruleOverrides, rule.Id, via.Count > 0 || viaTags.Count > 0, via.Count > 0 ? "policy" : "tag");
+            string? story = null;
+            if (rule.Enabled && !ruleOverrides.ContainsKey(rule.Id) && storyRuleChoices.TryGetValue(rule.Id, out var forStory))
+            {
+                // The story-wide choice sits between this item's own choice and the policies.
+                (source, applies, story) = (forStory ? "story" : "story-detached", forStory, storyLabel ?? "the story");
+            }
+
             ruleChoices.Add(new RuleChoice(
-                rule.Id, rule.Title, rule.Text, rule.Enabled, applies, source, via, containing.Select(p => p.Name).ToList(), viaTags));
-            if (applies) reaching.Add(new AppliedRule(rule.Id, rule.Title, rule.Text, via, source == "attached", viaTags));
+                rule.Id, rule.Title, rule.Text, rule.Enabled, applies, source, via, containing.Select(p => p.Name).ToList(), viaTags, story));
+            if (applies) reaching.Add(new AppliedRule(rule.Id, rule.Title, rule.Text, via, source == "attached", viaTags, source == "story" ? story : null));
         }
 
         return new WorkItemRules(subject.WorkItemId, productId, appliedTags, policyChoices, ruleChoices, reaching);
@@ -375,7 +391,15 @@ public static class RuleCatalogResolver
         var tags = (await db.RuleTags.AsNoTracking().Where(t => t.ProductId == productId).ToListAsync(ct))
             .Select(RuleTagSpec.FromRow).ToList();
         var scopes = await db.RulePolicyScopes.AsNoTracking().Where(s => s.ProductId == productId).ToListAsync(ct);
-        var storyIds = scopes.Where(s => s.ScopeKind == PolicyScopes.Story).Select(s => s.ScopeId).Distinct().ToList();
+        var subjectSpawnIds = subjects.Select(s => s.SpawnId).OfType<string>().Distinct().ToList();
+        var storyRuleChoices = subjectSpawnIds.Count == 0
+            ? new List<RuleStoryChoiceRow>()
+            : await db.RuleStoryChoices.AsNoTracking().Where(c => c.ProductId == productId && subjectSpawnIds.Contains(c.SpawnId)).ToListAsync(ct);
+        var storyChoicesBySpawn = storyRuleChoices.ToLookup(c => c.SpawnId);
+        var storyIds = scopes.Where(s => s.ScopeKind == PolicyScopes.Story).Select(s => s.ScopeId)
+            .Concat(storyRuleChoices.Select(c => c.SpawnId))
+            .Distinct()
+            .ToList();
         var storyNames = storyIds.Count == 0
             ? new Dictionary<string, string>()
             : await db.StorySpawns.AsNoTracking().Where(s => storyIds.Contains(s.Id)).ToDictionaryAsync(s => s.Id, s => s.StoryId, ct);
@@ -393,7 +417,9 @@ public static class RuleCatalogResolver
                 tagOverrides[subject.WorkItemId].ToDictionary(o => o.TagId, o => o.On),
                 policyOverrides[subject.WorkItemId].ToDictionary(o => o.PolicyId, o => o.On),
                 ruleOverrides[subject.WorkItemId].ToDictionary(o => o.RuleId, o => o.On),
-                ReachFor(subject, scopes, storyNames)))
+                ReachFor(subject, scopes, storyNames),
+                subject.SpawnId is null ? null : storyChoicesBySpawn[subject.SpawnId].ToDictionary(c => c.RuleId, c => c.On),
+                subject.SpawnId is null ? null : $"story {(storyNames.TryGetValue(subject.SpawnId, out var n) ? n : subject.SpawnId)}"))
             .ToList();
     }
 
@@ -443,7 +469,9 @@ public static class RuleCatalogResolver
             }
 
             if (rule.ViaTags.Count > 0) reasons.Add("tag " + string.Join(", ", rule.ViaTags));
-            var why = rule.Attached ? "attached by the operator" : string.Join("; ", reasons);
+            var why = rule.Attached
+                ? "attached by the operator"
+                : rule.Story is not null ? $"picked by the operator for {rule.Story}" : string.Join("; ", reasons);
             sb.AppendLine($"{i + 1}. {rule.Title}  [{why}]");
             sb.AppendLine(rule.Text.Trim());
             sb.AppendLine();

@@ -204,6 +204,11 @@ public static class DbModelProduct
             .HasIndex(x => new { x.PolicyId, x.ScopeKind, x.ScopeId })
             .IsUnique()
             .HasDatabaseName("IX_rule_policy_scopes_policy_scope");
+        mb.Entity<RuleStoryChoiceRow>().ToTable("rule_story_choices").HasKey(x => x.Id);
+        mb.Entity<RuleStoryChoiceRow>()
+            .HasIndex(x => new { x.RuleId, x.SpawnId })
+            .IsUnique()
+            .HasDatabaseName("IX_rule_story_choices_rule_spawn");
 
         // Phase 17.1 — persistent task queue + per-row history.
         mb.Entity<TaskQueueRow>().ToTable("task_queue").HasKey(x => x.Id);

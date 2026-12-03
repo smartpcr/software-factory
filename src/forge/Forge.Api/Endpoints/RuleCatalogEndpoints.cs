@@ -37,6 +37,8 @@ public static class RuleCatalogEndpoints
         grp.MapPost("/rules", AddRule).WithName("AddCatalogRule");
         grp.MapPut("/rules/{ruleId}", UpdateRule).WithName("UpdateCatalogRule");
         grp.MapDelete("/rules/{ruleId}", DeleteRule).WithName("DeleteCatalogRule");
+        grp.MapPut("/rules/{ruleId}/stories/{spawnId}", SetRuleStoryChoice).WithName("SetRuleStoryChoice");
+        grp.MapDelete("/rules/{ruleId}/stories/{spawnId}", ClearRuleStoryChoice).WithName("ClearRuleStoryChoice");
         grp.MapPost("/policies", AddPolicy).WithName("AddRulePolicy");
         grp.MapPut("/policies/{policyId}", UpdatePolicy).WithName("UpdateRulePolicy");
         grp.MapDelete("/policies/{policyId}", DeletePolicy).WithName("DeleteRulePolicy");
@@ -102,7 +104,11 @@ public static class RuleCatalogEndpoints
         IReadOnlyList<TagDto> Tags,
         IReadOnlyDictionary<string, UsageDto> RuleUsage,
         IReadOnlyDictionary<string, UsageDto> PolicyUsage,
-        IReadOnlyDictionary<string, IReadOnlyList<ScopeDto>> PolicyScopes);
+        IReadOnlyDictionary<string, IReadOnlyList<ScopeDto>> PolicyScopes,
+        IReadOnlyDictionary<string, IReadOnlyList<RuleStoryChoiceDto>> RuleStoryChoices);
+
+    /// <summary>Phase 111 — a rule picked for (<c>On</c>) or kept out of a whole story spawn.</summary>
+    public sealed record RuleStoryChoiceDto(string SpawnId, bool On);
 
     /// <summary>A story the operator can apply a policy to, or filter by.</summary>
     public sealed record StoryTargetDto(string SpawnId, string StoryId, string Title, string Phase, int Workstreams);
@@ -167,6 +173,7 @@ public static class RuleCatalogEndpoints
         var rulePicks = await db.WorkItemRules.AsNoTracking().Where(o => ruleIds.Contains(o.RuleId)).Select(o => new { Id = o.RuleId, o.On }).ToListAsync();
         var policyPicks = await db.WorkItemPolicies.AsNoTracking().Where(o => policyIds.Contains(o.PolicyId)).Select(o => new { Id = o.PolicyId, o.On }).ToListAsync();
         var scopes = await ScopesAsync(db, productId, null);
+        var storyChoices = await db.RuleStoryChoices.AsNoTracking().Where(c => c.ProductId == productId).ToListAsync();
         return new CatalogDto(
             productId,
             policies.OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase).Select(ToDto).ToList(),
@@ -174,8 +181,15 @@ public static class RuleCatalogEndpoints
             tags.OrderBy(t => t.Name, StringComparer.OrdinalIgnoreCase).Select(ToDto).ToList(),
             rulePicks.GroupBy(p => p.Id).ToDictionary(g => g.Key, g => new UsageDto(g.Count(p => p.On), g.Count(p => !p.On))),
             policyPicks.GroupBy(p => p.Id).ToDictionary(g => g.Key, g => new UsageDto(g.Count(p => p.On), g.Count(p => !p.On))),
-            scopes.GroupBy(s => s.PolicyId).ToDictionary(g => g.Key, g => (IReadOnlyList<ScopeDto>)g.Select(s => s.Scope).ToList()));
+            scopes.GroupBy(s => s.PolicyId).ToDictionary(g => g.Key, g => (IReadOnlyList<ScopeDto>)g.Select(s => s.Scope).ToList()),
+            StoryChoicesByRule(storyChoices));
     }
+
+    private static Dictionary<string, IReadOnlyList<RuleStoryChoiceDto>> StoryChoicesByRule(IEnumerable<RuleStoryChoiceRow> rows) =>
+        rows.GroupBy(c => c.RuleId)
+            .ToDictionary(
+                g => g.Key,
+                g => (IReadOnlyList<RuleStoryChoiceDto>)g.OrderBy(c => c.SpawnId, StringComparer.Ordinal).Select(c => new RuleStoryChoiceDto(c.SpawnId, c.On)).ToList());
 
     /// <summary>The product and story scopes of every policy (or of one), with story labels.</summary>
     private static async Task<List<(string PolicyId, ScopeDto Scope)>> ScopesAsync(ProductDbContext db, string productId, string? policyId)
@@ -290,6 +304,7 @@ public static class RuleCatalogEndpoints
         if (row is null) return Results.NotFound();
         SetMembership(await db.RulePolicies.Where(p => p.ProductId == product.Id).ToListAsync(), ruleId, Array.Empty<string>());
         db.WorkItemRules.RemoveRange(await db.WorkItemRules.Where(o => o.RuleId == ruleId).ToListAsync());
+        db.RuleStoryChoices.RemoveRange(await db.RuleStoryChoices.Where(c => c.RuleId == ruleId).ToListAsync());
         db.CatalogRules.Remove(row);
         await db.SaveChangesAsync();
         return Results.NoContent();
@@ -642,6 +657,48 @@ public static class RuleCatalogEndpoints
         db.RulePolicyScopes.RemoveRange(await db.RulePolicyScopes.Where(s => s.PolicyId == policyId && s.ScopeKind == kind && s.ScopeId == key).ToListAsync());
         await db.SaveChangesAsync();
         return Results.Ok(await AssignmentsAsync(db, product.Id, policyId));
+    }
+
+    /// <summary>
+    /// Phase 111 — picks one rule for every workstream of a story (<c>on: true</c>)
+    /// or keeps it out of the story even where a policy brings it (<c>on: false</c>).
+    /// A choice on one workstream still wins. Returns the rule's story choices.
+    /// </summary>
+    private static async Task<IResult> SetRuleStoryChoice(
+        HttpContext ctx, string productId, string ruleId, string spawnId, [FromBody] OnRequest req,
+        ControlDbContext control, IProductDbContextFactory factory)
+    {
+        if (ForgeUser.RequireWriter(ctx) is { } auth) return auth;
+        var (product, db) = await ResolveProductAsync(productId, control, factory);
+        if (product is null || db is null) return NoProduct(productId);
+        if (!await db.CatalogRules.AsNoTracking().AnyAsync(r => r.Id == ruleId && r.ProductId == product.Id)) return Results.NotFound();
+        if (await ValidateScopeAsync(db, product, PolicyScopes.Story, spawnId) is { } bad) return bad;
+
+        var row = await db.RuleStoryChoices.FirstOrDefaultAsync(c => c.RuleId == ruleId && c.SpawnId == spawnId);
+        if (row is null) db.RuleStoryChoices.Add(row = new RuleStoryChoiceRow { ProductId = product.Id, RuleId = ruleId, SpawnId = spawnId });
+        (row.On, row.CreatedAt, row.CreatedBy) = (req.On, DateTimeOffset.UtcNow, ForgeUser.UserId(ctx));
+        await db.SaveChangesAsync();
+        return Results.Ok(await RuleStoryChoicesAsync(db, product.Id, ruleId));
+    }
+
+    /// <summary>Phase 111 — drops a rule's choice for a story, so its policies and tags decide again.</summary>
+    private static async Task<IResult> ClearRuleStoryChoice(
+        HttpContext ctx, string productId, string ruleId, string spawnId, ControlDbContext control, IProductDbContextFactory factory)
+    {
+        if (ForgeUser.RequireWriter(ctx) is { } auth) return auth;
+        var (product, db) = await ResolveProductAsync(productId, control, factory);
+        if (product is null || db is null) return NoProduct(productId);
+        if (!await db.CatalogRules.AsNoTracking().AnyAsync(r => r.Id == ruleId && r.ProductId == product.Id)) return Results.NotFound();
+
+        db.RuleStoryChoices.RemoveRange(await db.RuleStoryChoices.Where(c => c.RuleId == ruleId && c.SpawnId == spawnId).ToListAsync());
+        await db.SaveChangesAsync();
+        return Results.Ok(await RuleStoryChoicesAsync(db, product.Id, ruleId));
+    }
+
+    private static async Task<IReadOnlyList<RuleStoryChoiceDto>> RuleStoryChoicesAsync(ProductDbContext db, string productId, string ruleId)
+    {
+        var rows = await db.RuleStoryChoices.AsNoTracking().Where(c => c.ProductId == productId && c.RuleId == ruleId).ToListAsync();
+        return StoryChoicesByRule(rows).TryGetValue(ruleId, out var list) ? list : Array.Empty<RuleStoryChoiceDto>();
     }
 
     private static async Task<IResult?> ValidateScopeAsync(ProductDbContext db, ProductRow product, string kind, string scopeId)

@@ -31,7 +31,7 @@ import { ChromeCollapseButton } from '@/shell/ChromeCollapseButton';
 import { PairSide } from '@/views/conversation';
 
 export type DetailTab =
-  | 'overview' | 'document' | 'conv' | 'pr' | 'worktree' | 'questions'
+  | 'overview' | 'document' | 'conv' | 'pr' | 'policies' | 'worktree' | 'questions'
   | 'qa' | 'trace';
 
 interface Props {
@@ -48,6 +48,7 @@ const TAB_LABELS: { key: DetailTab; label: string }[] = [
   { key: 'document',   label: 'Document' },
   { key: 'conv',       label: 'Conversation' },
   { key: 'pr',         label: 'PR' },
+  { key: 'policies',   label: 'Policies' },
   { key: 'worktree',   label: 'Worktree' },
   { key: 'questions',  label: 'Questions' },
   { key: 'qa',         label: 'QA / E2E' },
@@ -55,6 +56,9 @@ const TAB_LABELS: { key: DetailTab; label: string }[] = [
 ];
 
 export function SwarmDetailPanel({ mode, detail, artifacts, selection, tab, onTab }: Props) {
+  // Phase 108/109 — the product whose policy catalog the Policies tab edits.
+  const activeProductId = useProductsStore((s) => s.activeProductId);
+  const rulesProductId = detail.spawn.productId || activeProductId;
   // Conversation KPI strip is collapsible (Phase 25). The toggle lives in
   // this component's tab-header row when the Conversation tab is active so
   // it sits at the same level as Overview / PR / Worktree / etc. — the
@@ -223,6 +227,13 @@ export function SwarmDetailPanel({ mode, detail, artifacts, selection, tab, onTa
         <div className={`tab-pane${tab === 'pr' ? ' active' : ''}`}>
           {tab === 'pr' && <PrPane detail={detail} selection={selection} />}
         </div>
+        <div className={`tab-pane${tab === 'policies' ? ' active' : ''}`}>
+          {tab === 'policies' && selection.kind === 'phase' && selection.id && rulesProductId ? (
+            <div className="sc-policies-pane">
+              <WorkItemRulesSection productId={rulesProductId} workItemId={selection.id} />
+            </div>
+          ) : null}
+        </div>
         <div className={`tab-pane${tab === 'worktree' ? ' active' : ''}`}>
           {tab === 'worktree' && (
             <WorktreePane workItemId={effectiveWorkItemId} />
@@ -273,7 +284,7 @@ function availableTabs(mode: SwarmMode, sel: Selection, detail: StorySpawnDetail
   // Workstream (phase) selection — always show PR tab so the operator
   // sees "No PR linked yet" rather than a missing tab.
   if (sel.kind === 'phase') {
-    const tabs: DetailTab[] = ['overview', 'conv', 'pr'];
+    const tabs: DetailTab[] = ['overview', 'conv', 'pr', 'policies'];
     tabs.push('worktree');
     if (questionTotal > 0) tabs.push('questions');
     if (mode === 'impl') tabs.push('qa', 'trace');
@@ -1202,8 +1213,6 @@ interface AgentOverviewProps {
 function AgentOverviewPane({ detail, selection, workItemId }: AgentOverviewProps) {
   const showToast = useToastStore((s) => s.show);
   const isWorkstream = selection.kind === 'phase';
-  const activeProductId = useProductsStore((s) => s.activeProductId);
-  const rulesProductId = detail.spawn.productId || activeProductId;
 
   // ── Doc-specific state (loaded from artifact iterations API) ──
   const [docGen, setDocGen] = useState<{ agentId: string; name: string; model: string | null } | null>(null);
@@ -1454,11 +1463,6 @@ function AgentOverviewPane({ detail, selection, workItemId }: AgentOverviewProps
           </span>
         )}
       </div>
-
-      {/* Phase 108 — pick the catalog rules this workstream's prompt carries. */}
-      {isWorkstream && selection.id && rulesProductId && (
-        <WorkItemRulesSection productId={rulesProductId} workItemId={selection.id} />
-      )}
 
       {/* Prompt role switcher */}
       <div style={{ display: 'flex', gap: 0, marginBottom: 8, borderBottom: '1px solid var(--sc-border)' }}>

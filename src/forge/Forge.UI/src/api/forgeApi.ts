@@ -184,6 +184,14 @@ export interface RuleCatalog {
   policyUsage: Record<string, RuleUsage>;
   /** Phase 109 — the product and story scopes each policy is applied to. */
   policyScopes: Record<string, PolicyScope[]>;
+  /** Phase 111 — per rule, the stories it is picked for (`on`) or kept out of. */
+  ruleStoryChoices: Record<string, RuleStoryChoice[]>;
+}
+
+/** Phase 111 — one rule picked for (`on`) or kept out of a whole story spawn; a workstream's own choice still wins. */
+export interface RuleStoryChoice {
+  spawnId: string;
+  on: boolean;
 }
 
 /** Phase 109 — a story a policy can be applied to, or the Policies page filtered by. */
@@ -239,7 +247,7 @@ export interface AppliedTag {
  * `product` or `tag` for a policy; `policy` or `tag` for a rule), `attached` /
  * `detached` by the operator for this item, `none`, or `disabled` in the catalog.
  */
-export type ChoiceSource = 'story' | 'product' | 'tag' | 'policy' | 'attached' | 'detached' | 'none' | 'disabled';
+export type ChoiceSource = 'story' | 'story-detached' | 'product' | 'tag' | 'policy' | 'attached' | 'detached' | 'none' | 'disabled';
 
 export interface PolicyChoice {
   id: string;
@@ -265,6 +273,8 @@ export interface RuleChoice {
   policies: string[];
   /** The rule's own tags that apply here. */
   viaTags: string[];
+  /** The story whose story-wide choice decided it ("story harness:DSH-M4"); source `story` / `story-detached`. */
+  story?: string | null;
 }
 
 export interface WorkItemRules {
@@ -300,6 +310,7 @@ export function normalizeCatalog(c: Partial<RuleCatalog> | null | undefined, pro
     ruleUsage: c?.ruleUsage ?? {},
     policyUsage: c?.policyUsage ?? {},
     policyScopes: c?.policyScopes ?? {},
+    ruleStoryChoices: c?.ruleStoryChoices ?? {},
   };
 }
 
@@ -1931,6 +1942,20 @@ export const forgeApi = {
 
   async clearPolicyScope(productId: string, policyId: string, kind: PolicyScopeKind, scopeId: string): Promise<PolicyAssignments> {
     return fetchJson(ruleCatalogPath(productId, `/policies/${encodeURIComponent(policyId)}/scopes/${kind}/${encodeURIComponent(scopeId)}`), {
+      method: 'DELETE', headers: catalogHeaders(productId, true),
+    });
+  },
+
+  /** Phase 111 — picks one rule for every workstream of a story (`on`), or keeps it out of the story. */
+  async setRuleStoryChoice(productId: string, ruleId: string, spawnId: string, on: boolean): Promise<RuleStoryChoice[]> {
+    return fetchJson(ruleCatalogPath(productId, `/rules/${encodeURIComponent(ruleId)}/stories/${encodeURIComponent(spawnId)}`), {
+      method: 'PUT', body: JSON.stringify({ on }), headers: catalogHeaders(productId, true),
+    });
+  },
+
+  /** Phase 111 — drops a rule's story choice, so its policies and tags decide again. */
+  async clearRuleStoryChoice(productId: string, ruleId: string, spawnId: string): Promise<RuleStoryChoice[]> {
+    return fetchJson(ruleCatalogPath(productId, `/rules/${encodeURIComponent(ruleId)}/stories/${encodeURIComponent(spawnId)}`), {
       method: 'DELETE', headers: catalogHeaders(productId, true),
     });
   },

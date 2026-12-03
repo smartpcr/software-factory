@@ -149,6 +149,8 @@ public class ProductDbContext : DbContext
 
     public DbSet<RulePolicyScopeRow> RulePolicyScopes => this.Set<RulePolicyScopeRow>();
 
+    public DbSet<RuleStoryChoiceRow> RuleStoryChoices => this.Set<RuleStoryChoiceRow>();
+
     protected override void OnModelCreating(ModelBuilder mb)
     {
         // Phase G — product entities only. Control entities (users, crews,

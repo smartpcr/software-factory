@@ -144,6 +144,8 @@ public sealed class PhaseMigrationRunner
         108,
         // Phase 109 — policies applied to a whole product or story. New table.
         109,
+        // Phase 111 — single rules picked for or kept out of a whole story. New table.
+        111,
     };
 
     private readonly IServiceScopeFactory scopeFactory;

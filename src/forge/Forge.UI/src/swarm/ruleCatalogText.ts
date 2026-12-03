@@ -78,7 +78,11 @@ export function tagChoice(tag: AppliedTag): TagChoice {
  * (`clear`) when the automatic choice already gives that answer.
  */
 export function choiceAction(choice: PolicyChoice | RuleChoice, checked: boolean): 'on' | 'off' | 'clear' {
-  const automatic = choice.via.length > 0 || ('viaTags' in choice && choice.viaTags.length > 0);
+  // A rule picked for (or kept out of) the whole story is what this item gets
+  // without a choice of its own.
+  const automatic = choice.source === 'story-detached'
+    ? false
+    : ('viaTags' in choice && choice.source === 'story') || choice.via.length > 0 || ('viaTags' in choice && choice.viaTags.length > 0);
   if (checked) return automatic ? 'clear' : 'on';
   return automatic ? 'off' : 'clear';
 }
@@ -94,6 +98,9 @@ export function choiceStatus(choice: PolicyChoice | RuleChoice): string {
   const tags = isRule && choice.viaTags.length > 0 ? `tag ${choice.viaTags.join(', ')}` : '';
   const policies = choice.via.length > 0 ? (isRule ? `policy ${choice.via.join(', ')}` : choice.via.join(', ')) : '';
   const from = [policies, tags].filter(Boolean).join(' and ');
+  const story = isRule ? choice.story ?? 'the story' : 'the story';
+  if (isRule && choice.source === 'story') return `picked for ${story}`;
+  if (choice.source === 'story-detached') return from ? `left out of ${story} (would come from ${from})` : `left out of ${story}`;
   switch (choice.source) {
     case 'story':
     case 'product':

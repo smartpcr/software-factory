@@ -34,9 +34,10 @@ const catalog: RuleCatalog = {
       { kind: 'story', scopeId: 'spawn-m2', label: 'harness:DSH-M2 — dsh M2' },
     ],
   },
+  ruleStoryChoices: {},
 };
 const other: RuleCatalog = {
-  productId: 'local', policies: [], tags: [], ruleUsage: {}, policyUsage: {}, policyScopes: {},
+  productId: 'local', policies: [], tags: [], ruleUsage: {}, policyUsage: {}, policyScopes: {}, ruleStoryChoices: {},
   rules: [{ id: 'r-lab', title: 'One mutating run per lab', text: 'Respect the 409.', enabled: true, tagIds: [], ...meta }],
 };
 const products: ProductCatalog[] = [
