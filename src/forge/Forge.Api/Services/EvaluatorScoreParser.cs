@@ -18,7 +18,7 @@ using System.Text.Json;
 ///   "dims": { "correctness": 0..40, "quality": 0..25,
 ///             "tests": 0..15, "scope": 0..10, "risk": 0..10 },
 ///   "verdict": "pass" | "iterate" | "reject",
-///   "notes": "&lt;= 4000 chars"
+///   "notes": "&lt;= 64 KB (MaxNotesChars)"
 /// }
 /// </code>
 /// <para>
@@ -78,14 +78,17 @@ public static class EvaluatorScoreParser
     /// </summary>
     private static readonly string[] NotesAliases = { "notes", "reasoning", "feedback", "review" };
 
-    // Bumped from 800 → 4000 (2026-05-03): the prior cap chopped feedback
-    // mid-sentence, so the generator never received the actionable part of
-    // the review. WI-1035 stalled at score 10 because every iteration's
-    // notes ended at "FailurePattern records still default to…" without
-    // ever stating the fix. 4000 is generous enough to fit the rubric
-    // breakdown + a multi-paragraph fix recipe; the deliverables row stays
-    // narrow because we don't index this column.
-    private const int MaxNotesChars = 4000;
+    // The notes are the next generator's to-do list, so the cap must not cut
+    // into the review. 800 chopped WI-1035's fix recipe mid-sentence; 4000
+    // (2026-05-03) then hid every finding past the third on long reviews:
+    // harness:DSH-M4 stage 2.7 (2026-12-02) wrote ~9k-char notes with 6-8
+    // open items, the generator saw items 1-3, fixed them, and the score
+    // crept 88 → 89 → 89 while the evaluator re-flagged the hidden ones.
+    // 64 KB matches DeliverableLoop's runaway-notes backstop; the consumers
+    // that need short text (PR bodies, memory context) trim on their own.
+    public const int MaxNotesChars = 64 * 1024;
+
+    private const string NotesTruncatedMarker = "\n\n…[truncated by Forge: evaluator notes exceeded the 65,536-char cap]";
 
     private const string LenientRecoveryPrefix = "[parsed via lenient recovery] ";
 
@@ -131,6 +134,21 @@ public static class EvaluatorScoreParser
         try { JsonDocument.Parse(jsonText); }
         catch (JsonException ex) { return Fallback($"JSON parse error: {ex.Message}"); }
         return Fallback("JSON did not match the expected shape");
+    }
+
+    /// <summary>
+    /// Caps notes at <see cref="MaxNotesChars"/> including a visible marker,
+    /// so a cut is never silent and the result still fits under
+    /// DeliverableLoop's backstop without a second marker.
+    /// </summary>
+    internal static string CapNotes(string notes)
+    {
+        if (notes.Length <= MaxNotesChars)
+        {
+            return notes;
+        }
+
+        return string.Concat(notes.AsSpan(0, MaxNotesChars - NotesTruncatedMarker.Length), NotesTruncatedMarker);
     }
 
     /// <summary>
@@ -213,7 +231,7 @@ public static class EvaluatorScoreParser
                     if (!string.IsNullOrEmpty(s)) { notes = s; break; }
                 }
             }
-            if (notes.Length > MaxNotesChars) notes = notes.Substring(0, MaxNotesChars);
+            notes = CapNotes(notes);
 
             // Recovered parses get a Notes prefix so operators can spot model
             // drift even before a dedicated forge.eval.* counter lands.
@@ -233,8 +251,7 @@ public static class EvaluatorScoreParser
                     prefix += DimClampPrefixLeader + string.Join(", ", clampedDims) + "] ";
                 }
 
-                notes = prefix + body;
-                if (notes.Length > MaxNotesChars) notes = notes.Substring(0, MaxNotesChars);
+                notes = CapNotes(prefix + body);
             }
 
             var derived = DeriveVerdict(score, workItemPoints);

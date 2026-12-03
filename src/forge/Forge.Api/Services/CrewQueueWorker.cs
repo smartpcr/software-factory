@@ -1992,8 +1992,9 @@ public sealed class CrewQueueWorker : IHostedService, IDisposable
                     + "      call that out explicitly so the operator can see the regression.\n"
                     + "   **Why this score**: dimension-by-dimension rationale — correctness, quality, tests,\n"
                     + "      scope, risk — explaining how you arrived at the number.\n"
-                    + "   Do NOT say 'build clean, tests pass' alone — that is self-evident. Use up to ~3500 chars\n"
-                    + "   total across the three parts (the parser truncates at 4000).\n";
+                    + "   Do NOT say 'build clean, tests pass' alone — that is self-evident. Be concise, but list\n"
+                    + "   EVERY open item under **Still needs improvement**: the next generator works only from\n"
+                    + "   these notes, so an item you leave out will not be fixed.\n";
 
                 // Phase 24 Q24.12 / Q24.13 — comment-response runs append the
                 // must-reply rubric note so the evaluator scores against the
@@ -2108,8 +2109,8 @@ public sealed class CrewQueueWorker : IHostedService, IDisposable
                     + "     and symbols). Call out unaddressed prior-iteration feedback explicitly.\n"
                     + "  3. **Why this score** — dimension-by-dimension rationale (correctness, quality, tests,\n"
                     + "     scope, risk) so the operator can see how the number was derived.\n"
-                    + "Do NOT say 'build clean, tests pass' alone. Focus on technical substance. ~3500 chars max\n"
-                    + "(the parser truncates at 4000).\n\n"
+                    + "Do NOT say 'build clean, tests pass' alone. Focus on technical substance and be concise,\n"
+                    + "but list every open item: the next generator works only from these notes.\n\n"
                     + $"Review iteration {iter} for work item: **{wiTitle}**\n\n"
                     + "Start by running `git diff HEAD~1 --stat -p` to see what was changed, "
                     + "then read the modified files to verify the approach is correct.";

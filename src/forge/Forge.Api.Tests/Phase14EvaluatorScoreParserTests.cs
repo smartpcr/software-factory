@@ -167,16 +167,50 @@ public class Phase14EvaluatorScoreParserTests
     }
 
     [Fact]
-    public void Notes_Are_Truncated_At_MaxNotesChars()
+    public void Notes_Are_Truncated_At_MaxNotesChars_With_A_Visible_Marker()
     {
-        // Cap was bumped from 800 → 4000 in 2026-05-03 (see EvaluatorScoreParser
-        // MaxNotesChars). Push past the new cap so we still exercise the
-        // truncation path rather than just letting the input through.
-        var huge = new string('x', 5000);
+        // Runaway notes are still capped, but the cut is announced so neither
+        // the operator nor the next generator mistakes it for the whole review.
+        var huge = new string('x', EvaluatorScoreParser.MaxNotesChars + 5000);
         var input = Wrap("{ \"score\": 91, \"notes\": \"" + huge + "\" }");
         var r = EvaluatorScoreParser.Parse(input);
         Assert.False(r.ParseFailed);
-        Assert.Equal(4000, r.Notes.Length);
+        Assert.Equal(EvaluatorScoreParser.MaxNotesChars, r.Notes.Length);
+        Assert.EndsWith("exceeded the 65,536-char cap]", r.Notes);
+    }
+
+    [Fact]
+    public void Long_Review_Keeps_Every_Open_Item_For_The_Next_Generator()
+    {
+        // harness:DSH-M4 stage 2.7 (2026-12-02): ~9k-char notes with items
+        // starting past char 4000 were cut mid-word ("gitignore m"), so the
+        // generator only ever saw items 1-3 and the score stalled at 89.
+        var notes = "Improvements this iteration:\n" + new string('i', 2800)
+            + "\n\nStill needs improvement:\n"
+            + string.Join("\n", Enumerable.Range(1, 8).Select(n => $"- [ ] {n}. Item {n}: " + new string('d', 450)))
+            + "\n\nWhy this score:\n" + new string('w', 1500) + " END-OF-REVIEW";
+        Assert.True(notes.IndexOf("- [ ] 4.", StringComparison.Ordinal) > 4000, "fixture must put later items past the old 4000-char cap");
+
+        var input = Wrap("{ \"score\": 89, \"verdict\": \"iterate\", \"notes\": " + System.Text.Json.JsonSerializer.Serialize(notes) + " }");
+        var r = EvaluatorScoreParser.Parse(input);
+
+        Assert.False(r.ParseFailed);
+        Assert.Equal(notes, r.Notes);
+        Assert.Contains("- [ ] 8. Item 8:", r.Notes);
+        Assert.EndsWith("END-OF-REVIEW", r.Notes);
+    }
+
+    [Fact]
+    public void Recovered_Parse_Prefix_Does_Not_Push_Notes_Past_The_Cap()
+    {
+        // Dim clamping prepends a marker; the result must still respect the cap.
+        var huge = new string('x', EvaluatorScoreParser.MaxNotesChars);
+        var input = Wrap("{ \"score\": 80, \"dims\": { \"tests\": 17 }, \"notes\": \"" + huge + "\" }");
+        var r = EvaluatorScoreParser.Parse(input);
+        Assert.False(r.ParseFailed);
+        Assert.StartsWith("[parsed via dim clamping: tests=17->15]", r.Notes);
+        Assert.Equal(EvaluatorScoreParser.MaxNotesChars, r.Notes.Length);
+        Assert.EndsWith("exceeded the 65,536-char cap]", r.Notes);
     }
 
     [Fact]
