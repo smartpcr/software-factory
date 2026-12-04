@@ -344,6 +344,9 @@ export function LiveExecutionView(): JSX.Element {
   return (
     <div className="live-exec">
       {apiOfflineBanner}
+      {/* Header plus the optional strips under it share the first grid row, so
+          the conversation and rail always get the remaining height. */}
+      <div className="live-exec__top">
       <header className="live-exec__header">
         <div className="live-exec__title">
           <Link to="/work-items" style={{ color: 'inherit', textDecoration: 'none' }}>
@@ -377,6 +380,7 @@ export function LiveExecutionView(): JSX.Element {
             type="number"
             min={1}
             max={50}
+            aria-label="Maximum iterations"
             value={effectiveMaxIter}
             onChange={handleMaxIterChange}
             style={{ width: 48, textAlign: 'center', fontSize: 'inherit', fontWeight: 'bold', border: '1px solid var(--border, #ccc)', borderRadius: 3, padding: '1px 4px' }}
@@ -459,6 +463,7 @@ export function LiveExecutionView(): JSX.Element {
         </div>
       </header>
 
+      <div className="live-exec__strips">
       {resumeComposerOpen && canResume && (
         <section
           aria-label="Resume preview"
@@ -552,7 +557,7 @@ export function LiveExecutionView(): JSX.Element {
 
       {/* Phase 108 — pick the catalog rules this execution's prompt carries. */}
       {rulesProductId && workItemId && (
-        <WorkItemRulesSection productId={rulesProductId} workItemId={workItemId} />
+        <WorkItemRulesSection productId={rulesProductId} workItemId={workItemId} collapsible />
       )}
 
       {latestPrompt && (latestPrompt.systemPrompt || latestPrompt.userPrompt) && (
@@ -570,19 +575,21 @@ export function LiveExecutionView(): JSX.Element {
               {latestPrompt.systemPrompt && (
                 <div className="live-exec__prompt-standalone">
                   <div className="live-exec__prompt-label">System prompt</div>
-                  <pre className="live-exec__prompt-pre">{latestPrompt.systemPrompt}</pre>
+                  <pre className="live-exec__prompt-pre" tabIndex={0}>{latestPrompt.systemPrompt}</pre>
                 </div>
               )}
               {latestPrompt.userPrompt && (
                 <div className="live-exec__prompt-standalone">
                   <div className="live-exec__prompt-label">User prompt</div>
-                  <pre className="live-exec__prompt-pre">{latestPrompt.userPrompt}</pre>
+                  <pre className="live-exec__prompt-pre" tabIndex={0}>{latestPrompt.userPrompt}</pre>
                 </div>
               )}
             </div>
           )}
         </section>
       )}
+      </div>
+      </div>
 
       <section className="live-exec__center" aria-label="Conversation">
         <nav className="live-exec__filters" aria-label="Conversation controls" style={{ alignItems: 'center' }}>

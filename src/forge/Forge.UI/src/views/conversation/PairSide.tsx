@@ -58,7 +58,7 @@ export function PairSide(props: {
           {agentName ?? '—'}
         </strong>
         {crewName && (
-          <span style={{ fontSize: 10, color: 'var(--text-tertiary)', whiteSpace: 'nowrap' }}>
+          <span style={{ fontSize: 10, color: 'var(--text-primary)', whiteSpace: 'nowrap' }}>
             {crewName}
           </span>
         )}
@@ -74,7 +74,7 @@ export function PairSide(props: {
             style={{
               fontSize: 10,
               fontFamily: 'var(--font-mono)',
-              color: sameAsOther ? 'rgb(220, 38, 38)' : 'var(--text-tertiary)',
+              color: sameAsOther ? 'var(--danger, rgb(220, 38, 38))' : 'var(--text-primary)',
               whiteSpace: 'nowrap',
               overflow: 'hidden',
               textOverflow: 'ellipsis',

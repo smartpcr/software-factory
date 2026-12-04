@@ -124,7 +124,18 @@ export function WorkItemRulesView({ rules, busy, onChoose, onReset, onTag }: {
   );
 }
 
-export function WorkItemRulesSection({ productId, workItemId }: { productId: string; workItemId: string }) {
+/**
+ * `collapsible` starts the checklist folded to its one-line head (title, count,
+ * Manage link). The work item execution page uses it so the list does not push
+ * the conversation off screen.
+ */
+export function WorkItemRulesSection({ productId, workItemId, collapsible = false }: {
+  productId: string;
+  workItemId: string;
+  collapsible?: boolean;
+}) {
+  const [collapsed, setCollapsed] = useState(collapsible);
+  const bodyId = useId();
   const [rules, setRules] = useState<WorkItemRules | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -157,25 +168,38 @@ export function WorkItemRulesSection({ productId, workItemId }: { productId: str
 
   const inPrompt = rules?.rules.length ?? 0;
   return (
-    <section className="rx rx-panel" aria-labelledby={`rules-${workItemId}`}>
+    <section className={`rx rx-panel${collapsed ? ' is-collapsed' : ''}`} aria-labelledby={`rules-${workItemId}`}>
       <div className="rx-panel-head">
-        <h3 id={`rules-${workItemId}`} className="rx-panel-title">Policies &amp; rules</h3>
+        <h3 id={`rules-${workItemId}`} className="rx-panel-title">
+          {collapsible
+            ? (
+              <button type="button" className="rx-panel-toggle" aria-expanded={!collapsed} aria-controls={bodyId}
+                onClick={() => setCollapsed((c) => !c)}>
+                <span aria-hidden="true">{collapsed ? '▸' : '▾'}</span> Policies &amp; rules
+              </button>
+            )
+            : <>Policies &amp; rules</>}
+        </h3>
         <span className="rx-panel-meta">
-          {inPrompt} rule{inPrompt === 1 ? '' : 's'} in the next prompt · <Link to="/policies">Manage</Link>
+          {rules ? `${inPrompt} rule${inPrompt === 1 ? '' : 's'} in the next prompt` : 'Loading…'} · <Link to="/policies">Manage</Link>
         </span>
       </div>
       {error && <p className="rx-error" role="alert">{error}</p>}
-      {rules
-        ? (
-          <WorkItemRulesView
-            rules={rules}
-            busy={busy}
-            onChoose={(kind, c, checked) => void set(kind, c.id, choiceAction(c, checked))}
-            onReset={(kind, id) => void set(kind, id, 'clear')}
-            onTag={(tagId, c) => void set('tags', tagId, c === 'auto' ? 'clear' : c)}
-          />
-        )
-        : !error && <p className="rx-empty">Loading…</p>}
+      {!collapsed && (
+        <div id={bodyId}>
+          {rules
+            ? (
+              <WorkItemRulesView
+                rules={rules}
+                busy={busy}
+                onChoose={(kind, c, checked) => void set(kind, c.id, choiceAction(c, checked))}
+                onReset={(kind, id) => void set(kind, id, 'clear')}
+                onTag={(tagId, c) => void set('tags', tagId, c === 'auto' ? 'clear' : c)}
+              />
+            )
+            : !error && <p className="rx-empty">Loading…</p>}
+        </div>
+      )}
     </section>
   );
 }
