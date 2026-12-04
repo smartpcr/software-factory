@@ -8,6 +8,7 @@ import {
   type FilterKey,
   FILTERS,
   filterEvents,
+  coalesceStreamFragments,
   buildPageWindow,
   groupByIteration,
   TranscriptLine,
@@ -343,7 +344,7 @@ export function DocConversationPane({ storyId, docId }: Props) {
   useEffect(() => { setSelectedIter(null); }, [filter, key]);
 
   const filtered = useMemo(
-    () => filterEvents(transcript, filter, null, null, generator?.agentId ?? null, evaluator?.agentId ?? null),
+    () => coalesceStreamFragments(filterEvents(transcript, filter, null, null, generator?.agentId ?? null, evaluator?.agentId ?? null)),
     [transcript, filter, generator?.agentId, evaluator?.agentId],
   );
   const iterations = useMemo(() => groupByIteration(filtered), [filtered]);

@@ -16,6 +16,7 @@ import {
   type FilterKey,
   FILTERS,
   filterEvents,
+  coalesceStreamFragments,
   buildPageWindow,
   groupByIteration,
   TranscriptLine,
@@ -53,7 +54,7 @@ export function LiveExecutionView(): JSX.Element {
   const evalCrewId = snapshot?.evaluatorCrewId ?? null;
   const genAgentId = snapshot?.generatorAgentId ?? null;
   const evalAgentId = snapshot?.evaluatorAgentId ?? null;
-  const filtered = useMemo(() => filterEvents(transcript, filter, genCrewId, evalCrewId, genAgentId, evalAgentId), [transcript, filter, genCrewId, evalCrewId, genAgentId, evalAgentId]);
+  const filtered = useMemo(() => coalesceStreamFragments(filterEvents(transcript, filter, genCrewId, evalCrewId, genAgentId, evalAgentId)), [transcript, filter, genCrewId, evalCrewId, genAgentId, evalAgentId]);
 
   // Phase 19 — group filtered events by iteration for paged display.
   const iterations = useMemo(() => groupByIteration(filtered), [filtered]);

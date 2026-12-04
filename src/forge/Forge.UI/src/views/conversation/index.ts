@@ -3,6 +3,7 @@ export {
   type IterationGroup,
   FILTERS,
   filterEvents,
+  coalesceStreamFragments,
   buildPageWindow,
   groupByIteration,
   isBuildEvent,

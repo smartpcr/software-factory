@@ -8,6 +8,7 @@ import {
   type FilterKey,
   FILTERS,
   filterEvents,
+  coalesceStreamFragments,
   buildPageWindow,
   groupByIteration,
   TranscriptLine,
@@ -225,7 +226,7 @@ export function WorkstreamConversationPane({ workstreamId, wsStatus }: Props) {
 
   const filtered = useMemo(
     () => {
-      const base = filterEvents(transcript, filter, generatorCrewId, evaluatorCrewId, generatorAgentId, evaluatorAgentId);
+      const base = coalesceStreamFragments(filterEvents(transcript, filter, generatorCrewId, evaluatorCrewId, generatorAgentId, evaluatorAgentId));
       if (!logsOnly) return base;
       return base.filter(hasLogAttachment);
     },

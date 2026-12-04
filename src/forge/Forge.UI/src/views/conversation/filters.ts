@@ -410,6 +410,72 @@ export function availableTabs(
   return set;
 }
 
+// The agent backends stream a reply as one transcript event per fragment
+// ("Real Credential", " Manager works. Now tr", "ying the STORE-1", …) and,
+// for the visible reply, close it with one more event holding the whole
+// text. Rendered one row each, a single sentence spread over a dozen rows.
+const STREAM_FRAGMENT_KINDS = new Set([
+  'task.token', 'task.reasoning',
+  'story.agent-token', 'story.agent-reasoning',
+]);
+
+function fragmentText(p: Record<string, unknown> | null): string {
+  if (!p) return '';
+  if (typeof p.text === 'string') return p.text;
+  if (typeof p.delta === 'string') return p.delta;
+  return '';
+}
+
+/**
+ * Join each run of streamed fragments into one event, so the conversation
+ * shows a reply or a stretch of reasoning as one row. A run is consecutive
+ * events (in time order) of the same stream kind from the same agent and
+ * invocation; any other event ends it. When an event repeats the text
+ * gathered so far, it is the closing full message and replaces the
+ * fragments instead of doubling them. The joined event keeps the first
+ * fragment's id and time, so its row key stays stable while live fragments
+ * keep arriving. Every other event passes through unchanged.
+ */
+export function coalesceStreamFragments(events: TaskTranscriptEvent[]): TaskTranscriptEvent[] {
+  const out: TaskTranscriptEvent[] = [];
+  let run: { first: TaskTranscriptEvent; key: string; text: string; count: number; closed: boolean } | null = null;
+
+  const flush = () => {
+    if (!run) return;
+    if (run.count === 1) {
+      out.push(run.first);
+    } else {
+      const p = (run.first.payload as Record<string, unknown> | null) ?? {};
+      out.push({ ...run.first, payload: { ...p, text: run.text.trim(), delta: undefined, fragments: run.count } });
+    }
+    run = null;
+  };
+
+  for (const e of events) {
+    if (!STREAM_FRAGMENT_KINDS.has(e.kind)) {
+      flush();
+      out.push(e);
+      continue;
+    }
+    const p = (e.payload as Record<string, unknown> | null) ?? null;
+    const agent = e.agentId || (p?.agentId as string) || '';
+    const invocation = (p?.invocationId as string) || '';
+    const key = `${e.kind}|${agent}|${invocation}`;
+    const text = fragmentText(p);
+    if (run && run.key === key && !run.closed) {
+      const isWholeMessage = run.text.length > 0 && text.length >= run.text.length && text.startsWith(run.text);
+      run.text = isWholeMessage ? text : run.text + text;
+      run.closed = isWholeMessage;
+      run.count += 1;
+      continue;
+    }
+    flush();
+    run = { first: e, key, text, count: 1, closed: false };
+  }
+  flush();
+  return out;
+}
+
 /// Build a windowed page list: first, last, and a window around the
 /// active page, with 'ellipsis' markers for gaps.  E.g. for 33 pages
 /// and active=16: [0, 'ellipsis', 14, 15, 16, 17, 18, 'ellipsis', 32]
