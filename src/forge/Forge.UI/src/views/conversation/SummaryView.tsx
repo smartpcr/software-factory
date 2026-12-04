@@ -3,6 +3,7 @@
 import ReactMarkdown from 'react-markdown';
 import type { DeliverableShape } from '@/realtime/useTaskLiveStore';
 import { collapseRepeatedText } from './collapseRepeatedText';
+import type { UnfinishedIteration } from './filters';
 
 /** Compact token formatter (mirrors IterKpiStrip). */
 function formatTok(v: number): string {
@@ -34,8 +35,18 @@ export function SummaryView(props: {
    * → the stat is omitted (backend didn't report reasoning this iter).
    */
   reasoningTokens?: number | null;
+  /** Set when the selected page is an iteration that started but has no result yet. */
+  unfinished?: UnfinishedIteration | null;
 }): JSX.Element {
-  const { deliverable, loading, dispatched, notesByIter, reasoningTokens } = props;
+  const { deliverable, loading, dispatched, notesByIter, reasoningTokens, unfinished } = props;
+  if (!deliverable && unfinished) {
+    return (
+      <div className="live-exec__empty">
+        Iteration {unfinished.iter} started {new Date(unfinished.startedAt).toLocaleString()} and has no result yet.
+        <div className="live-exec__empty-cta">Its summary appears here when the iteration finishes.</div>
+      </div>
+    );
+  }
   if (!deliverable) {
     return (
       <div className="live-exec__empty">

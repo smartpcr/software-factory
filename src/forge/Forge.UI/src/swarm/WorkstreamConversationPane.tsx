@@ -20,6 +20,7 @@ import {
   type IterKpi,
   ContextUsageBar,
   PromptView,
+  unfinishedIteration,
 } from '@/views/conversation';
 import { WorktreePane } from './WorktreePane';
 import { BuildPane } from './BuildPane';
@@ -242,6 +243,9 @@ export function WorkstreamConversationPane({ workstreamId, wsStatus }: Props) {
 
   // Summary mode iteration source — straight from the snapshot's deliverables.
   const summaryIters = snapshot?.deliverables ?? [];
+  // The iteration under way has no stored result yet; give it the last page.
+  const lastFinishedIter = summaryIters.reduce((m, d) => Math.max(m, d.iter), 0);
+  const unfinished = useMemo(() => unfinishedIteration(transcript, lastFinishedIter), [transcript, lastFinishedIter]);
 
   const isSummaryMode = filter === 'summary';
   const isWorktreeMode = filter === 'worktree';
@@ -249,7 +253,7 @@ export function WorkstreamConversationPane({ workstreamId, wsStatus }: Props) {
   const isPromptMode = filter === 'prompt';
   const isToolsMode = filter === 'tools';
   const isOperatorMode = filter === 'operator';
-  const totalIters = isSummaryMode ? summaryIters.length : iterations.length;
+  const totalIters = isSummaryMode ? summaryIters.length + (unfinished ? 1 : 0) : iterations.length;
   const activeIter = selectedIter ?? (totalIters > 0 ? totalIters - 1 : 0);
   const visibleEvents = !isSummaryMode && !isWorktreeMode && !isBuildMode && !isPromptMode && !isToolsMode && !isOperatorMode && totalIters > 0
     ? iterations[activeIter]?.events ?? []
@@ -366,12 +370,12 @@ export function WorkstreamConversationPane({ workstreamId, wsStatus }: Props) {
   // the operator is actually looking at when the live transcript extends
   // past the last persisted Deliverable row.
   const activeIterNumber = (isSummaryMode
-      ? summaryIters[activeIter]?.iter
+      ? summaryIters[activeIter]?.iter ?? (activeIter === summaryIters.length ? unfinished?.iter : undefined)
       : iterations[activeIter]?.iter)
     ?? (iterations.length > 0 ? iterations[iterations.length - 1].iter : null)
     ?? (iterKpis.length > 0 ? iterKpis[iterKpis.length - 1].iter : null);
 
-  const currentIteration = snapshot?.currentIteration ?? (summaryIters.length > 0 ? summaryIters[summaryIters.length - 1].iter : 0);
+  const currentIteration = Math.max(snapshot?.currentIteration ?? lastFinishedIter, unfinished?.iter ?? 0);
   const maxIterations = snapshot?.maxIterations ?? 0;
   const budgetSeconds = snapshot?.budgetSeconds ?? 0;
 
@@ -576,9 +580,13 @@ export function WorkstreamConversationPane({ workstreamId, wsStatus }: Props) {
           >◂</button>
           {buildPageWindow(totalIters, activeIter).map((slot, i) => {
             if (slot === 'ellipsis') return <span key={`e${i}`} className="live-exec__iter-pager-ellipsis">…</span>;
-            const slotLabel  = isSummaryMode ? `Iteration ${summaryIters[slot].iter}` : iterations[slot].label;
-            const slotScore  = isSummaryMode ? summaryIters[slot].score   : iterations[slot].score;
-            const slotVerdict = isSummaryMode ? summaryIters[slot].verdict : iterations[slot].verdict;
+            const summarySlot = isSummaryMode ? summaryIters[slot] : undefined;
+            const slotRunning = isSummaryMode && !summarySlot;
+            const slotLabel  = isSummaryMode
+              ? (summarySlot ? `Iteration ${summarySlot.iter}` : `Iteration ${unfinished?.iter}: no result yet`)
+              : iterations[slot].label;
+            const slotScore  = isSummaryMode ? summarySlot?.score ?? null : iterations[slot].score;
+            const slotVerdict = isSummaryMode ? summarySlot?.verdict ?? null : iterations[slot].verdict;
             return (
               <button
                 key={slot}
@@ -591,6 +599,7 @@ export function WorkstreamConversationPane({ workstreamId, wsStatus }: Props) {
                 {slotScore != null && (
                   <span className={`live-exec__iter-pager-score ${slotVerdict ?? ''}`}>{slotScore}</span>
                 )}
+                {slotRunning && <span className="live-exec__iter-pager-score running">…</span>}
               </button>
             );
           })}
@@ -651,6 +660,7 @@ export function WorkstreamConversationPane({ workstreamId, wsStatus }: Props) {
             loading={live?.loading === true}
             dispatched={transcript.length > 0 || summaryIters.length > 0}
             notesByIter={notesByIter}
+            unfinished={activeSummary ? null : unfinished}
             reasoningTokens={activeSummary
               ? iterKpis.find((k) => k.iter === activeSummary.iter)?.reasoningTokens ?? null
               : null}

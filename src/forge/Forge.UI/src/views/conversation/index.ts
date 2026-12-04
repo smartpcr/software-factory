@@ -1,6 +1,7 @@
 export {
   type FilterKey,
   type IterationGroup,
+  type UnfinishedIteration,
   FILTERS,
   filterEvents,
   coalesceStreamFragments,
@@ -9,6 +10,7 @@ export {
   isBuildEvent,
   countActiveBuildFailures,
   availableTabs,
+  unfinishedIteration,
 } from './filters';
 export { TranscriptLine, renderPayload, hasLogAttachment } from './TranscriptLine';
 export { SummaryView } from './SummaryView';

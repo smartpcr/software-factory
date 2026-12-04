@@ -825,6 +825,8 @@
 .live-exec__iter-pager-score.pass { color: var(--success); }
 .live-exec__iter-pager-score.iterate { color: var(--warning); }
 .live-exec__iter-pager-score.reject { color: var(--danger); }
+/* The iteration under way, which has no score yet. */
+.live-exec__iter-pager-score.running { color: var(--text-primary); background: var(--bg-sunken); }
 .live-exec__iter-pager-ellipsis {
   color: var(--text-tertiary);
   font-size: 11px;

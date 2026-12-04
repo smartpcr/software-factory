@@ -25,6 +25,7 @@ import {
   renderPayload,
   SummaryView,
   PairSide,
+  unfinishedIteration,
 } from './conversation';
 
 type RailTab = 'worktree' | 'tokens' | 'progress' | 'comments' | 'builds';
@@ -73,6 +74,9 @@ export function LiveExecutionView(): JSX.Element {
     for (const d of ds) byIter.set(d.iter, d);
     return Array.from(byIter.values()).sort((a, b) => a.iter - b.iter);
   }, [snapshot?.deliverables]);
+  // The iteration under way has no stored result yet; give it the last page.
+  const lastFinishedIter = summaryIters.reduce((m, d) => Math.max(m, d.iter), 0);
+  const unfinished = useMemo(() => unfinishedIteration(transcript, lastFinishedIter), [transcript, lastFinishedIter]);
 
   // Resume eligibility + mode — single button that branches on the last
   // deliverable's verdict (pass → delivery replay; iterate/stalled → continue
@@ -113,7 +117,7 @@ export function LiveExecutionView(): JSX.Element {
 
   const isSummaryMode = filter === 'summary';
   const isBuildMode = filter === 'build';
-  const pagerLength = isSummaryMode ? summaryIters.length : iterations.length;
+  const pagerLength = isSummaryMode ? summaryIters.length + (unfinished ? 1 : 0) : iterations.length;
   const totalIters = pagerLength;
   const [selectedIter, setSelectedIter] = useState<number | null>(null);
   // Reset selection when filter changes so we never index out of bounds and
@@ -634,9 +638,13 @@ export function LiveExecutionView(): JSX.Element {
             </button>
             {buildPageWindow(totalIters, activeIter).map((slot, i) => {
               if (slot === 'ellipsis') return <span key={`e${i}`} className="live-exec__iter-pager-ellipsis">…</span>;
-              const slotLabel  = isSummaryMode ? `Iteration ${summaryIters[slot].iter}` : iterations[slot].label;
-              const slotScore  = isSummaryMode ? summaryIters[slot].score   : iterations[slot].score;
-              const slotVerdict = isSummaryMode ? summaryIters[slot].verdict : iterations[slot].verdict;
+              const summarySlot = isSummaryMode ? summaryIters[slot] : undefined;
+              const slotRunning = isSummaryMode && !summarySlot;
+              const slotLabel  = isSummaryMode
+                ? (summarySlot ? `Iteration ${summarySlot.iter}` : `Iteration ${unfinished?.iter}: no result yet`)
+                : iterations[slot].label;
+              const slotScore  = isSummaryMode ? summarySlot?.score ?? null : iterations[slot].score;
+              const slotVerdict = isSummaryMode ? summarySlot?.verdict ?? null : iterations[slot].verdict;
               return (
                 <button
                   key={slot}
@@ -651,6 +659,7 @@ export function LiveExecutionView(): JSX.Element {
                       {slotScore}
                     </span>
                   )}
+                  {slotRunning && <span className="live-exec__iter-pager-score running">…</span>}
                 </button>
               );
             })}
@@ -687,7 +696,7 @@ export function LiveExecutionView(): JSX.Element {
         ) : (
         <div className="live-exec__transcript" style={{ userSelect: 'text' }}>
           {isSummaryMode ? (
-            <SummaryView deliverable={activeSummary} loading={!!entry?.loading} dispatched={snapshot?.autoDispatchedAt != null} />
+            <SummaryView deliverable={activeSummary} loading={!!entry?.loading} dispatched={snapshot?.autoDispatchedAt != null} unfinished={activeSummary ? null : unfinished} />
           ) : isBuildMode ? (
             <BuildPane workItemId={workItemId} />
           ) : (

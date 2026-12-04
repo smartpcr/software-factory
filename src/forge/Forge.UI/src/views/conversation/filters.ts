@@ -555,3 +555,27 @@ export function groupByIteration(events: TaskTranscriptEvent[]): IterationGroup[
     g.events.some((e) => !ITER_BOUNDARY_KINDS.has(e.kind));
   return groups.filter((g, i) => i === groups.length - 1 || hasContent(g));
 }
+
+/** An iteration that has started but has no stored result yet. */
+export interface UnfinishedIteration {
+  iter: number;
+  startedAt: string;
+}
+
+/**
+ * The Summary pager lists stored results, and a result is stored only when an
+ * iteration finishes, so the iteration under way had no page (7.4-e2e on
+ * 2026-12-04 showed "7" as the latest while iteration 8 ran). This returns the
+ * latest iteration that started after the last stored result. A retried
+ * iteration logs "started" again with the same number; the first start is kept.
+ */
+export function unfinishedIteration(events: TaskTranscriptEvent[], lastFinishedIter: number): UnfinishedIteration | null {
+  let found: UnfinishedIteration | null = null;
+  for (const e of events) {
+    if (e.kind !== 'task.iteration.started') continue;
+    const iter = (e.payload as { iter?: unknown } | null)?.iter;
+    if (typeof iter !== 'number' || iter <= lastFinishedIter) continue;
+    if (found === null || iter > found.iter) found = { iter, startedAt: e.at };
+  }
+  return found;
+}
