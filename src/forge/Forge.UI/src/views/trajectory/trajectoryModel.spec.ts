@@ -159,6 +159,25 @@ describe('the PR reviewer\'s run (story.agent-* events, no role and no call ids)
   });
 });
 
+describe('an iteration that starts again', () => {
+  it('stays one turn when a retry or resume logs "started" again with the same number', () => {
+    const traj = buildTrajectory([
+      ev('task.iteration.started', 0, { iter: 6 }),
+      ev('task.impl.spawn-finished', 1, { success: false, exceptionType: 'ParkedByAnswerException', message: 'Parked by the answer to \'a\'' }),
+      ev('task.impl.spawn-started', 60, {}),
+      ev('task.iteration.resumed', 61, { resumeFromIter: 5, nextIter: 6 }),
+      ev('task.iteration.started', 61, { iter: 6 }),
+      ev('task.impl.spawn-finished', 62, { success: false, exceptionType: 'ParkedByAnswerException', message: 'Parked by the answer to \'b\'' }),
+      ev('task.iteration.started', 120, { iter: 7 }),
+    ]);
+    expect(traj.turns.map((t) => t.label)).toEqual(['Iteration 6', 'Iteration 7']);
+    const six = traj.turns[0];
+    expect(six.startedAt).toBe(T0);
+    expect(six.endedAt).toBe(T0 + 62000);
+    expect(six.groups.flatMap((g) => g.steps.flatMap((s) => s.records)).filter((r) => r.title.includes('spawn-finished'))).toHaveLength(2);
+  });
+});
+
 describe('worktree ticks', () => {
   it('are their own kind, summarised as the uncommitted files, branch diff and head commit', () => {
     const traj = buildTrajectory([

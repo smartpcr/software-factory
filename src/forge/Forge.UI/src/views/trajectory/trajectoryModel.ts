@@ -305,7 +305,11 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[]): Traject
     const at = time(e);
 
     if (kind === 'task.iteration.started') {
-      newTurn(num(p.iter), at, e.id);
+      // A retried or resumed iteration logs "started" again with the same
+      // number; it continues the same turn rather than opening a second one.
+      const iter = num(p.iter);
+      const last = turns[turns.length - 1];
+      if (!(last && iter !== null && last.iter === iter)) newTurn(iter, at, e.id);
       continue;
     }
     const turn = currentTurn(e);

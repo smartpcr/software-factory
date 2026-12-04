@@ -365,17 +365,37 @@ public sealed class NoProgressException : Exception
 public sealed class ParkedByAnswerException : Exception
 {
     public ParkedByAnswerException(string questionId, string answer)
-        : base($"Parked by the answer to '{questionId}': {answer}")
+        : this(new[] { (questionId, answer) })
     {
-        this.QuestionId = questionId;
-        this.Answer = answer;
     }
 
-    /// <summary>The question's stable id (ExternalId).</summary>
+    /// <summary>Every answer that parks the work at once, so one Retry resumes it.</summary>
+    public ParkedByAnswerException(IReadOnlyList<(string QuestionId, string Answer)> parks)
+        : base(Describe(parks, "Parked by the answer to ", "Parked by the answers to ", quote: false))
+    {
+        if (parks.Count == 0) throw new ArgumentException("At least one park is required.", nameof(parks));
+        this.Parks = parks;
+        this.QuestionId = parks[0].QuestionId;
+        this.Answer = parks[0].Answer;
+    }
+
+    /// <summary>The first question's stable id (ExternalId).</summary>
     public string QuestionId { get; }
 
-    /// <summary>The operator's answer, one of the question's park choices.</summary>
+    /// <summary>The operator's answer to the first question, one of its park choices.</summary>
     public string Answer { get; }
+
+    /// <summary>Every parking question and answer, in the order the questions were asked.</summary>
+    public IReadOnlyList<(string QuestionId, string Answer)> Parks { get; }
+
+    /// <summary>The workstream's stall reason, addressed to the operator.</summary>
+    public string StallReason =>
+        Describe(this.Parks, "Parked by your answer to ", "Parked by your answers to ", quote: true)
+        + ". It will not iterate until you click Retry.";
+
+    private static string Describe(IReadOnlyList<(string QuestionId, string Answer)> parks, string one, string many, bool quote) =>
+        (parks.Count == 1 ? one : many)
+        + string.Join("; ", parks.Select(p => $"'{p.QuestionId}': {(quote ? $"\"{p.Answer}\"" : p.Answer)}"));
 }
 
 /// <summary>

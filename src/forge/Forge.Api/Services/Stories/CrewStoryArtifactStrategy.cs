@@ -669,21 +669,25 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// impl-path prompts silently drop the operator's pinned decisions.</para>
     /// </summary>
     /// <summary>
-    /// The open question of <paramref name="workItemId"/> whose answer parks the work and
-    /// has not been applied yet (<see cref="QuestionOptions.FindParkInForce"/>), stamped as
-    /// applied so a later Retry resumes the work; null when none.
+    /// The questions of <paramref name="workItemId"/> whose answers park the work and have
+    /// not been applied yet (<see cref="QuestionOptions.FindParksInForce"/>), all stamped as
+    /// applied together so the next Retry resumes the work; empty when none.
     /// </summary>
-    internal static async Task<DeliverableQuestionRow?> ApplyParkAnswerAsync(IServiceScopeFactory scopeFactory, string workItemId, CancellationToken ct)
+    internal static async Task<IReadOnlyList<DeliverableQuestionRow>> ApplyParkAnswersAsync(IServiceScopeFactory scopeFactory, string workItemId, CancellationToken ct)
     {
-        if (string.IsNullOrEmpty(workItemId)) return null;
+        if (string.IsNullOrEmpty(workItemId)) return Array.Empty<DeliverableQuestionRow>();
         using var scope = scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
         var rows = await db.DeliverableQuestions.Where(q => q.WorkItemId == workItemId).ToListAsync(ct);
-        var park = QuestionOptions.FindParkInForce(rows);
-        if (park is null) return null;
-        park.ExplanationJson = QuestionOptions.WithParkApplied(park.ExplanationJson, DateTimeOffset.UtcNow);
+        var parks = QuestionOptions.FindParksInForce(rows);
+        if (parks.Count == 0) return parks;
+        var now = DateTimeOffset.UtcNow;
+        foreach (var park in parks)
+        {
+            park.ExplanationJson = QuestionOptions.WithParkApplied(park.ExplanationJson, now);
+        }
         await db.SaveChangesAsync(ct);
-        return park;
+        return parks;
     }
 
     /// <summary>
@@ -8040,9 +8044,9 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             // An answer that parks the work ("pause until the repair merges") stops
             // the loop before any agent runs; the orchestrator stalls the workstream
             // with the answer as its reason, and Retry resumes it.
-            if (isImplPhase && await ApplyParkAnswerAsync(this.scopeFactory, workItemId, iterCt) is { } park)
+            if (isImplPhase && await ApplyParkAnswersAsync(this.scopeFactory, workItemId, iterCt) is { Count: > 0 } parks)
             {
-                throw new ParkedByAnswerException(park.ExternalId, park.Answer!.Trim());
+                throw new ParkedByAnswerException(parks.Select(p => (p.ExternalId, p.Answer!.Trim())).ToList());
             }
 
             var baseMergeNote = iter > 1 && !string.IsNullOrWhiteSpace(iterationBaseBranch)

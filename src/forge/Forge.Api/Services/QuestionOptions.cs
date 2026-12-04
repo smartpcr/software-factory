@@ -72,18 +72,28 @@ public static class QuestionOptions
     /// operator's Retry resumes the work; answering with a park choice again (a newer
     /// AnsweredAt) parks it again.
     /// </summary>
-    public static DeliverableQuestionRow? FindParkInForce(IEnumerable<DeliverableQuestionRow> rows)
+    public static DeliverableQuestionRow? FindParkInForce(IEnumerable<DeliverableQuestionRow> rows) =>
+        FindParksInForce(rows).FirstOrDefault();
+
+    /// <summary>
+    /// Every question (latest row of its id) whose answer parks the work and has not been
+    /// applied yet, in the order the questions were first asked. Applying them together
+    /// lets one Retry resume the work: applying one at a time made each Retry stall again
+    /// on the next park (harness:DSH-M4 stage 7.3, 2026-12-04, parked twice in a row).
+    /// </summary>
+    public static IReadOnlyList<DeliverableQuestionRow> FindParksInForce(IEnumerable<DeliverableQuestionRow> rows)
     {
-        foreach (var byId in rows.GroupBy(q => q.ExternalId, StringComparer.OrdinalIgnoreCase))
+        var parks = new List<DeliverableQuestionRow>();
+        foreach (var byId in rows.GroupBy(q => q.ExternalId, StringComparer.OrdinalIgnoreCase).OrderBy(g => g.Min(q => q.Id)))
         {
             var latest = byId.OrderByDescending(q => q.Iter).ThenByDescending(q => q.Id).First();
             if (string.IsNullOrWhiteSpace(latest.Answer) || latest.AnsweredAt is not { } answeredAt) continue;
             var answer = latest.Answer.Trim();
             if (!byId.Any(q => ParkChoices(q.ExplanationJson).Contains(answer, StringComparer.OrdinalIgnoreCase))) continue;
             if (byId.Any(q => ParkAppliedAt(q.ExplanationJson) is { } applied && applied >= answeredAt)) continue;
-            return latest;
+            parks.Add(latest);
         }
-        return null;
+        return parks;
     }
 
     private static DateTimeOffset? ParkAppliedAt(string? explanationJson) =>

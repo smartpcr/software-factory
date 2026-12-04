@@ -122,12 +122,11 @@ public class ParkAnswerTests
         }
 
         var scopes = f.Services.GetRequiredService<IServiceScopeFactory>();
-        var park = await CrewStoryArtifactStrategy.ApplyParkAnswerAsync(scopes, id, default);
-        var again = await CrewStoryArtifactStrategy.ApplyParkAnswerAsync(scopes, id, default);
+        var parks = await CrewStoryArtifactStrategy.ApplyParkAnswersAsync(scopes, id, default);
+        var again = await CrewStoryArtifactStrategy.ApplyParkAnswersAsync(scopes, id, default);
 
-        Assert.NotNull(park);
-        Assert.Equal("wait", park!.ExternalId);
-        Assert.Null(again);
+        Assert.Equal("wait", Assert.Single(parks).ExternalId);
+        Assert.Empty(again);
         using (var scope = f.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
@@ -136,11 +135,56 @@ public class ParkAnswerTests
         }
     }
 
-    private static DeliverableQuestionRow Row(int iter, string? answer, DateTimeOffset? answeredAt, bool parks) => new()
+    /// <summary>
+    /// Two answers that each park the work are applied together, so one Retry resumes it.
+    /// harness:DSH-M4 stage 7.3 (2026-12-04) applied one per Retry and stalled twice.
+    /// </summary>
+    [Fact]
+    public async Task ApplyParkAnswers_applies_every_park_at_once_so_one_retry_resumes()
+    {
+        const string id = "ws-park-two";
+        using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot host + migrations */ }
+        using (var scope = f.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            var first = Row(1, Pause, Answered, parks: true, externalId: "review");
+            var second = Row(1, Pause, Answered, parks: true, externalId: "entry");
+            first.Id = 0;
+            second.Id = 0;
+            first.WorkItemId = second.WorkItemId = id;
+            db.DeliverableQuestions.AddRange(first, second);
+            await db.SaveChangesAsync();
+        }
+
+        var scopes = f.Services.GetRequiredService<IServiceScopeFactory>();
+        var parks = await CrewStoryArtifactStrategy.ApplyParkAnswersAsync(scopes, id, default);
+        var afterRetry = await CrewStoryArtifactStrategy.ApplyParkAnswersAsync(scopes, id, default);
+
+        Assert.Equal(new[] { "review", "entry" }, parks.Select(p => p.ExternalId));
+        Assert.Empty(afterRetry);
+    }
+
+    [Fact]
+    public void The_stall_reason_names_every_parking_answer()
+    {
+        var one = new ParkedByAnswerException("review", "A reviewer approves");
+        var two = new ParkedByAnswerException(new[] { ("review", "A reviewer approves"), ("entry", Pause) });
+
+        Assert.Equal("Parked by the answer to 'review': A reviewer approves", one.Message);
+        Assert.Equal("Parked by your answer to 'review': \"A reviewer approves\". It will not iterate until you click Retry.", one.StallReason);
+        Assert.Equal($"Parked by the answers to 'review': A reviewer approves; 'entry': {Pause}", two.Message);
+        Assert.Equal(
+            $"Parked by your answers to 'review': \"A reviewer approves\"; 'entry': \"{Pause}\". It will not iterate until you click Retry.",
+            two.StallReason);
+        Assert.Equal("review", two.QuestionId);
+    }
+
+    private static DeliverableQuestionRow Row(int iter, string? answer, DateTimeOffset? answeredAt, bool parks, string externalId = "wait") => new()
     {
         Id = iter,
         WorkItemId = "ws-park",
-        ExternalId = "wait",
+        ExternalId = externalId,
         Iter = iter,
         Text = "How should this wait?",
         Kind = "choice",

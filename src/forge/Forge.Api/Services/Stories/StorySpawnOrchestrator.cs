@@ -2772,9 +2772,7 @@ public sealed class StorySpawnOrchestrator
                 if (parkRow is not null && parkRow.Status is not "cancelled" and not "complete")
                 {
                     parkRow.Status = WorkstreamStatuses.Stalled;
-                    parkRow.StallReason =
-                        $"Parked by your answer to '{pbe.QuestionId}': \"{pbe.Answer}\". "
-                        + "It will not iterate until you click Retry.";
+                    parkRow.StallReason = pbe.StallReason;
                     await parkDb.SaveChangesAsync(CancellationToken.None);
                     await EmitChange(hub, "ws-stalled", spawn, CancellationToken.None);
                 }
