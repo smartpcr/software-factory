@@ -8618,6 +8618,49 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 }, agentId: genAgentId, crewId: crew.Id, ct: iterCt);
             }
 
+            // A turn the hard wall-clock budget cut off while it was still
+            // changing the worktree is graded, not failed. Failing it scored a
+            // productive turn 0, skipped the evaluator, and after
+            // GeneratorTimeoutStallThreshold such turns in a row stalled a loop
+            // that was converging (harness:DSH-M4 stage 7.3-e2e, 2026-12-04:
+            // iters 12 and 13 each committed scenario drivers, the score stood at
+            // 89 of a 90 pass mark, and the stage stalled after $1,884). A
+            // timeout that changed nothing stays a failure and still counts
+            // toward the stall.
+            if (IsTimeoutFailure(failureReason))
+            {
+                var changedAtBudget = 0;
+                if (editedPathsThisIter.Count == 0)
+                {
+                    try
+                    {
+                        changedAtBudget = (await this.git.GetChangedFilesAsync(
+                            repo: null, worktreePath: workspace, ct: iterCt)).Count;
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        this.logger?.LogDebug(ex,
+                            "Budget-end check: GetChangedFilesAsync threw for {Workspace}; the timed-out turn stays a failure.",
+                            workspace);
+                    }
+                }
+
+                if (GradesTimedOutTurn(failureReason, editedPathsThisIter.Count, changedAtBudget))
+                {
+                    output.Append(BudgetEndNote);
+                    await this.taskChannel.EmitAsync(workItemId, "task.generator.ended-at-budget", new
+                    {
+                        iter,
+                        invocationId = invocation.InvocationId,
+                        reason = failureReason,
+                        editedFiles = editedPathsThisIter.Count,
+                        changedFiles = changedAtBudget,
+                        note = "The turn reached its wall-clock budget while it was still changing the worktree, so Forge ended it and is grading the iteration instead of failing it.",
+                    }, agentId: genAgentId, crewId: crew.Id, ct: iterCt);
+                    failureReason = null;
+                }
+            }
+
             // 2026-05-13 root-cause fix -- when the dispatcher emitted a
             // Failed event (per-task max-turns cap, hard timeout,
             // transport silent, CLI exit), short-circuit the post-loop
@@ -10407,6 +10450,34 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
 
         return (agentId, context, backendStr, invokeStr);
     }
+
+    /// <summary>
+    /// Appended to the generator output of a turn the hard wall-clock budget
+    /// ended while it was still changing the worktree (see
+    /// <see cref="GradesTimedOutTurn"/>), so the evaluator and the next turn
+    /// know the turn was cut off rather than finished.
+    /// </summary>
+    internal const string BudgetEndNote =
+        "\n\n[Forge] This iteration reached its wall-clock budget while it was still changing files, so Forge ended it "
+        + "and is grading the work so far. In the next iteration, continue from the current worktree and keep each "
+        + "iteration's work smaller: finish and verify one change before starting the next, and run long suites in "
+        + "the background, reading their logs instead of waiting for them inside the iteration.";
+
+    /// <summary>Whether <paramref name="failureReason"/> is the generator's hard wall-clock timeout.</summary>
+    internal static bool IsTimeoutFailure(string? failureReason) =>
+        !string.IsNullOrEmpty(failureReason)
+        && GeneratorFailureKinds.Classify(failureReason) == GeneratorFailureKinds.Timeout;
+
+    /// <summary>
+    /// Whether a generator turn that failed with <paramref name="failureReason"/>
+    /// is graded instead of failed: it hit the hard wall-clock timeout and it
+    /// changed the worktree (it edited <paramref name="editedPaths"/> files
+    /// through its tools, or the worktree holds <paramref name="changedFiles"/>
+    /// uncommitted changes). Any other failure, and a timeout that changed
+    /// nothing, stays a failure.
+    /// </summary>
+    internal static bool GradesTimedOutTurn(string? failureReason, int editedPaths, int changedFiles) =>
+        IsTimeoutFailure(failureReason) && (editedPaths > 0 || changedFiles > 0);
 
     private static bool UsesMessageReplayMemory(AgentContext context) =>
         context.Backend == AgentBackend.Claude && context.InvokeMode == AgentInvokeMode.Sdk;
