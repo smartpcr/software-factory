@@ -25,6 +25,8 @@ import { WorktreePane } from './WorktreePane';
 import { BuildPane } from './BuildPane';
 import { ToolsPane } from './ToolsPane';
 import { OperatorPane } from './OperatorPane';
+import { TrajectoryView } from '@/views/trajectory/TrajectoryView';
+import { ViewModeToggle, useConversationViewMode } from '@/views/trajectory/ViewModeToggle';
 
 interface Props {
   /** Workstream id (also the workItemId emitted on the task.{wid} channel by
@@ -60,6 +62,10 @@ export function WorkstreamConversationPane({ workstreamId, wsStatus }: Props) {
   const kpiCollapsed = useChromeCollapseStore((s) => s.conversationKpi);
 
   const [filter, setFilter] = useState<FilterKey>('summary');
+  // Conversation (the readable transcript) or Trajectory (the step ledger
+  // with timing, modelled on DeepSeek Harness). Remembered per browser.
+  const [viewMode, setViewMode] = useConversationViewMode();
+  const isTrajectory = viewMode === 'trajectory';
   // Phase 59 Stage B — "Has logs" overlay toggle. Applies on top of
   // whichever tab is active, hiding events without a `logUrl` payload
   // field. Local-only state — operators flip it ad-hoc when triaging
@@ -453,7 +459,10 @@ export function WorkstreamConversationPane({ workstreamId, wsStatus }: Props) {
           <ContextUsageBar roles={memoryRoles} />
         </div>
       )}
-      <nav className="live-exec__filters" role="tablist" style={{ display: 'flex', alignItems: 'center' }}>
+      <nav className="live-exec__filters" aria-label="Conversation controls" style={{ display: 'flex', alignItems: 'center' }}>
+        <ViewModeToggle mode={viewMode} onChange={setViewMode} />
+        {!isTrajectory && (
+        <div role="tablist" aria-label="Filter" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
         {filtersToRender.map((f) => {
           // Phase 49 follow-up — show a red "✗N" badge on the Build
           // tab when at least one build / test / quality gate is
@@ -497,6 +506,8 @@ export function WorkstreamConversationPane({ workstreamId, wsStatus }: Props) {
             </button>
           );
         })}
+        </div>
+        )}
         <span style={{ flex: 1 }} />
         {/* Phase 59 Stage B — "Has logs" overlay toggle. Hides any event
             whose payload doesn't carry a logUrl (i.e. anything that isn't
@@ -555,7 +566,7 @@ export function WorkstreamConversationPane({ workstreamId, wsStatus }: Props) {
         </button>
       </nav>
 
-      {totalIters > 0 && !isPromptMode && !isOperatorMode && (
+      {!isTrajectory && totalIters > 0 && !isPromptMode && !isOperatorMode && (
         <nav className="live-exec__iter-pager" aria-label="Iteration pager">
           <button
             type="button"
@@ -605,6 +616,20 @@ export function WorkstreamConversationPane({ workstreamId, wsStatus }: Props) {
         </nav>
       )}
 
+      {isTrajectory ? (
+        // The pager row is absent in this view, so pin the view to the
+        // grid's stretching last row rather than an auto-height one.
+        <div style={{ gridRow: 5, minHeight: 0 }}>
+          <TrajectoryView
+            events={transcript}
+            workItemId={workstreamId}
+            hasOlder={hasOlderEvents}
+            loadingOlder={loadingOlder}
+            totalCount={transcriptTotalCount}
+            onLoadOlder={() => void useTaskLiveStore.getState().loadOlderEvents(workstreamId)}
+          />
+        </div>
+      ) : (
       <div className="live-exec__transcript" style={{ userSelect: 'text' }}>
         {isWorktreeMode ? (
           <WorktreePane workItemId={workstreamId} />
@@ -670,6 +695,7 @@ export function WorkstreamConversationPane({ workstreamId, wsStatus }: Props) {
           </>
         )}
       </div>
+      )}
     </div>
   );
 }

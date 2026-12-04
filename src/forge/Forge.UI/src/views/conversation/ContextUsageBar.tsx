@@ -94,6 +94,7 @@ function BarRow({ role, mem }: { role: string; mem: RoleMemory }) {
         {role}
       </span>
       <span
+        role="img"
         aria-label={`${role} context usage ${label}`}
         style={{
           position: 'relative',

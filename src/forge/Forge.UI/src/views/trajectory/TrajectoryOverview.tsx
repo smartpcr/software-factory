@@ -1,0 +1,206 @@
+// The timing overview above the trajectory ledger: every record drawn at its
+// real start and duration on one time axis, one lane per agent role. An
+// answer is split into the wait for the model, its reasoning and its reply
+// (DeepSeek's TTFT / decoding split). As in DeepSeek Harness: drag across the
+// strip to focus the ledger on what was active in that interval, right-click
+// to clear the focus, wheel to zoom around the pointer; Shift+wheel pans and
+// Fit shows the whole run again.
+import { useEffect, useRef, useState } from 'react';
+import { formatDuration, type Trajectory, type TrajRecord } from './trajectoryModel';
+
+export interface OverviewLane { key: string; label: string; records: TrajRecord[] }
+
+interface Props {
+  traj: Trajectory;
+  lanes: OverviewLane[];
+  focus: { from: number; to: number } | null;
+  selectedId: string | null;
+  onFocus: (focus: { from: number; to: number } | null) => void;
+  onSelect: (id: string) => void;
+}
+
+type Range = { from: number; to: number };
+
+const LANE_H = 18;
+const W = 1000;
+const MIN_BAR = 1.2;
+const MIN_SPAN = 1000;
+
+function clock(ms: number): string {
+  return new Date(ms).toLocaleTimeString();
+}
+
+function barTitle(r: TrajRecord): string {
+  const parts = [`#${r.index} ${r.title}`, r.startedAt !== null ? `started ${clock(r.startedAt)}` : '', `took ${formatDuration(r.durationMs)}`];
+  if (r.kind === 'assistant' && r.startedAt !== null && r.firstOutputAt != null) {
+    parts.push(`waited ${formatDuration(r.firstOutputAt - r.startedAt)} for the model`);
+  }
+  if (r.preview) parts.push(r.preview.slice(0, 120));
+  return parts.filter(Boolean).join(' · ');
+}
+
+/** Zoom by `factor` around the fraction `fx` of the visible range, kept inside the full range. */
+export function zoomRange(view: Range, full: Range, fx: number, factor: number): Range | null {
+  const span = view.to - view.from;
+  const next = Math.max(span * factor, MIN_SPAN);
+  if (next >= full.to - full.from) return null;
+  const anchor = view.from + fx * span;
+  return panRange({ from: anchor - fx * next, to: anchor - fx * next + next }, full, 0);
+}
+
+/** Shift the visible range by `shift` ms, kept inside the full range. */
+export function panRange(view: Range, full: Range, shift: number): Range {
+  const span = view.to - view.from;
+  const from = Math.min(Math.max(view.from + shift, full.from), full.to - span);
+  return { from, to: from + span };
+}
+
+export function TrajectoryOverview({ traj, lanes, focus, selectedId, onFocus, onSelect }: Props): JSX.Element {
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const [drag, setDrag] = useState<{ x0: number; x1: number; moved: boolean } | null>(null);
+  const [view, setView] = useState<Range | null>(null);
+  const hasData = traj.startedAt !== null && traj.endedAt !== null && lanes.length > 0;
+  const full: Range = hasData
+    ? { from: traj.startedAt!, to: Math.max(traj.endedAt!, traj.startedAt! + MIN_SPAN) }
+    : { from: 0, to: MIN_SPAN };
+  const fullRef = useRef(full);
+  fullRef.current = full;
+
+  // React's onWheel is passive, so the page would scroll; zoom needs a native listener.
+  useEffect(() => {
+    const el = svgRef.current;
+    if (!el) return undefined;
+    const onWheel = (ev: WheelEvent) => {
+      ev.preventDefault();
+      const box = el.getBoundingClientRect();
+      if (box.width === 0) return;
+      const fx = Math.min(Math.max((ev.clientX - box.left) / box.width, 0), 1);
+      setView((cur) => {
+        const f = fullRef.current;
+        const v = cur ?? f;
+        if (ev.shiftKey || Math.abs(ev.deltaX) > Math.abs(ev.deltaY)) {
+          if (!cur) return null;
+          const delta = ev.deltaX !== 0 ? ev.deltaX : ev.deltaY;
+          return panRange(v, f, (delta / box.width) * (v.to - v.from));
+        }
+        return zoomRange(v, f, fx, ev.deltaY > 0 ? 1.25 : 0.8);
+      });
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [hasData]);
+
+  if (!hasData) {
+    return <div className="traj-overview traj-overview--empty">No timing data yet.</div>;
+  }
+  const dom = view ?? full;
+  const span = dom.to - dom.from;
+  const x = (t: number) => ((t - dom.from) / span) * W;
+  const tAt = (fx: number) => dom.from + (Math.min(Math.max(fx, 0), W) / W) * span;
+  const height = lanes.length * LANE_H + 4;
+
+  const toViewX = (clientX: number): number => {
+    const box = svgRef.current?.getBoundingClientRect();
+    if (!box || box.width === 0) return 0;
+    return ((clientX - box.left) / box.width) * W;
+  };
+
+  const bars: JSX.Element[] = [];
+  lanes.forEach((lane, li) => {
+    const y = li * LANE_H + 3;
+    const h = LANE_H - 6;
+    for (const r of lane.records) {
+      const start = r.startedAt ?? r.endedAt;
+      if (start === null) continue;
+      const end = r.endedAt ?? start;
+      if (end < dom.from || start > dom.to) continue;
+      const selected = r.id === selectedId;
+      const common = {
+        className: `traj-bar traj-bar--${r.kind}${r.status === 'error' ? ' is-error' : ''}${selected ? ' is-selected' : ''}`,
+        onClick: (ev: React.MouseEvent) => { ev.stopPropagation(); onSelect(r.id); },
+      };
+      if (r.kind === 'assistant') {
+        const first = r.firstOutputAt ?? start;
+        const reply = r.replyAt ?? end;
+        const segs: Array<[number, number, string]> = [
+          [start, first, 'wait'], [first, reply, 'think'], [reply, end, 'reply'],
+        ];
+        bars.push(
+          <g key={r.id} {...common}>
+            <title>{barTitle(r)}</title>
+            {segs.filter(([a, b]) => b > a).map(([a, b, part]) => (
+              <rect key={part} className={`traj-seg traj-seg--${part}`} x={x(a)} y={y} width={Math.max(x(b) - x(a), MIN_BAR)} height={h} />
+            ))}
+            {segs.every(([a, b]) => b <= a) && <rect className="traj-seg traj-seg--reply" x={x(start)} y={y} width={MIN_BAR} height={h} />}
+          </g>,
+        );
+        continue;
+      }
+      const instant = end <= start;
+      bars.push(
+        <rect key={r.id} {...common} x={x(start)} y={instant ? y - 1 : y} width={Math.max(x(end) - x(start), instant ? MIN_BAR : MIN_BAR * 1.5)} height={instant ? h + 2 : h}>
+          <title>{barTitle(r)}</title>
+        </rect>,
+      );
+    }
+  });
+
+  const band = drag && drag.moved
+    ? { a: Math.min(drag.x0, drag.x1), b: Math.max(drag.x0, drag.x1) }
+    : focus ? { a: x(focus.from), b: x(focus.to) } : null;
+
+  return (
+    <div className="traj-overview">
+      <div className="traj-overview__lanes">
+        {lanes.map((l) => <div key={l.key} className="traj-overview__lane-label" style={{ height: LANE_H }} aria-hidden="true">{l.label}</div>)}
+        {view && (
+          <button type="button" className="traj-btn traj-overview__fit" onClick={() => setView(null)}>Fit</button>
+        )}
+      </div>
+      <div className="traj-overview__plot">
+        <svg
+          ref={svgRef}
+          role="img"
+          aria-label={`Timing overview from ${clock(dom.from)} to ${clock(dom.to)}, ${formatDuration(span)}. Drag to focus the ledger on an interval, right-click to clear it, wheel to zoom.`}
+          viewBox={`0 0 ${W} ${height}`}
+          preserveAspectRatio="none"
+          height={height}
+          onPointerDown={(ev) => {
+            if (ev.button !== 0) return;
+            const vx = toViewX(ev.clientX);
+            setDrag({ x0: vx, x1: vx, moved: false });
+          }}
+          onPointerMove={(ev) => {
+            if (!drag) return;
+            const vx = toViewX(ev.clientX);
+            const moved = drag.moved || Math.abs(vx - drag.x0) > 4;
+            if (moved && !drag.moved) svgRef.current?.setPointerCapture(ev.pointerId);
+            setDrag({ ...drag, x1: vx, moved });
+          }}
+          onPointerUp={() => {
+            if (drag?.moved) onFocus({ from: tAt(Math.min(drag.x0, drag.x1)), to: tAt(Math.max(drag.x0, drag.x1)) });
+            setDrag(null);
+          }}
+          onPointerCancel={() => setDrag(null)}
+          onContextMenu={(ev) => { ev.preventDefault(); onFocus(null); }}
+        >
+          {lanes.map((l, li) => (
+            <rect key={l.key} className="traj-lane" x={0} y={li * LANE_H} width={W} height={LANE_H} />
+          ))}
+          {traj.turns.filter((t) => t.startedAt !== null && t.startedAt >= dom.from && t.startedAt <= dom.to).map((t) => (
+            <line key={t.id} className="traj-turn-line" x1={x(t.startedAt!)} x2={x(t.startedAt!)} y1={0} y2={height} />
+          ))}
+          {bars}
+          {band && <rect className="traj-focus-band" x={band.a} y={0} width={Math.max(band.b - band.a, MIN_BAR)} height={height} />}
+        </svg>
+        <div className="traj-overview__axis" aria-hidden="true">
+          <span>{clock(dom.from)}</span>
+          {traj.turns.filter((t) => t.startedAt !== null && t.iter !== null && t.startedAt > dom.from && t.startedAt <= dom.to).map((t) => (
+            <span key={t.id} className="traj-overview__turn" style={{ left: `${(x(t.startedAt!) / W) * 100}%` }}>it {t.iter}</span>
+          ))}
+          <span>{clock(dom.to)}</span>
+        </div>
+      </div>
+    </div>
+  );
+}

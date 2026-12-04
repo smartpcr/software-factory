@@ -1,0 +1,565 @@
+// The trajectory view: a step-by-step ledger of what the agents did, built
+// from the same transcript events the conversation view reads. It follows
+// the DeepSeek Harness Trajectory tab (packages/client/ui-trajectory):
+// records grouped by turn and step, one record per model answer (its
+// reasoning and its reply together) and one per tool call (the call and its
+// result together), nested calls under their parent, each with its real
+// start and duration so an overview can draw them on a time axis.
+//
+// Forge's shape maps onto it like this:
+//   turn    = one gen↔eval iteration (task.iteration.started … scored)
+//   group   = one agent run inside it (task.started … task.finished, with
+//             the run's token use and cost), or a stretch of Forge's own
+//             events between runs (gates, verdicts, worktree ticks)
+//   step    = one model answer and the tool calls it made
+//   record  = one row of the ledger
+//
+// This module is pure: the same events always give the same trajectory, so
+// the live view can rebuild it on every new event.
+
+import type { TaskTranscriptEvent } from '@/realtime/useTaskLiveStore';
+
+export type TrajKind = 'prompt' | 'context' | 'assistant' | 'tool' | 'gate' | 'verdict' | 'event';
+export type TrajStatus = 'ok' | 'error' | 'running' | 'skipped';
+
+export interface TrajRecord {
+  /** Stable across rebuilds: derived from the first event or the tool call id. */
+  id: string;
+  /** 1-based position in the whole trajectory, shown as #N. */
+  index: number;
+  kind: TrajKind;
+  title: string;
+  /** One line of content for the ledger. */
+  preview: string;
+  status: TrajStatus | null;
+  /** Epoch ms. For an answer this is when the model was asked (the end of the step before). */
+  startedAt: number | null;
+  /** Answers only: the first streamed fragment, so start → firstOutputAt is the wait for the model. */
+  firstOutputAt?: number | null;
+  /** Answers only: when the reply began after the reasoning. */
+  replyAt?: number | null;
+  endedAt: number | null;
+  durationMs: number | null;
+  role: string | null;
+  agentId: string | null;
+  toolName?: string;
+  toolCallId?: string;
+  input?: string;
+  output?: string;
+  thinking?: string;
+  logUrl?: string;
+  /** Nested tool calls (a call whose parentToolCallId is this call). */
+  children: TrajRecord[];
+  /** Source events, oldest first, for the inspector's Raw tab. */
+  events: TaskTranscriptEvent[];
+}
+
+export interface TrajStep {
+  /** 0 holds what came before the first answer (prompt, resumed memory). */
+  index: number;
+  records: TrajRecord[];
+}
+
+export interface TrajUsage {
+  input: number | null;
+  output: number | null;
+  cacheRead: number | null;
+  cacheWrite: number | null;
+  reasoning: number | null;
+  costUsd: number | null;
+}
+
+export interface TrajGroup {
+  id: string;
+  kind: 'agent' | 'forge';
+  role: string | null;
+  agentId: string | null;
+  model: string | null;
+  invocationId: string | null;
+  startedAt: number | null;
+  endedAt: number | null;
+  /** A run started (task.started or any event of its invocation); a prompt alone does not start one. */
+  started: boolean;
+  finished: boolean;
+  usage: TrajUsage | null;
+  steps: TrajStep[];
+}
+
+export interface TrajTurn {
+  id: string;
+  iter: number | null;
+  label: string;
+  score: number | null;
+  verdict: string | null;
+  costUsd: number | null;
+  startedAt: number | null;
+  endedAt: number | null;
+  groups: TrajGroup[];
+}
+
+export interface Trajectory {
+  turns: TrajTurn[];
+  /** Every record (nested calls included) in ledger order. */
+  records: TrajRecord[];
+  startedAt: number | null;
+  endedAt: number | null;
+}
+
+const GATE_KINDS = /^task\.(build-gate|test-gate|build-failed|build|test)[.-]/;
+const VERDICT_KINDS = new Set([
+  'task.iteration.scored', 'task.iteration.passed', 'task.iteration.rejected',
+  'task.iteration.iterated', 'task.iteration.stalled',
+]);
+const VERDICT_FROM_KIND: Record<string, string> = {
+  'task.iteration.passed': 'pass', 'task.iteration.rejected': 'reject',
+  'task.iteration.stalled': 'stalled', 'task.iteration.iterated': 'iterate',
+};
+/** Who ran: the payload's role, else the review phase or the crew's team. */
+function roleOf(p: Record<string, unknown>): string | null {
+  const role = str(p.role);
+  if (role) return role;
+  const phase = str(p.phase) ?? '';
+  if (phase.startsWith('review-fix:')) return 'review fix';
+  if (phase.startsWith('review:')) return 'reviewer';
+  const team = str(p.team);
+  return team ? team.toLowerCase() : null;
+}
+
+const RUN_META_KINDS = new Set(['task.started', 'task.sessioninfo', 'task.finished']);
+const CONTEXT_KINDS = new Set(['task.memory.resumed', 'task.memory.upserted']);
+
+/** story.agent-* and hyphenated tool kinds name the same things as task.*. */
+export function normalizeKind(kind: string): string {
+  let k = kind.startsWith('story.agent-') ? `task.${kind.slice('story.agent-'.length)}` : kind;
+  if (k === 'task.tool-call') k = 'task.toolcall';
+  if (k === 'task.tool-result') k = 'task.toolresult';
+  return k;
+}
+
+const str = (v: unknown): string | null => (typeof v === 'string' && v.length > 0 ? v : null);
+const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const time = (e: TaskTranscriptEvent): number | null => {
+  const t = Date.parse(e.at);
+  return Number.isFinite(t) ? t : null;
+};
+const payloadOf = (e: TaskTranscriptEvent): Record<string, unknown> =>
+  (e.payload && typeof e.payload === 'object' ? e.payload as Record<string, unknown> : {});
+
+function oneLine(s: string, max = 240): string {
+  const flat = s.replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+function tryJson(s: string | null): unknown {
+  if (!s) return null;
+  try { return JSON.parse(s); } catch { return null; }
+}
+
+/** Pretty-print JSON text; anything else comes back as it was. */
+export function prettyJson(s: string | undefined): string | undefined {
+  if (!s) return s;
+  const v = tryJson(s);
+  return v !== null && typeof v === 'object' ? JSON.stringify(v, null, 2) : s;
+}
+
+/** A tool result payload is usually {"content": "...", "detailedContent": "..."}; show the content. */
+export function toolResultText(payload: string | null): string {
+  if (!payload) return '';
+  const v = tryJson(payload) as Record<string, unknown> | null;
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    const c = str(v.content) ?? str(v.detailedContent);
+    if (c) return c;
+  }
+  return payload;
+}
+
+/** The one argument that best says what a call does: its description, command, path or pattern. */
+export function toolCallSummary(args: string | null): string {
+  const v = tryJson(args) as Record<string, unknown> | null;
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    for (const key of ['description', 'command', 'path', 'pattern', 'query', 'url', 'prompt']) {
+      const s = str(v[key]);
+      if (s) return oneLine(s);
+    }
+  }
+  return args ? oneLine(args) : '';
+}
+
+function gateStatus(kind: string): TrajStatus {
+  if (kind.endsWith('.passed') || kind.endsWith('-passed') || kind.endsWith('.resolved') || kind.endsWith('.flake-recovered')) return 'ok';
+  if (kind.endsWith('.skipped')) return 'skipped';
+  if (kind.endsWith('-started') || kind.endsWith('.flake-retry')) return 'running';
+  return 'error';
+}
+
+function fallbackText(e: TaskTranscriptEvent): string {
+  const p = payloadOf(e);
+  for (const key of ['text', 'reason', 'error', 'message', 'notes']) {
+    const s = str(p[key]);
+    if (s) return s;
+  }
+  if (normalizeKind(e.kind) === 'task.worktree-tick') {
+    const n = (k: string) => (Array.isArray(p[k]) ? (p[k] as unknown[]).length : num(p[k]) ?? 0);
+    return `worktree +${n('added')} ~${n('modified')} -${n('deleted')}${p.dirty ? ' · uncommitted changes' : ''}`;
+  }
+  try { return JSON.stringify(p); } catch { return ''; }
+}
+
+interface OpenAnswer { record: TrajRecord; reasoning: string; reply: string; replyClosed: boolean }
+
+export function buildTrajectory(events: readonly TaskTranscriptEvent[]): Trajectory {
+  const turns: TrajTurn[] = [];
+  const records: TrajRecord[] = [];
+  const tools = new Map<string, TrajRecord>();
+  const groupByInvocation = new Map<string, TrajGroup>();
+  const openAnswer = new Map<TrajGroup, OpenAnswer>();
+  const lastEnd = new Map<TrajGroup, number>();
+  // Calls that carry no toolCallId (the story crew's): results pair with them in order.
+  const pendingCalls = new Map<TrajGroup, TrajRecord[]>();
+  let verdictRecord: TrajRecord | null = null;
+
+  const newTurn = (iter: number | null, at: number | null, firstId: number): TrajTurn => {
+    const t: TrajTurn = {
+      id: `turn:${firstId}`, iter, label: iter === null ? 'Before the first iteration' : `Iteration ${iter}`,
+      score: null, verdict: null, costUsd: null, startedAt: at, endedAt: at, groups: [],
+    };
+    turns.push(t);
+    verdictRecord = null;
+    return t;
+  };
+  const currentTurn = (e: TaskTranscriptEvent): TrajTurn => turns[turns.length - 1] ?? newTurn(null, time(e), e.id);
+  const newGroup = (turn: TrajTurn, kind: TrajGroup['kind'], e: TaskTranscriptEvent): TrajGroup => {
+    const p = payloadOf(e);
+    const g: TrajGroup = {
+      id: `${kind}:${e.id}`, kind,
+      role: kind === 'agent' ? roleOf(p) : null,
+      agentId: kind === 'agent' ? (e.agentId || str(p.agentId)) : null,
+      model: null, invocationId: null, startedAt: time(e), endedAt: time(e), started: false, finished: false, usage: null,
+      steps: [{ index: 0, records: [] }],
+    };
+    turn.groups.push(g);
+    return g;
+  };
+  const lastGroup = (turn: TrajTurn) => turn.groups[turn.groups.length - 1] ?? null;
+  const forgeGroup = (turn: TrajTurn, e: TaskTranscriptEvent) => {
+    const g = lastGroup(turn);
+    return g && g.kind === 'forge' ? g : newGroup(turn, 'forge', e);
+  };
+  const agentOf = (e: TaskTranscriptEvent) => e.agentId || str(payloadOf(e).agentId);
+
+  /** The agent run an event belongs to: by invocation id, else the open run of the same agent. */
+  const agentGroup = (turn: TrajTurn, e: TaskTranscriptEvent): TrajGroup => {
+    const inv = str(payloadOf(e).invocationId);
+    if (inv) {
+      const known = groupByInvocation.get(inv);
+      if (known) return known;
+    }
+    const g = lastGroup(turn);
+    const agent = agentOf(e);
+    const adopt = g && g.kind === 'agent' && !g.finished && (!g.agentId || !agent || g.agentId === agent)
+      && (!inv || g.invocationId === null);
+    const group = adopt ? g! : newGroup(turn, 'agent', e);
+    if (inv) { group.invocationId = inv; group.started = true; groupByInvocation.set(inv, group); }
+    if (!group.agentId) group.agentId = agent;
+    if (!group.role) group.role = roleOf(payloadOf(e));
+    return group;
+  };
+
+  const addRecord = (group: TrajGroup, r: Omit<TrajRecord, 'index' | 'children'>, newStep = false): TrajRecord => {
+    const rec: TrajRecord = { ...r, index: records.length + 1, children: [] };
+    records.push(rec);
+    if (newStep) group.steps.push({ index: group.steps.length, records: [] });
+    group.steps[group.steps.length - 1].records.push(rec);
+    return rec;
+  };
+
+  const touch = (turn: TrajTurn, group: TrajGroup | null, at: number | null) => {
+    if (at === null) return;
+    if (turn.startedAt === null || at < turn.startedAt) turn.startedAt = at;
+    if (turn.endedAt === null || at > turn.endedAt) turn.endedAt = at;
+    if (group) {
+      if (group.startedAt === null || at < group.startedAt) group.startedAt = at;
+      if (group.endedAt === null || at > group.endedAt) group.endedAt = at;
+    }
+  };
+
+  for (const e of events) {
+    const kind = normalizeKind(e.kind);
+    const p = payloadOf(e);
+    const at = time(e);
+
+    if (kind === 'task.iteration.started') {
+      newTurn(num(p.iter), at, e.id);
+      continue;
+    }
+    const turn = currentTurn(e);
+    if (turn.iter === null && num(p.iter) !== null && turn.groups.length === 0) {
+      turn.iter = num(p.iter);
+      turn.label = `Iteration ${turn.iter}`;
+    }
+
+    // ── model output: reasoning and reply fragments ─────────────────────
+    if (kind === 'task.reasoning' || kind === 'task.token') {
+      const group = agentGroup(turn, e);
+      const text = str(p.text) ?? str(p.delta) ?? '';
+      let open = openAnswer.get(group) ?? null;
+      const isReasoning = kind === 'task.reasoning';
+      // Reasoning after a reply, or a reply after a finished reply, is the next answer.
+      if (open && ((isReasoning && open.reply.length > 0) || (!isReasoning && open.replyClosed))) open = null;
+      if (!open) {
+        const asked = lastEnd.get(group) ?? group.startedAt ?? at;
+        const rec = addRecord(group, {
+          id: `assistant:${e.id}`, kind: 'assistant', title: 'Answer', preview: '', status: 'ok',
+          startedAt: asked, firstOutputAt: at, replyAt: null, endedAt: at, durationMs: null,
+          role: group.role, agentId: group.agentId, events: [],
+        }, true);
+        open = { record: rec, reasoning: '', reply: '', replyClosed: false };
+        openAnswer.set(group, open);
+      }
+      const rec = open.record;
+      rec.events.push(e);
+      if (isReasoning) {
+        open.reasoning += text;
+      } else {
+        if (rec.replyAt == null) rec.replyAt = at;
+        // The closing event repeats the whole reply; it replaces the fragments.
+        const whole = open.reply.length > 0 && text.length >= open.reply.length && text.startsWith(open.reply);
+        open.reply = whole ? text : open.reply + text;
+        open.replyClosed = whole;
+      }
+      rec.endedAt = at;
+      rec.durationMs = rec.startedAt !== null && at !== null ? at - rec.startedAt : null;
+      rec.thinking = open.reasoning.trim() || undefined;
+      rec.output = open.reply.trim() || undefined;
+      rec.title = rec.output ? 'Answer' : 'Reasoning';
+      rec.preview = oneLine(rec.output ?? rec.thinking ?? '');
+      if (at !== null) lastEnd.set(group, at);
+      touch(turn, group, at);
+      continue;
+    }
+
+    // ── tool calls and their results ────────────────────────────────────
+    if (kind === 'task.toolcall' || kind === 'task.toolresult') {
+      const group = agentGroup(turn, e);
+      openAnswer.delete(group);
+      const callId = str(p.toolCallId);
+      const pending = pendingCalls.get(group) ?? [];
+      pendingCalls.set(group, pending);
+      let rec: TrajRecord | undefined = callId ? tools.get(callId) : undefined;
+      if (kind === 'task.toolresult' && !callId) rec = pending.shift();
+      if (kind === 'task.toolcall' || !rec) {
+        const args = kind === 'task.toolcall' ? str(p.toolPayload) : null;
+        const name = str(p.toolName) ?? (kind === 'task.toolresult' ? 'result' : 'tool');
+        const created: TrajRecord = {
+          id: callId ? `tool:${callId}` : `tool:${e.id}`, index: records.length + 1, kind: 'tool',
+          title: name, preview: toolCallSummary(args), status: 'running', startedAt: at, endedAt: null,
+          durationMs: null, role: group.role, agentId: group.agentId, toolName: name, toolCallId: callId ?? undefined,
+          input: args ?? undefined, children: [], events: [],
+        };
+        records.push(created);
+        const parent = str(p.parentToolCallId);
+        const parentRec = parent ? tools.get(parent) : undefined;
+        if (parentRec) parentRec.children.push(created);
+        else group.steps[group.steps.length - 1].records.push(created);
+        if (kind === 'task.toolcall') {
+          if (callId) tools.set(callId, created);
+          else pending.push(created);
+          created.events.push(e);
+          touch(turn, group, at);
+          continue;
+        }
+        // A result whose call is outside the loaded window fills this record.
+        created.startedAt = null;
+        rec = created;
+      }
+      rec.events.push(e);
+      const out = toolResultText(str(p.toolPayload) ?? str(p.result));
+      const err = str(p.error);
+      rec.output = err ? (out ? `${err}\n\n${out}` : err) : out || undefined;
+      rec.status = err ? 'error' : 'ok';
+      const dur = num(p.durationMs);
+      rec.endedAt = at;
+      rec.durationMs = dur ?? (rec.startedAt !== null && at !== null ? at - rec.startedAt : null);
+      if (rec.startedAt === null && at !== null && dur !== null) rec.startedAt = at - dur;
+      if (!rec.preview) rec.preview = oneLine(out);
+      if (at !== null) lastEnd.set(group, at);
+      touch(turn, group, at);
+      continue;
+    }
+
+    // ── run boundaries: no row, they fill the run's header ──────────────
+    if (RUN_META_KINDS.has(kind)) {
+      const group = agentGroup(turn, e);
+      openAnswer.delete(group);
+      if (kind === 'task.started') {
+        group.started = true;
+        if (at !== null) lastEnd.set(group, at);
+      }
+      if (kind === 'task.finished') {
+        group.finished = true;
+        group.usage = {
+          input: num(p.inputTokens), output: num(p.outputTokens), cacheRead: num(p.cacheReadTokens),
+          cacheWrite: num(p.cacheWriteTokens), reasoning: num(p.reasoningTokens), costUsd: num(p.costUsd),
+        };
+      }
+      touch(turn, group, at);
+      continue;
+    }
+
+    // ── what the agent was given ────────────────────────────────────────
+    if (kind === 'task.prompt' && !agentOf(e)) {
+      // The story spawn's prompt (both agents' previews): Forge's, not one run's.
+      const group = forgeGroup(turn, e);
+      const previews = Object.entries(p).filter(([k, v]) => /prompt/i.test(k) && typeof v === 'string' && v.length > 0);
+      addRecord(group, {
+        id: `event:${e.id}`, kind: 'event', title: 'spawn prompt', preview: oneLine(String(p.phase ?? p.team ?? '')),
+        status: null, startedAt: at, endedAt: at, durationMs: null, role: null, agentId: null,
+        input: previews.map(([k, v]) => `── ${k} ──\n${v as string}`).join('\n\n') || undefined, events: [e],
+      });
+      touch(turn, group, at);
+      continue;
+    }
+    if (kind === 'task.prompt') {
+      const prev = lastGroup(turn);
+      const agent = agentOf(e);
+      const reuse = prev && prev.kind === 'agent' && !prev.finished && prev.invocationId === null
+        && prev.steps.every((s) => s.records.every((r) => r.kind !== 'prompt'))
+        && (!prev.agentId || prev.agentId === agent);
+      const group = reuse ? prev! : newGroup(turn, 'agent', e);
+      group.model = str(p.model) ?? group.model;
+      group.role = group.role ?? roleOf(p);
+      group.agentId = group.agentId ?? agent;
+      const sys = str(p.systemPrompt);
+      const user = str(p.userPrompt) ?? str(p.promptPreview);
+      addRecord(group, {
+        id: `prompt:${e.id}`, kind: 'prompt', title: 'Prompt',
+        preview: oneLine(user ?? sys ?? ''), status: null, startedAt: at, endedAt: at, durationMs: null,
+        role: group.role, agentId: group.agentId,
+        input: [sys ? `── System prompt ──\n${sys}` : '', user ? `── User prompt ──\n${user}` : ''].filter(Boolean).join('\n\n') || undefined,
+        events: [e],
+      });
+      touch(turn, group, at);
+      continue;
+    }
+    if (CONTEXT_KINDS.has(kind)) {
+      const prev = lastGroup(turn);
+      const agent = agentOf(e);
+      const group = prev && prev.kind === 'agent' && (!agent || prev.agentId === agent) ? prev : agentGroup(turn, e);
+      const resumed = kind === 'task.memory.resumed';
+      const turnsBefore = num(p.priorTurns);
+      addRecord(group, {
+        id: `context:${e.id}`, kind: 'context', title: resumed ? 'Memory resumed' : 'Memory saved',
+        preview: resumed
+          ? `${p.resumeSession ? 'resumed session' : 'new session'}${turnsBefore !== null ? ` · ${turnsBefore} earlier turn${turnsBefore === 1 ? '' : 's'}` : ''}`
+          : 'the run\'s working memory was saved for the next iteration',
+        status: null, startedAt: at, endedAt: at, durationMs: null, role: group.role, agentId: group.agentId,
+        output: JSON.stringify(p, null, 2), events: [e],
+      });
+      touch(turn, group, at);
+      continue;
+    }
+
+    // ── Forge's own events: verdicts, gates, everything else ────────────
+    const group = forgeGroup(turn, e);
+    if (VERDICT_KINDS.has(kind)) {
+      const score = num(p.score);
+      // The evaluator's own word wins; a verdict read from the event name
+      // only fills a gap, except the terminal ones.
+      const fromKind = VERDICT_FROM_KIND[kind] ?? null;
+      const explicit = str(p.verdict);
+      if (explicit) turn.verdict = explicit;
+      else if (fromKind && (fromKind !== 'iterate' || !turn.verdict)) turn.verdict = fromKind;
+      const verdict = turn.verdict ?? 'scored';
+      if (score !== null) turn.score = score;
+      turn.costUsd = num(p.totalCostUsd) ?? turn.costUsd;
+      const notes = str(p.notes);
+      if (verdictRecord && verdictRecord.events.length > 0) {
+        verdictRecord.events.push(e);
+        verdictRecord.title = `Verdict: ${turn.verdict ?? verdict}`;
+        if (notes) { verdictRecord.output = notes; verdictRecord.preview = oneLine(notes); }
+        verdictRecord.preview = verdictRecord.preview || `score ${turn.score ?? '?'}`;
+      } else {
+        verdictRecord = addRecord(group, {
+          id: `verdict:${e.id}`, kind: 'verdict', title: `Verdict: ${turn.verdict ?? verdict}`,
+          preview: notes ? oneLine(notes) : `score ${score ?? '?'}`, status: verdict === 'passed' || verdict === 'pass' ? 'ok' : null,
+          startedAt: at, endedAt: at, durationMs: null, role: null, agentId: null, output: notes ?? undefined, events: [e],
+        });
+      }
+      touch(turn, group, at);
+      continue;
+    }
+    if (GATE_KINDS.test(kind)) {
+      const durSec = num(p.durationSec);
+      const durMs = num(p.durationMs) ?? (durSec !== null ? durSec * 1000 : null);
+      const stage = str(p.gateStage) ?? str(p.stage);
+      const cmd = str(p.effectiveTestCommand) ?? str(p.testCommand) ?? str(p.buildCommand) ?? str(p.command);
+      addRecord(group, {
+        id: `gate:${e.id}`, kind: 'gate', title: kind.replace('task.', ''),
+        preview: oneLine([stage, cmd, str(p.reason)].filter(Boolean).join(' · ')),
+        status: gateStatus(kind), startedAt: at !== null && durMs !== null ? at - durMs : at, endedAt: at,
+        durationMs: durMs, role: null, agentId: null, input: cmd ?? undefined,
+        output: str(p.stderr) ?? str(p.reason) ?? undefined, logUrl: str(p.logUrl) ?? undefined, events: [e],
+      });
+      touch(turn, group, at);
+      continue;
+    }
+    addRecord(group, {
+      id: `event:${e.id}`, kind: 'event', title: kind.replace(/^task\./, ''), preview: oneLine(fallbackText(e)),
+      status: kind.endsWith('failed') || kind.endsWith('error') ? 'error' : null,
+      startedAt: at, endedAt: at, durationMs: null, role: null, agentId: null, events: [e],
+    });
+    touch(turn, group, at);
+  }
+
+  // Drop the empty setup step of runs whose first record is an answer.
+  for (const t of turns) {
+    for (const g of t.groups) {
+      if (g.steps.length > 1 && g.steps[0].records.length === 0) g.steps = g.steps.slice(1);
+    }
+    t.groups = t.groups.filter((g) => g.steps.some((s) => s.records.length > 0) || g.kind === 'agent');
+  }
+
+  const starts = turns.map((t) => t.startedAt).filter((v): v is number => v !== null);
+  const ends = turns.map((t) => t.endedAt).filter((v): v is number => v !== null);
+  return {
+    turns,
+    records,
+    startedAt: starts.length ? Math.min(...starts) : null,
+    endedAt: ends.length ? Math.max(...ends) : null,
+  };
+}
+
+/** Case-insensitive search over everything a record shows or holds. */
+export function recordMatches(r: TrajRecord, q: string): boolean {
+  if (!q) return true;
+  const needle = q.toLowerCase();
+  return [r.title, r.preview, r.input, r.output, r.thinking, r.toolName]
+    .some((s) => typeof s === 'string' && s.toLowerCase().includes(needle))
+    || r.children.some((c) => recordMatches(c, q));
+}
+
+/** True when the record was active at any moment of [from, to]. */
+export function recordOverlaps(r: TrajRecord, from: number, to: number): boolean {
+  const s = r.startedAt ?? r.endedAt;
+  const e = r.endedAt ?? r.startedAt;
+  if (s === null || e === null) return false;
+  return s <= to && e >= from;
+}
+
+export function formatDuration(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return '—';
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  const s = ms / 1000;
+  if (s < 60) return `${s.toFixed(s < 10 ? 1 : 0)} s`;
+  const m = Math.floor(s / 60);
+  const rem = Math.round(s % 60);
+  if (m < 60) return `${m}m ${rem}s`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
+export function formatTokens(n: number | null | undefined): string {
+  if (n === null || n === undefined) return '—';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 10_000 ? 0 : 1)}k`;
+  return String(n);
+}

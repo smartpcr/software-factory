@@ -1,0 +1,178 @@
+// The trajectory model turns transcript events into iterations → agent runs →
+// steps → records. Payload shapes are the ones the 6.6-e2e workstream's
+// generator (DC) and evaluator (Q2) really emitted.
+
+import { describe, expect, it } from 'vitest';
+import type { TaskTranscriptEvent } from '@/realtime/useTaskLiveStore';
+import { buildTrajectory, normalizeKind, recordMatches, recordOverlaps, toolCallSummary } from './trajectoryModel';
+
+let id = 100;
+const T0 = Date.parse('2026-12-04T00:20:00Z');
+const ev = (kind: string, sec: number, payload: Record<string, unknown> = {}): TaskTranscriptEvent => ({
+  id: id++, workItemId: 'ws-6-6-e2e', kind, at: new Date(T0 + sec * 1000).toISOString(), payload,
+});
+const gen = (extra: Record<string, unknown> = {}) => ({ invocationId: 'inv-gen', role: 'generator', agentId: 'DC', crewId: 'crew-qa', ...extra });
+const evl = (extra: Record<string, unknown> = {}) => ({ invocationId: 'inv-eval', role: 'evaluator', agentId: 'Q2', crewId: 'crew-qa', ...extra });
+
+function iteration(): TaskTranscriptEvent[] {
+  return [
+    ev('task.iteration.started', 0, { iter: 1, generatorAgentId: 'DC', evaluatorAgentId: 'Q2' }),
+    ev('task.prompt', 1, { agentId: 'DC', role: 'generator', model: 'claude-opus-5.5', systemPrompt: 'You are DC.', userPrompt: 'Build stage 6.6 e2e.', iter: 1 }),
+    ev('task.memory.resumed', 1, { role: 'generator', agentId: 'DC', resumeSession: true, priorTurns: 0, iter: 1 }),
+    ev('task.started', 2, gen()),
+    ev('task.reasoning', 6, gen({ text: 'I need the record' })),
+    ev('task.reasoning', 7, gen({ text: ' format first.' })),
+    ev('task.token', 8, gen({ text: 'Writ' })),
+    ev('task.token', 8, gen({ text: 'ing the feature file.' })),
+    ev('task.token', 9, gen({ text: 'Writing the feature file.' })),
+    ev('task.toolcall', 9, gen({ toolName: 'powershell', toolCallId: 'c1', toolPayload: '{"command":"go test ./...","description":"Run the e2e tests"}' })),
+    ev('task.toolresult', 21, gen({ toolCallId: 'c1', toolPayload: '{"content":"ok  harness/e2e 11.9s"}', durationMs: 11900 })),
+    ev('task.token', 25, gen({ text: 'Done.' })),
+    ev('task.finished', 26, gen({ inputTokens: 1200000, outputTokens: 31000, cacheReadTokens: 1100000, reasoningTokens: 6000, costUsd: 60.75 })),
+    ev('task.test-gate.passed', 40, { gateStage: 'test', durationSec: 12.5, testCommand: 'go test ./...', logUrl: '/api/workstreams/ws/logs/test-1.log' }),
+    ev('task.started', 41, evl()),
+    ev('task.token', 50, evl({ text: '{"score":70}' })),
+    ev('task.finished', 51, evl({ inputTokens: 299415, outputTokens: 2228, costUsd: 0.93 })),
+    ev('task.iteration.scored', 52, { iter: 1, score: 70, verdict: 'iterate', totalCostUsd: 61.68 }),
+    ev('task.iteration.iterated', 52, { iter: 1, score: 70, notes: 'The lab scenario is missing.' }),
+  ];
+}
+
+describe('buildTrajectory', () => {
+  it('groups an iteration into agent runs, steps and records', () => {
+    const traj = buildTrajectory(iteration());
+    expect(traj.turns).toHaveLength(1);
+    const turn = traj.turns[0];
+    expect([turn.label, turn.score, turn.verdict, turn.costUsd]).toEqual(['Iteration 1', 70, 'iterate', 61.68]);
+    expect(turn.groups.map((g) => [g.kind, g.role, g.agentId])).toEqual([
+      ['agent', 'generator', 'DC'],
+      ['forge', null, null],
+      ['agent', 'evaluator', 'Q2'],
+      ['forge', null, null],
+    ]);
+
+    const [genRun, gates, evalRun, verdicts] = turn.groups;
+    expect(genRun.model).toBe('claude-opus-5.5');
+    expect(genRun.finished).toBe(true);
+    expect(genRun.usage).toMatchObject({ input: 1200000, output: 31000, cacheRead: 1100000, reasoning: 6000, costUsd: 60.75 });
+    expect(genRun.steps.map((s) => [s.index, s.records.map((r) => r.kind)])).toEqual([
+      [0, ['prompt', 'context']],
+      [1, ['assistant', 'tool']],
+      [2, ['assistant']],
+    ]);
+    expect(gates.steps[0].records.map((r) => r.kind)).toEqual(['gate']);
+    expect(evalRun.usage?.costUsd).toBe(0.93);
+    expect(verdicts.steps[0].records.map((r) => [r.kind, r.title, r.output])).toEqual([
+      ['verdict', 'Verdict: iterate', 'The lab scenario is missing.'],
+    ]);
+    expect(traj.records.map((r) => r.index)).toEqual(traj.records.map((_, i) => i + 1));
+  });
+
+  it('keeps an answer\'s reasoning and reply in one record, timed from when the model was asked', () => {
+    const answer = buildTrajectory(iteration()).turns[0].groups[0].steps[1].records[0];
+    expect(answer.thinking).toBe('I need the record format first.');
+    expect(answer.output).toBe('Writing the feature file.');
+    expect(answer.preview).toBe('Writing the feature file.');
+    // Asked when the run started (2 s), first output at 6 s, reply at 8 s, done at 9 s.
+    expect([answer.startedAt! - T0, answer.firstOutputAt! - T0, answer.replyAt! - T0, answer.endedAt! - T0]).toEqual([2000, 6000, 8000, 9000]);
+    expect(answer.durationMs).toBe(7000);
+    // The next answer was asked when the tool result came back.
+    const next = buildTrajectory(iteration()).turns[0].groups[0].steps[2].records[0];
+    expect(next.startedAt! - T0).toBe(21000);
+  });
+
+  it('pairs a tool call with its result, and a gate gets its start from its duration', () => {
+    const traj = buildTrajectory(iteration());
+    const tool = traj.records.find((r) => r.kind === 'tool')!;
+    expect([tool.title, tool.preview, tool.status, tool.durationMs, tool.output]).toEqual(['powershell', 'Run the e2e tests', 'ok', 11900, 'ok  harness/e2e 11.9s']);
+    expect(tool.events).toHaveLength(2);
+    const gate = traj.records.find((r) => r.kind === 'gate')!;
+    expect([gate.status, gate.durationMs, gate.endedAt! - gate.startedAt!, gate.logUrl]).toEqual(['ok', 12500, 12500, '/api/workstreams/ws/logs/test-1.log']);
+  });
+
+  it('marks a call without a result as running and a failed call as an error', () => {
+    const traj = buildTrajectory([
+      ev('task.started', 0, gen()),
+      ev('task.toolcall', 1, gen({ toolName: 'view', toolCallId: 'a', toolPayload: '{"path":"README.md"}' })),
+      ev('task.toolcall', 2, gen({ toolName: 'powershell', toolCallId: 'b', toolPayload: '{"command":"exit 1"}' })),
+      ev('task.toolresult', 3, gen({ toolCallId: 'b', error: 'exit code 1', durationMs: 900 })),
+    ]);
+    expect(traj.records.map((r) => [r.toolCallId, r.status, r.output ?? null])).toEqual([['a', 'running', null], ['b', 'error', 'exit code 1']]);
+    expect(traj.turns[0].label).toBe('Before the first iteration');
+  });
+
+  it('nests a call under its parent call', () => {
+    const traj = buildTrajectory([
+      ev('task.toolcall', 1, gen({ toolName: 'task', toolCallId: 'p', toolPayload: '{"description":"Explore the lanes"}' })),
+      ev('task.toolcall', 2, gen({ toolName: 'rg', toolCallId: 'k', parentToolCallId: 'p', toolPayload: '{"pattern":"lane"}' })),
+      ev('task.toolresult', 3, gen({ toolCallId: 'k', toolPayload: '{"content":"2 matches"}', durationMs: 400 })),
+      ev('task.toolresult', 4, gen({ toolCallId: 'p', toolPayload: '{"content":"done"}', durationMs: 3000 })),
+    ]);
+    const step = traj.turns[0].groups[0].steps[0];
+    expect(step.records.map((r) => r.toolCallId)).toEqual(['p']);
+    expect(step.records[0].children.map((c) => [c.toolCallId, c.preview, c.status])).toEqual([['k', 'lane', 'ok']]);
+    expect(traj.records).toHaveLength(2);
+  });
+
+  it('fills a result whose call is outside the loaded window from its duration', () => {
+    const traj = buildTrajectory([ev('task.toolresult', 10, gen({ toolCallId: 'gone', toolPayload: '{"content":"late"}', durationMs: 4000 }))]);
+    const r = traj.records[0];
+    expect([r.kind, r.status, r.output, r.endedAt! - r.startedAt!]).toEqual(['tool', 'ok', 'late', 4000]);
+  });
+
+  it('reads the story crew\'s story.agent-* and hyphenated tool kinds the same way', () => {
+    expect(['story.agent-token', 'story.agent-toolcall', 'task.tool-result'].map(normalizeKind)).toEqual(['task.token', 'task.toolcall', 'task.toolresult']);
+    const traj = buildTrajectory([
+      ev('story.agent-reasoning', 1, gen({ text: 'Plan the doc.' })),
+      ev('story.agent-token', 2, gen({ text: 'Drafting.' })),
+      ev('task.tool-call', 3, gen({ toolName: 'create', toolCallId: 'x', toolPayload: '{"path":"plan.md"}' })),
+    ]);
+    expect(traj.records.map((r) => [r.kind, r.preview])).toEqual([['assistant', 'Drafting.'], ['tool', 'plan.md']]);
+  });
+});
+
+describe('the PR reviewer\'s run (story.agent-* events, no role and no call ids)', () => {
+  const rev = (extra: Record<string, unknown> = {}) => ({ phase: 'review:ws-6-6-e2e', team: 'Review', agentId: 'XY', ...extra });
+
+  it('is named by its review phase, and pairs results with calls in order', () => {
+    const traj = buildTrajectory([
+      ev('story.agent-prompt', 0, { phase: 'impl:spawn', team: 'coding', generatorPromptPreview: 'You are DC.', evaluatorPromptPreview: 'You are Q2.' }),
+      ev('story.agent-prompt', 1, rev({ model: 'claude-opus-5.5', promptPreview: 'You are the Reviewer agent reviewing PR #488.' })),
+      ev('story.agent-started', 1, rev({ invocationId: 'inv-rev' })),
+      ev('story.agent-toolcall', 3, rev({ invocationId: 'inv-rev', toolName: 'powershell', toolPayload: '{"command":"git diff --stat"}' })),
+      ev('story.agent-toolresult', 4, rev({ invocationId: 'inv-rev', toolPayload: '{"content":"12 files changed"}' })),
+      ev('story.agent-toolcall', 5, rev({ invocationId: 'inv-rev', toolName: 'view', toolPayload: '{"path":"lanes/inputs.ps1"}' })),
+    ]);
+    const [spawn, run] = traj.turns[0].groups;
+    expect(spawn.kind).toBe('forge');
+    expect(spawn.steps[0].records.map((r) => [r.title, r.input])).toEqual([
+      ['spawn prompt', '── generatorPromptPreview ──\nYou are DC.\n\n── evaluatorPromptPreview ──\nYou are Q2.'],
+    ]);
+    expect([run.role, run.agentId, run.model, run.invocationId, run.finished]).toEqual(['reviewer', 'XY', 'claude-opus-5.5', 'inv-rev', false]);
+    const rows = run.steps.flatMap((s) => s.records);
+    expect(rows.map((r) => [r.kind, r.title, r.status, r.output ?? null, r.durationMs])).toEqual([
+      ['prompt', 'Prompt', null, null, null],
+      ['tool', 'powershell', 'ok', '12 files changed', 1000],
+      ['tool', 'view', 'running', null, null],
+    ]);
+    expect(rows[0].input).toBe('── User prompt ──\nYou are the Reviewer agent reviewing PR #488.');
+  });
+});
+
+describe('trajectory helpers', () => {
+  it('summarises a call by its most telling argument', () => {
+    expect(toolCallSummary('{"command":"Get-ChildItem","description":"List lanes"}')).toBe('List lanes');
+    expect(toolCallSummary('{"path":"E:\\\\work\\\\a.go"}')).toBe('E:\\work\\a.go');
+    expect(toolCallSummary('not json')).toBe('not json');
+  });
+
+  it('searches text the row does not show, and finds records active in an interval', () => {
+    const traj = buildTrajectory(iteration());
+    const tool = traj.records.find((r) => r.kind === 'tool')!;
+    expect(recordMatches(tool, 'GO TEST')).toBe(true);
+    expect(recordMatches(tool, 'harness/e2e')).toBe(true);
+    expect(recordMatches(tool, 'nothing like this')).toBe(false);
+    expect(recordOverlaps(tool, T0 + 15000, T0 + 16000)).toBe(true);
+    expect(recordOverlaps(tool, T0 + 22000, T0 + 23000)).toBe(false);
+  });
+});
