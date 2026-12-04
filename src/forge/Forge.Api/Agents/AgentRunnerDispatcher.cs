@@ -1302,6 +1302,8 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
         yield return new AgentEvent(AgentEventKind.Started, DateTimeOffset.UtcNow);
 
         var contentBuilder = new StringBuilder();
+        // Streaming sends each message as deltas and then whole; keep it once.
+        var streamedText = new StreamedMessageText();
         // 2026-05-30 — accumulate the model's reasoning ("thinking") stream
         // separately from the visible answer so it can be persisted on the
         // deliverable + streamed to the Reasoning view. Capped to keep a
@@ -1709,7 +1711,7 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
                             if (!string.IsNullOrEmpty(chunk))
                             {
                                 Interlocked.Exchange(ref lastEventTicks, DateTimeOffset.UtcNow.Ticks);
-                                contentBuilder.Append(chunk);
+                                contentBuilder.Append(streamedText.Delta(chunk));
                                 queue.Writer.TryWrite(new AgentEvent(AgentEventKind.Token, DateTimeOffset.UtcNow, Text: chunk));
                                 EnforceOutputCeiling();
                             }
@@ -1720,9 +1722,14 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
                             if (!string.IsNullOrEmpty(content))
                             {
                                 Interlocked.Exchange(ref lastEventTicks, DateTimeOffset.UtcNow.Ticks);
-                                contentBuilder.Append(content);
-                                queue.Writer.TryWrite(new AgentEvent(AgentEventKind.Token, DateTimeOffset.UtcNow, Text: content));
-                                EnforceOutputCeiling();
+                                // The deltas already delivered this message; add only what they missed.
+                                var unsent = streamedText.Message(content);
+                                if (unsent.Length > 0)
+                                {
+                                    contentBuilder.Append(unsent);
+                                    queue.Writer.TryWrite(new AgentEvent(AgentEventKind.Token, DateTimeOffset.UtcNow, Text: unsent));
+                                    EnforceOutputCeiling();
+                                }
                             }
                             break;
 

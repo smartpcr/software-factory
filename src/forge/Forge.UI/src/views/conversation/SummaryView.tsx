@@ -2,6 +2,7 @@
 // both LiveExecutionView and DocConversationPane.
 import ReactMarkdown from 'react-markdown';
 import type { DeliverableShape } from '@/realtime/useTaskLiveStore';
+import { collapseRepeatedText } from './collapseRepeatedText';
 
 /** Compact token formatter (mirrors IterKpiStrip). */
 function formatTok(v: number): string {
@@ -75,7 +76,7 @@ export function SummaryView(props: {
         <div className="live-exec__summary-section__label">Generator summary</div>
         <div className="live-exec__summary-section__body markdown-body">
           {hasGen
-            ? <ReactMarkdown>{d.generatorSummary ?? ''}</ReactMarkdown>
+            ? <ReactMarkdown>{collapseRepeatedText(d.generatorSummary ?? '')}</ReactMarkdown>
             : <em>(not provided this iteration)</em>}
         </div>
       </section>
