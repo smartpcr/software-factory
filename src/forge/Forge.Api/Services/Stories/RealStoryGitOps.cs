@@ -366,6 +366,24 @@ public sealed class RealStoryGitOps : IStoryGitOps
             var full = Path.Combine(wtPath, relPath.Replace('/', Path.DirectorySeparatorChar));
             var dir = Path.GetDirectoryName(full)!;
             Directory.CreateDirectory(dir);
+
+            // Callers that produce the map by reading the SAME worktree
+            // (ProduceWorkstreamChangesAsync, ReadCachedWorkstreamFilesAsync,
+            // the qa-e2e producer) hand back File.ReadAllText of each changed
+            // file. Writing that string back is lossy for anything that is not
+            // BOM-less UTF-8: a binary's invalid UTF-8 bytes become U+FFFD
+            // (EF BF BD) and a BOM is dropped. Observed harness:PORT-OPA-TO-.NET
+            // stage 1.2 (2026-12-04): the agent's iter commit held valid
+            // cases.tar.gz + goldens/*.tar.gz, the "impl(...)" commit here
+            // rewrote all four as U+FFFD garbage, and every later stage that
+            // ran the corpus tests failed with "unsupported compression
+            // method". When the on-disk file already decodes to exactly this
+            // content it IS the source, so leave its bytes untouched.
+            if (File.Exists(full) && string.Equals(await File.ReadAllTextAsync(full, ct), content, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
             await File.WriteAllTextAsync(full, content, ct);
         }
 
