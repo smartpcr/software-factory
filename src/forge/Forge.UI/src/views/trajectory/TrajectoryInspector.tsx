@@ -88,7 +88,7 @@ export function TrajectoryInspector(props: { record: TrajRecord; workItemId: str
   })();
 
   return (
-    <aside className="traj-inspector" aria-label={`Record #${record.index}`}>
+    <section className="traj-inspector" aria-label={`Record #${record.index}`}>
       <div className="traj-inspector__head">
         <span className={`traj-kind traj-kind--${record.kind}`}>{KIND_LABEL[record.kind]}</span>
         <span className="traj-inspector__title">#{record.index} {record.title}</span>
@@ -142,7 +142,7 @@ export function TrajectoryInspector(props: { record: TrajRecord; workItemId: str
         )}
         {active !== 'summary' && active !== 'timing' && <pre className="traj-pre">{body}</pre>}
       </div>
-    </aside>
+    </section>
   );
 }
 

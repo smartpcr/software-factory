@@ -12,6 +12,8 @@ import { useToastStore } from '@/state/useToastStore';
 import { BuildPane } from '@/swarm/BuildPane';
 import { WorkItemRulesSection } from '@/swarm/WorkItemRulesSection';
 import { useProductsStore } from '@/state/useProductsStore';
+import { TrajectoryView } from '@/views/trajectory/TrajectoryView';
+import { ViewModeToggle, useConversationViewMode } from '@/views/trajectory/ViewModeToggle';
 import {
   type FilterKey,
   FILTERS,
@@ -34,6 +36,9 @@ export function LiveExecutionView(): JSX.Element {
   const rulesProductId = activeProductId && activeProductId !== 'all' ? activeProductId : null;
   const entry = useTaskLive(workItemId);
   const [filter, setFilter] = useState<FilterKey>('all');
+  // Conversation or Trajectory; the same remembered choice as the swarm panes.
+  const [viewMode, setViewMode] = useConversationViewMode();
+  const isTrajectory = viewMode === 'trajectory';
   const [tab, setTab]       = useState<RailTab>('worktree');
   const [busy, setBusy]     = useState(false);
   const navigate = useNavigate();
@@ -579,31 +584,38 @@ export function LiveExecutionView(): JSX.Element {
         </section>
       )}
 
-      <main className="live-exec__center">
-        <nav className="live-exec__filters" role="tablist">
-          {FILTERS.map((f) => (
-            <button
-              key={f.key}
-              type="button"
-              role="tab"
-              aria-selected={filter === f.key}
-              className={`live-exec__filter${filter === f.key ? ' active' : ''}`}
-              onClick={() => setFilter(f.key)}
-            >
-              {f.label}
-            </button>
-          ))}
-          <button
-            type="button"
-            className="live-exec__copy-btn"
-            onClick={copyLogs}
-            disabled={filtered.length === 0}
-            title="Copy visible logs to clipboard"
-          >
-            {copied ? '✓ Copied' : '⎘ Copy logs'}
-          </button>
+      <section className="live-exec__center" aria-label="Conversation">
+        <nav className="live-exec__filters" aria-label="Conversation controls" style={{ alignItems: 'center' }}>
+          <ViewModeToggle mode={viewMode} onChange={setViewMode} />
+          {!isTrajectory && (
+            <>
+              <div role="tablist" aria-label="Filter" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                {FILTERS.map((f) => (
+                  <button
+                    key={f.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={filter === f.key}
+                    className={`live-exec__filter${filter === f.key ? ' active' : ''}`}
+                    onClick={() => setFilter(f.key)}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                className="live-exec__copy-btn"
+                onClick={copyLogs}
+                disabled={filtered.length === 0}
+                title="Copy visible logs to clipboard"
+              >
+                {copied ? '✓ Copied' : '⎘ Copy logs'}
+              </button>
+            </>
+          )}
         </nav>
-        {totalIters > 1 && (
+        {!isTrajectory && totalIters > 1 && (
           <nav className="live-exec__iter-pager" aria-label="Iteration pager">
             <button
               type="button"
@@ -652,6 +664,20 @@ export function LiveExecutionView(): JSX.Element {
             </span>
           </nav>
         )}
+        {isTrajectory ? (
+          <div style={{ flex: 1, minHeight: 0 }}>
+            {workItemId && (
+              <TrajectoryView
+                events={transcript}
+                workItemId={workItemId}
+                hasOlder={hasOlderEvents}
+                loadingOlder={loadingOlder}
+                totalCount={transcriptTotalCount}
+                onLoadOlder={() => void useTaskLiveStore.getState().loadOlderEvents(workItemId)}
+              />
+            )}
+          </div>
+        ) : (
         <div className="live-exec__transcript" style={{ userSelect: 'text' }}>
           {isSummaryMode ? (
             <SummaryView deliverable={activeSummary} loading={!!entry?.loading} dispatched={snapshot?.autoDispatchedAt != null} />
@@ -690,7 +716,8 @@ export function LiveExecutionView(): JSX.Element {
             </>
           )}
         </div>
-      </main>
+        )}
+      </section>
 
       <aside className="live-exec__rail">
         <div className="live-exec__tabs">
