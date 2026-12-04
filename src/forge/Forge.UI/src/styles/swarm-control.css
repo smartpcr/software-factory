@@ -1356,10 +1356,15 @@
   background: rgba(0, 0, 0, 0.72);
   background-image: none;
   z-index: 1000;
+  /* `.swarm-ctrl` (kept for its theme tokens) is a column flex box, which
+   * pinned the dialog to the left edge. Use a row box and let the dialog's
+   * auto margins center it on both axes; a dialog taller than the window
+   * still scrolls from its top instead of being cut off. */
   display: flex;
+  flex-direction: row;
   align-items: flex-start;
-  justify-content: center;
-  padding: 8vh 16px 16px;
+  justify-content: flex-start;
+  padding: 16px;
 }
 .sc-rules-layer .sc-rules {
   width: min(720px, 100%);
@@ -1371,6 +1376,7 @@
   border: 1px solid var(--sc-cyan-d);
   border-radius: 6px;
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.6);
+  margin: auto;
 }
 .swarm-ctrl .sc-rules__head {
   display: flex;
@@ -1392,7 +1398,7 @@
 .swarm-ctrl .sc-rules__close {
   background: none;
   border: none;
-  color: var(--sc-text-dim);
+  color: var(--sc-text);
   font-size: 14px;
   cursor: pointer;
 }
@@ -1400,7 +1406,7 @@
 .swarm-ctrl .sc-rules__help {
   margin: 0;
   padding: 10px 16px 0;
-  color: var(--sc-text-dim);
+  color: var(--sc-text);
   font-family: var(--sc-font-sans);
   font-size: 12px;
   line-height: 1.5;
@@ -1417,7 +1423,7 @@
   font-weight: 400;
   letter-spacing: 0.14em;
   text-transform: uppercase;
-  color: var(--sc-text-dim);
+  color: var(--sc-text);
 }
 .swarm-ctrl .sc-rules__list {
   list-style: none;
@@ -1446,7 +1452,7 @@
   align-items: center;
   gap: 10px;
   margin-top: 6px;
-  color: var(--sc-text-dim);
+  color: var(--sc-text);
   font-size: 11px;
 }
 .swarm-ctrl .sc-rules__scope {
@@ -1466,7 +1472,7 @@
 .swarm-ctrl .sc-rules__remove:disabled { opacity: 0.5; cursor: default; }
 .swarm-ctrl .sc-rules__empty {
   margin: 0;
-  color: var(--sc-text-dim);
+  color: var(--sc-text);
   font-size: 11px;
 }
 .swarm-ctrl .sc-rules__add {
@@ -1480,7 +1486,7 @@
   font-size: 11px;
   letter-spacing: 0.12em;
   text-transform: uppercase;
-  color: var(--sc-text-dim);
+  color: var(--sc-text);
 }
 .swarm-ctrl .sc-rules__input {
   width: 100%;
@@ -1515,7 +1521,7 @@
   font-family: var(--sc-font-display);
   font-size: 11px;
   letter-spacing: 0.12em;
-  color: var(--sc-text-dim);
+  color: var(--sc-text);
   background: transparent;
   border: 1px solid var(--sc-border-2);
   border-radius: 3px;
@@ -1527,6 +1533,10 @@
 }
 .swarm-ctrl .sc-rules__actions button:disabled { opacity: 0.5; cursor: default; }
 .swarm-ctrl .sc-rules__help a { color: var(--sc-cyan); font-weight: 600; }
+/* Dialog text is full-strength: secondary lines use --sc-text, never the dim
+ * tokens, and the accent is darkened on light so the title and link stay >= 7:1. */
+:root[data-theme="light"] .swarm-ctrl .sc-rules__title,
+:root[data-theme="light"] .swarm-ctrl .sc-rules__help a { color: #064a43; }
 /* Story policies popup rows (StoryPoliciesButton). */
 .swarm-ctrl .sc-policy.on { border-left-color: var(--sc-cyan); }
 .swarm-ctrl .sc-policy__pick {
@@ -1537,12 +1547,12 @@
 }
 .swarm-ctrl .sc-policy__pick input { width: 14px; height: 14px; accent-color: var(--sc-cyan); }
 .swarm-ctrl .sc-policy__name { font-size: 12.5px; font-weight: 600; color: var(--sc-text); }
-.swarm-ctrl .sc-policy__count { font-weight: 400; color: var(--sc-text-dim); }
+.swarm-ctrl .sc-policy__count { font-weight: 400; color: var(--sc-text); }
 .swarm-ctrl .sc-policy__desc {
   margin: 4px 0 0 22px;
   font-size: 11.5px;
   line-height: 1.5;
-  color: var(--sc-text-dim);
+  color: var(--sc-text);
 }
 .swarm-ctrl .sc-policy .sc-rules__pin-meta { margin-left: 22px; }
 /* Phase 111 — the policy's rules, picked one by one for the story. */
@@ -1550,7 +1560,7 @@
 .swarm-ctrl .sc-policy__rules > summary {
   cursor: pointer;
   font-size: 11.5px;
-  color: var(--sc-text-dim);
+  color: var(--sc-text);
 }
 .swarm-ctrl .sc-policy__rules > summary:focus-visible,
 .swarm-ctrl .sc-policy__pick input:focus-visible {
