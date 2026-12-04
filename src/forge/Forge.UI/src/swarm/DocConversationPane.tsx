@@ -24,6 +24,8 @@ import { WorktreePane } from './WorktreePane';
 import { BuildPane } from './BuildPane';
 import { ToolsPane } from './ToolsPane';
 import { OperatorPane } from './OperatorPane';
+import { TrajectoryView } from '@/views/trajectory/TrajectoryView';
+import { ViewModeToggle, useConversationViewMode } from '@/views/trajectory/ViewModeToggle';
 
 interface Props {
   storyId: string;
@@ -84,6 +86,9 @@ export function DocConversationPane({ storyId, docId }: Props) {
   const [maxIterations, setMaxIterations] = useState(0);
   const [budgetSeconds, setBudgetSeconds] = useState(0);
   const [filter, setFilter] = useState<FilterKey>('summary');
+  // Conversation or Trajectory; the same remembered choice as a workstream's pane.
+  const [viewMode, setViewMode] = useConversationViewMode();
+  const isTrajectory = viewMode === 'trajectory';
   const [selectedIter, setSelectedIter] = useState<number | null>(null);
   const [resuming, setResuming] = useState(false);
   const [retrying, setRetrying] = useState(false);
@@ -483,7 +488,10 @@ export function DocConversationPane({ storyId, docId }: Props) {
           <ContextUsageBar roles={memoryRoles} />
         </div>
       )}
-      <nav className="live-exec__filters" role="tablist" style={{ display: 'flex', alignItems: 'center' }}>
+      <nav className="live-exec__filters" aria-label="Conversation controls" style={{ display: 'flex', alignItems: 'center' }}>
+        <ViewModeToggle mode={viewMode} onChange={setViewMode} />
+        {!isTrajectory && (
+        <div role="tablist" aria-label="Filter" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
         {filtersToRender.map((f) => {
           const buildFailCount = f.key === 'build' ? buildFailures : 0;
           return (
@@ -521,6 +529,8 @@ export function DocConversationPane({ storyId, docId }: Props) {
             </button>
           );
         })}
+        </div>
+        )}
         <span style={{ flex: 1 }} />
         <button type="button" className="doc-conv-resume-btn" disabled={!canResume || busy}
           title={isLive ? 'Running.' : isCompleted ? 'Shipped.' : !hasIterations ? 'No iterations.' : 'Resume loop.'}
@@ -565,7 +575,7 @@ export function DocConversationPane({ storyId, docId }: Props) {
           in Prompt sub-tab mode because PromptView renders its own
           pager chipped on actual persisted-prompt iters (avoids
           double-pager and outer/inner mismatch). */}
-      {totalIters > 0 && !isPromptMode && !isOperatorMode && (
+      {!isTrajectory && totalIters > 0 && !isPromptMode && !isOperatorMode && (
         <nav className="live-exec__iter-pager" aria-label="Iteration pager">
           <button
             type="button"
@@ -620,6 +630,24 @@ export function DocConversationPane({ storyId, docId }: Props) {
       )}
 
       {/* Body — Summary card | Worktree (commits + file changes) | Build (gates + agent build/test) | Prompt (verbatim system + user prompt per role) | transcript list */}
+      {isTrajectory ? (
+        // The pager row is absent in this view, so pin the view to the
+        // grid's stretching last row rather than an auto-height one.
+        <div style={{ gridRow: 5, minHeight: 0 }}>
+          {workItemId ? (
+            <TrajectoryView
+              events={transcript}
+              workItemId={workItemId}
+              hasOlder={hasOlderEvents}
+              loadingOlder={loadingOlder}
+              totalCount={transcriptTotalCount}
+              onLoadOlder={() => void useTaskLiveStore.getState().loadOlderEvents(workItemId)}
+            />
+          ) : (
+            <div className="live-exec__empty">{loading ? 'Loading…' : 'No events yet.'}</div>
+          )}
+        </div>
+      ) : (
       <div className="live-exec__transcript" style={{ userSelect: 'text' }}>
         {isWorktreeMode ? (
           <WorktreePane workItemId={workItemId} />
@@ -685,6 +713,7 @@ export function DocConversationPane({ storyId, docId }: Props) {
           </>
         )}
       </div>
+      )}
     </div>
   );
 }
