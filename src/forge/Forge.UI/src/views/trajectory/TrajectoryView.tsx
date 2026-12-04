@@ -30,10 +30,14 @@ const KINDS: Array<{ kind: TrajKind; label: string }> = [
   { kind: 'gate', label: 'Gates' },
   { kind: 'verdict', label: 'Verdicts' },
   { kind: 'event', label: 'Events' },
+  { kind: 'worktree', label: 'Worktree ticks' },
 ];
 
+/** Kinds left out until the reader asks for them: worktree ticks are once-a-second status samples, not steps. */
+export const DEFAULT_HIDDEN_KINDS: readonly TrajKind[] = ['worktree'];
+
 const KIND_TAG: Record<TrajKind, string> = {
-  prompt: 'PROMPT', context: 'CONTEXT', assistant: 'ANSWER', tool: 'TOOL', gate: 'GATE', verdict: 'VERDICT', event: 'EVENT',
+  prompt: 'PROMPT', context: 'CONTEXT', assistant: 'ANSWER', tool: 'TOOL', gate: 'GATE', verdict: 'VERDICT', event: 'EVENT', worktree: 'WORKTREE',
 };
 
 function laneKey(g: TrajGroup): string {
@@ -70,7 +74,7 @@ function usageLine(g: TrajGroup): string {
 export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onLoadOlder, totalCount }: Props): JSX.Element {
   const traj = useMemo(() => buildTrajectory(events), [events]);
   const [query, setQuery] = useState('');
-  const [hidden, setHidden] = useState<Set<TrajKind>>(() => new Set());
+  const [hidden, setHidden] = useState<Set<TrajKind>>(() => new Set(DEFAULT_HIDDEN_KINDS));
   const [focus, setFocus] = useState<{ from: number; to: number } | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [turnOpen, setTurnOpen] = useState<Record<string, boolean>>({});
@@ -81,7 +85,10 @@ export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onL
 
   const lastTurnId = traj.turns[traj.turns.length - 1]?.id ?? null;
   const isTurnOpen = (t: TrajTurn) => turnOpen[t.id] ?? (t.id === lastTurnId || traj.turns.length <= 2);
-  const filtering = query.trim().length > 0 || hidden.size > 0 || focus !== null;
+  // Searching or focusing opens every iteration and shows every call; hiding
+  // kinds (worktree ticks are hidden from the start) only drops rows.
+  const searching = query.trim().length > 0 || focus !== null;
+  const filtering = searching || hidden.size > 0;
 
   const visible = (r: TrajRecord): boolean =>
     !hidden.has(r.kind)
@@ -94,7 +101,7 @@ export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onL
       for (const g of t.groups) {
         const k = laneKey(g);
         const list = byKey.get(k) ?? [];
-        for (const s of g.steps) list.push(...flatten(s.records));
+        for (const s of g.steps) list.push(...flatten(s.records).filter((r) => !hidden.has(r.kind)));
         byKey.set(k, list);
       }
     }
@@ -103,7 +110,7 @@ export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onL
       .filter(([, rs]) => rs.length > 0)
       .sort(([a], [b]) => (order.indexOf(a) + 1 || 9) - (order.indexOf(b) + 1 || 9))
       .map(([key, records]) => ({ key, label: laneLabel(key), records }));
-  }, [traj]);
+  }, [traj, hidden]);
 
   const selected = selectedId ? traj.records.find((r) => r.id === selectedId) ?? null : null;
 
@@ -165,7 +172,7 @@ export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onL
     if (rows.length === 0) return null;
     const key = `${g.id}:${s.index}`;
     const calls = rows.filter((r) => r.kind === 'tool');
-    const fold = callsFolded && !filtering && calls.length > 1 && !(stepOpen[key] ?? false)
+    const fold = callsFolded && !searching && calls.length > 1 && !(stepOpen[key] ?? false)
       && !calls.some((c) => c.id === selectedId);
     const callTime = calls.reduce((sum, c) => sum + (c.durationMs ?? 0), 0);
     return (
@@ -252,9 +259,9 @@ export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onL
               </button>
             </div>
           )}
-          {turnsShown.length === 0 && <div className="traj-empty">{filtering ? 'No records match.' : 'No activity yet.'}</div>}
+          {turnsShown.length === 0 && <div className="traj-empty">{searching ? 'No records match.' : traj.records.length > 0 ? 'Every record here is of a hidden kind.' : 'No activity yet.'}</div>}
           {turnsShown.map(({ t, groups }) => {
-            const open = filtering || isTurnOpen(t);
+            const open = searching || isTurnOpen(t);
             const n = t.groups.reduce((sum, g) => sum + g.steps.reduce((a, s) => a + flatten(s.records).length, 0), 0);
             return (
               <section key={t.id} className="traj-turn">

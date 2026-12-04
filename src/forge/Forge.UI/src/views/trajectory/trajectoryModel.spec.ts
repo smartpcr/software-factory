@@ -159,6 +159,21 @@ describe('the PR reviewer\'s run (story.agent-* events, no role and no call ids)
   });
 });
 
+describe('worktree ticks', () => {
+  it('are their own kind, summarised as the uncommitted files, branch diff and head commit', () => {
+    const traj = buildTrajectory([
+      ev('task.worktree-tick', 1, {
+        baseBranch: 'main', added: 0, modified: 7, deleted: 0, ahead: 2, behind: 0, dirty: 7,
+        head: { sha: 'db0ff1be358bee259015da40e1c805cc77a72999', message: 'forge[CY] iter 2' },
+        branchDiff: { added: ['a.md', 'b.go'], modified: ['c.yml'], deleted: [] },
+      }),
+    ]);
+    expect(traj.records.map((r) => [r.kind, r.title, r.preview])).toEqual([
+      ['worktree', 'worktree', 'uncommitted +0 ~7 -0 · branch +2 ~1 -0 vs main · 2 ahead, 0 behind · HEAD db0ff1b forge[CY] iter 2'],
+    ]);
+  });
+});
+
 describe('trajectory helpers', () => {
   it('summarises a call by its most telling argument', () => {
     expect(toolCallSummary('{"command":"Get-ChildItem","description":"List lanes"}')).toBe('List lanes');

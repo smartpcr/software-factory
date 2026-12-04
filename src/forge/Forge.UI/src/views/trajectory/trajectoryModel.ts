@@ -19,7 +19,7 @@
 
 import type { TaskTranscriptEvent } from '@/realtime/useTaskLiveStore';
 
-export type TrajKind = 'prompt' | 'context' | 'assistant' | 'tool' | 'gate' | 'verdict' | 'event';
+export type TrajKind = 'prompt' | 'context' | 'assistant' | 'tool' | 'gate' | 'verdict' | 'event' | 'worktree';
 export type TrajStatus = 'ok' | 'error' | 'running' | 'skipped';
 
 export interface TrajRecord {
@@ -198,11 +198,27 @@ function fallbackText(e: TaskTranscriptEvent): string {
     const s = str(p[key]);
     if (s) return s;
   }
-  if (normalizeKind(e.kind) === 'task.worktree-tick') {
-    const n = (k: string) => (Array.isArray(p[k]) ? (p[k] as unknown[]).length : num(p[k]) ?? 0);
-    return `worktree +${n('added')} ~${n('modified')} -${n('deleted')}${p.dirty ? ' · uncommitted changes' : ''}`;
-  }
   try { return JSON.stringify(p); } catch { return ''; }
+}
+
+/**
+ * A worktree tick is Forge's once-a-second sample of the work item's git
+ * worktree (WorktreeChangeFeed), recorded only when something changed:
+ * uncommitted files, commits ahead of the base branch and the head commit.
+ */
+export function worktreeTickSummary(p: Record<string, unknown>): string {
+  const count = (v: unknown) => (Array.isArray(v) ? v.length : num(v) ?? 0);
+  const parts = [`uncommitted +${count(p.added)} ~${count(p.modified)} -${count(p.deleted)}`];
+  const diff = p.branchDiff && typeof p.branchDiff === 'object' ? p.branchDiff as Record<string, unknown> : null;
+  const base = str(p.baseBranch) ?? 'base';
+  if (diff) parts.push(`branch +${count(diff.added)} ~${count(diff.modified)} -${count(diff.deleted)} vs ${base}`);
+  const ahead = num(p.ahead);
+  const behind = num(p.behind);
+  if (ahead !== null || behind !== null) parts.push(`${ahead ?? 0} ahead, ${behind ?? 0} behind`);
+  const head = p.head && typeof p.head === 'object' ? p.head as Record<string, unknown> : null;
+  const sha = head ? str(head.sha) : null;
+  if (sha) parts.push(`HEAD ${sha.slice(0, 7)}${str(head!.message) ? ` ${str(head!.message)}` : ''}`);
+  return oneLine(parts.join(' · '));
 }
 
 interface OpenAnswer { record: TrajRecord; reasoning: string; reply: string; replyClosed: boolean }
@@ -499,6 +515,15 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[]): Traject
         status: gateStatus(kind), startedAt: at !== null && durMs !== null ? at - durMs : at, endedAt: at,
         durationMs: durMs, role: null, agentId: null, input: cmd ?? undefined,
         output: str(p.stderr) ?? str(p.reason) ?? undefined, logUrl: str(p.logUrl) ?? undefined, events: [e],
+      });
+      touch(turn, group, at);
+      continue;
+    }
+    if (kind === 'task.worktree-tick') {
+      addRecord(group, {
+        id: `worktree:${e.id}`, kind: 'worktree', title: 'worktree', preview: worktreeTickSummary(p),
+        status: null, startedAt: at, endedAt: at, durationMs: null, role: null, agentId: null,
+        output: JSON.stringify(p, null, 2), events: [e],
       });
       touch(turn, group, at);
       continue;

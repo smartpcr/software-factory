@@ -22,7 +22,7 @@ function clock(ms: number | null | undefined): string {
 }
 
 const KIND_LABEL: Record<TrajRecord['kind'], string> = {
-  prompt: 'Prompt', context: 'Context', assistant: 'Answer', tool: 'Tool call', gate: 'Gate', verdict: 'Verdict', event: 'Event',
+  prompt: 'Prompt', context: 'Context', assistant: 'Answer', tool: 'Tool call', gate: 'Gate', verdict: 'Verdict', event: 'Event', worktree: 'Worktree tick',
 };
 
 export function TrajectoryInspector(props: { record: TrajRecord; workItemId: string; onClose: () => void }): JSX.Element {
