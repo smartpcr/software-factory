@@ -105,6 +105,9 @@
 .traj-overview__turn { position: absolute; top: 0; transform: translateX(-50%); }
 .traj-lane { fill: var(--traj-surface); stroke: var(--traj-bg); stroke-width: 1; }
 .traj-turn-line { stroke: var(--traj-border); stroke-width: 1; vector-effect: non-scaling-stroke; }
+/* An agent run's span, under its records: a busy turn whose events are not
+   loaded reads as one run of work (hover for its time split), not a gap. */
+.traj-run { fill: var(--traj-surface-2); stroke: var(--traj-border); stroke-width: 1; vector-effect: non-scaling-stroke; cursor: help; }
 .traj-bar { cursor: pointer; }
 rect.traj-bar--tool { fill: var(--k-tool); }
 rect.traj-bar--gate { fill: var(--k-gate); }

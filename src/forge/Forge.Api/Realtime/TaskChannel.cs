@@ -65,6 +65,12 @@ public sealed class TaskChannel
         "task.build-gate.passed", "task.build-gate.failed", "task.build-gate.skipped",
         "task.build-failed.detected", "task.build-failed.aborted",
         "task.test-gate.passed", "task.test-gate.failed", "task.test-gate.skipped",
+        // An agent run's start and end (the end carries its tokens and cost)
+        // and a generator turn's time summary: two or three per run, small,
+        // and all the trajectory can draw of a run once its tool calls and
+        // tokens are evicted (harness:DSH-M4 stage 8.7, 2026-12-05: the
+        // 30-minute turns of earlier iterations drew as empty gaps).
+        "task.started", "task.finished", "task.turn-summary",
     };
 
     /// <summary>

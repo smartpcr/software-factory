@@ -69,6 +69,17 @@ export interface TrajUsage {
   costUsd: number | null;
 }
 
+/** Where a generator turn spent its time (Forge's task.turn-summary). */
+export interface TrajTiming {
+  durationMs: number;
+  toolCalls: number;
+  /** Time inside at least one tool call (shell commands, builds, test runs, reads). */
+  toolMs: number;
+  /** The rest: the model reading, reasoning and writing. */
+  modelMs: number;
+  longest: Array<{ tool: string; ms: number; input: string }>;
+}
+
 export interface TrajGroup {
   id: string;
   kind: 'agent' | 'forge';
@@ -82,6 +93,8 @@ export interface TrajGroup {
   started: boolean;
   finished: boolean;
   usage: TrajUsage | null;
+  /** The run's time summary, when Forge recorded one. */
+  timing: TrajTiming | null;
   steps: TrajStep[];
 }
 
@@ -126,6 +139,20 @@ function roleOf(p: Record<string, unknown>): string | null {
 }
 
 const RUN_META_KINDS = new Set(['task.started', 'task.sessioninfo', 'task.finished']);
+
+/** A task.turn-summary payload as TrajTiming; null when it has no duration. */
+export function timingOf(p: Record<string, unknown>): TrajTiming | null {
+  const durationMs = num(p.durationMs);
+  if (durationMs === null) return null;
+  const longest = Array.isArray(p.longest)
+    ? (p.longest as unknown[]).flatMap((c) => {
+      const o = (c ?? {}) as Record<string, unknown>;
+      const ms = num(o.ms);
+      return ms === null ? [] : [{ tool: str(o.tool) ?? 'tool', ms, input: str(o.input) ?? '' }];
+    })
+    : [];
+  return { durationMs, toolCalls: num(p.toolCalls) ?? 0, toolMs: num(p.toolMs) ?? 0, modelMs: num(p.modelMs) ?? 0, longest };
+}
 const CONTEXT_KINDS = new Set(['task.memory.resumed', 'task.memory.upserted']);
 
 /** story.agent-* and hyphenated tool kinds name the same things as task.*. */
@@ -251,7 +278,7 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[]): Traject
       role: kind === 'agent' ? roleOf(p) : null,
       agentId: kind === 'agent' ? (e.agentId || str(p.agentId)) : null,
       model: null, invocationId: null, startedAt: time(e), endedAt: time(e), started: false, finished: false, usage: null,
-      steps: [{ index: 0, records: [] }],
+      timing: null, steps: [{ index: 0, records: [] }],
     };
     turn.groups.push(g);
     return g;
@@ -404,6 +431,17 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[]): Traject
       if (!rec.preview) rec.preview = oneLine(out);
       if (at !== null) lastEnd.set(group, at);
       touch(turn, group, at);
+      continue;
+    }
+
+    // ── a turn's time summary: no row; it fills the run's header and its
+    //    span, which reaches back to the run's start even when the run's
+    //    other events were evicted ───────────────────────────────────────
+    if (kind === 'task.turn-summary') {
+      const group = agentGroup(turn, e);
+      group.timing = timingOf(p);
+      touch(turn, group, at);
+      if (at !== null && group.timing) touch(turn, group, at - group.timing.durationMs);
       continue;
     }
 

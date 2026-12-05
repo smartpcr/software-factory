@@ -8525,8 +8525,10 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             var turnSamples = new List<object>();
             int turnIndex = 0;
             editedPathsThisIter.Clear();
+            var turnTiming = new TurnTimeSummary();
             await foreach (var evt in invocation.Events.WithCancellation(iterCt))
             {
+                turnTiming.Add(evt);
                 await this.taskChannel.EmitAsync(workItemId, $"task.{evt.Kind.ToString().ToLowerInvariant()}", new
                 {
                     invocationId = invocation.InvocationId,
@@ -8607,6 +8609,21 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     });
                 }
             }
+
+            // Where the turn's time went, in one event the transcript keeps
+            // when it evicts the turn's tool calls and tokens (TurnTimeSummary).
+            var timing = turnTiming.Build();
+            await this.taskChannel.EmitAsync(workItemId, "task.turn-summary", new
+            {
+                iter,
+                role = "generator",
+                invocationId = invocation.InvocationId,
+                durationMs = timing.DurationMs,
+                toolCalls = timing.ToolCalls,
+                toolMs = timing.ToolMs,
+                modelMs = timing.ModelMs,
+                longest = timing.Longest.Select(c => new { tool = c.Tool, ms = c.Ms, input = c.Input }).ToList(),
+            }, agentId: genAgentId, crewId: crew.Id, ct: iterCt);
 
             if (endedWhileWaiting)
             {

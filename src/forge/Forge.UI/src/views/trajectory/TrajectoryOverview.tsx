@@ -6,9 +6,41 @@
 // to clear the focus, wheel to zoom around the pointer; Shift+wheel pans and
 // Fit shows the whole run again.
 import { useEffect, useRef, useState } from 'react';
-import { formatDuration, type Trajectory, type TrajRecord } from './trajectoryModel';
+import { formatDuration, type TrajGroup, type Trajectory, type TrajRecord } from './trajectoryModel';
 
-export interface OverviewLane { key: string; label: string; records: TrajRecord[] }
+/** One agent run drawn as a band across its lane, under its records. */
+export interface OverviewRun { id: string; from: number; to: number; title: string }
+
+export interface OverviewLane { key: string; label: string; records: TrajRecord[]; runs?: OverviewRun[] }
+
+/**
+ * The hover text of a run's band: how long it ran and, from Forge's turn
+ * summary, how much of that was tool calls (with the longest ones) and how
+ * much the model, then how many of its records are loaded here. Without a
+ * summary it says the split is unknown rather than leaving the span silent.
+ */
+export function runTitle(label: string, g: TrajGroup, loaded: TrajRecord[]): string {
+  const from = g.startedAt ?? 0;
+  const to = g.endedAt ?? from;
+  const lines = [`${label} run · ${formatDuration(to - from)}`];
+  const t = g.timing;
+  if (t) {
+    const pct = (ms: number) => (t.durationMs > 0 ? ` (${Math.round((100 * ms) / t.durationMs)}%)` : '');
+    lines.push(`${t.toolCalls} tool calls: ${formatDuration(t.toolMs)} inside them${pct(t.toolMs)}`);
+    lines.push(`model reading, reasoning and writing: ${formatDuration(t.modelMs)}${pct(t.modelMs)}`);
+    for (const c of t.longest) lines.push(`  ${formatDuration(c.ms)} ${c.tool}: ${c.input.slice(0, 100)}`);
+  } else {
+    lines.push('no time summary for this run (Forge records one per generator turn)');
+  }
+  const tools = loaded.filter((r) => r.kind === 'tool').length;
+  const known = t?.toolCalls ?? null;
+  if (known !== null && tools < known) {
+    lines.push(`${tools} of its ${known} tool calls are loaded here; the rest are not loaded or were evicted`);
+  } else {
+    lines.push(`${loaded.length} of its records are loaded here`);
+  }
+  return lines.join('\n');
+}
 
 interface Props {
   traj: Trajectory;
@@ -105,10 +137,19 @@ export function TrajectoryOverview({ traj, lanes, focus, selectedId, onFocus, on
     return ((clientX - box.left) / box.width) * W;
   };
 
+  const runs: JSX.Element[] = [];
   const bars: JSX.Element[] = [];
   lanes.forEach((lane, li) => {
     const y = li * LANE_H + 3;
     const h = LANE_H - 6;
+    for (const run of lane.runs ?? []) {
+      if (run.to < dom.from || run.from > dom.to) continue;
+      runs.push(
+        <rect key={run.id} className="traj-run" x={x(run.from)} y={li * LANE_H + 1} width={Math.max(x(run.to) - x(run.from), MIN_BAR)} height={LANE_H - 2}>
+          <title>{run.title}</title>
+        </rect>,
+      );
+    }
     for (const r of lane.records) {
       const start = r.startedAt ?? r.endedAt;
       if (start === null) continue;
@@ -190,6 +231,7 @@ export function TrajectoryOverview({ traj, lanes, focus, selectedId, onFocus, on
           {traj.turns.filter((t) => t.startedAt !== null && t.startedAt >= dom.from && t.startedAt <= dom.to).map((t) => (
             <line key={t.id} className="traj-turn-line" x1={x(t.startedAt!)} x2={x(t.startedAt!)} y1={0} y2={height} />
           ))}
+          {runs}
           {bars}
           {band && <rect className="traj-focus-band" x={band.a} y={0} width={Math.max(band.b - band.a, MIN_BAR)} height={height} />}
         </svg>

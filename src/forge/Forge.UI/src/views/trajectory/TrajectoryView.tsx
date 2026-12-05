@@ -10,7 +10,7 @@ import {
   buildTrajectory, formatDuration, formatTokens, recordMatches, recordOverlaps,
   type TrajGroup, type TrajKind, type TrajRecord, type TrajStep, type TrajTurn,
 } from './trajectoryModel';
-import { TrajectoryOverview, type OverviewLane } from './TrajectoryOverview';
+import { TrajectoryOverview, runTitle, type OverviewLane, type OverviewRun } from './TrajectoryOverview';
 import { TrajectoryInspector } from './TrajectoryInspector';
 
 interface Props {
@@ -96,20 +96,28 @@ export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onL
     && (focus === null || recordOverlaps(r, focus.from, focus.to) || r.children.some((c) => recordOverlaps(c, focus.from, focus.to)));
 
   const lanes = useMemo<OverviewLane[]>(() => {
-    const byKey = new Map<string, TrajRecord[]>();
+    const byKey = new Map<string, { records: TrajRecord[]; runs: OverviewRun[] }>();
     for (const t of traj.turns) {
       for (const g of t.groups) {
         const k = laneKey(g);
-        const list = byKey.get(k) ?? [];
-        for (const s of g.steps) list.push(...flatten(s.records).filter((r) => !hidden.has(r.kind)));
-        byKey.set(k, list);
+        const lane = byKey.get(k) ?? { records: [], runs: [] };
+        const loaded: TrajRecord[] = [];
+        for (const s of g.steps) loaded.push(...flatten(s.records));
+        lane.records.push(...loaded.filter((r) => !hidden.has(r.kind)));
+        // An agent run is drawn as a band from its start to its end, so a
+        // turn whose tool calls and tokens are not loaded (or were evicted)
+        // still shows as one run of work with its time split, not a gap.
+        if (g.kind === 'agent' && g.startedAt !== null && g.endedAt !== null && g.endedAt > g.startedAt) {
+          lane.runs.push({ id: g.id, from: g.startedAt, to: g.endedAt, title: runTitle(laneLabel(k), g, loaded) });
+        }
+        byKey.set(k, lane);
       }
     }
     const order = ['generator', 'evaluator', 'forge'];
     return [...byKey.entries()]
-      .filter(([, rs]) => rs.length > 0)
+      .filter(([, l]) => l.records.length > 0 || l.runs.length > 0)
       .sort(([a], [b]) => (order.indexOf(a) + 1 || 9) - (order.indexOf(b) + 1 || 9))
-      .map(([key, records]) => ({ key, label: laneLabel(key), records }));
+      .map(([key, l]) => ({ key, label: laneLabel(key), records: l.records, runs: l.runs }));
   }, [traj, hidden]);
 
   const selected = selectedId ? traj.records.find((r) => r.id === selectedId) ?? null : null;
