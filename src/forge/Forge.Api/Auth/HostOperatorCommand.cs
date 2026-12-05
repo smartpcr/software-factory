@@ -30,6 +30,16 @@ public static class HostOperatorCommand
         var paths = new ForgeDbPaths(configuration);
         await using var db = new ControlDbContext(new DbContextOptionsBuilder<ControlDbContext>().UseSqlite(
             new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder { DataSource = paths.ControlDbPath() }.ToString()).Options);
+        // Without appsettings.json the folder falls back to the default, which may
+        // hold an older DB with no users table. Name the path instead of failing
+        // with a raw SQLite error (run-forge-ui.ps1 sign-in, 2026-12-05).
+        if (action is "open-browser" or "pair" or "grant-role" && !await HasUsersTableAsync(db))
+        {
+            throw new InvalidOperationException(
+                $"'{paths.ControlDbPath()}' is not a Forge control DB (no users table). "
+                + "Pass --db-folder <folder>, or check Forge:Db:Folder in appsettings.json next to Forge.Api.exe.");
+        }
+
         var identities = new HostIdentityStore(configuration["Forge:Identity:StorePath"] ?? HostIdentityStore.DefaultPath());
         if (action == "open-browser" && string.IsNullOrWhiteSpace(id))
         {
@@ -103,6 +113,22 @@ public static class HostOperatorCommand
                 Console.WriteLine("Product role saved.");
                 break;
             default: throw new ArgumentException("Use --operator enroll|open-browser|pair|revoke|grant-role --user-id <stable-id>.");
+        }
+    }
+
+    private static async Task<bool> HasUsersTableAsync(ControlDbContext db)
+    {
+        var connection = db.Database.GetDbConnection();
+        await connection.OpenAsync();
+        try
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users'";
+            return await command.ExecuteScalarAsync() is not null;
+        }
+        finally
+        {
+            await connection.CloseAsync();
         }
     }
 }

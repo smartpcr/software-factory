@@ -592,7 +592,18 @@ if ((Get-NetTCPConnection -LocalPort $ApiPort -State Listen -ErrorAction Silentl
     (Get-NetTCPConnection -LocalPort $UiPort -State Listen -ErrorAction SilentlyContinue)) {
     $browserHostExe = Get-ServerExe
     if ($browserHostExe) {
-        & $browserHostExe --operator open-browser
+        # Pass the DB folder from the repo's appsettings.json. The copy next to
+        # the exe is rewritten by every build, and when it fails to load the CLI
+        # falls back to E:\forge and finds no users table (2026-12-05).
+        $signInArgs = @('--operator', 'open-browser')
+        $sourceSettings = Join-Path $RepoRoot 'src\forge\Forge.Api\appsettings.json'
+        try {
+            $dbFolder = (Get-Content $sourceSettings -Raw | ConvertFrom-Json).Forge.Db.Folder
+            if (-not [string]::IsNullOrWhiteSpace($dbFolder)) { $signInArgs += @('--db-folder', $dbFolder) }
+        } catch {
+            Write-Host "  ⚠ Could not read Forge:Db:Folder from appsettings.json: $_" -ForegroundColor Yellow
+        }
+        & $browserHostExe @signInArgs
         if ($LASTEXITCODE -ne 0) { Write-Warning 'Forge is running, but browser sign-in failed. Run --operator open-browser for your enrolled user.' }
     }
 }
