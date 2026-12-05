@@ -14,8 +14,10 @@ interface Props {
   workItemId: string;
 }
 
+const ROLES: AgentOverrideRole[] = ['generator', 'evaluator'];
 const PROVIDERS = ['copilot', 'claude'] as const;
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+const EMPTY: AgentOverrideInput = { backend: null, model: null, reasoningEffort: null };
 
 /** Transcript events that mean the overrides (or what the loop ran with) changed. */
 const OVERRIDE_EVENT_KINDS = new Set([
@@ -24,10 +26,7 @@ const OVERRIDE_EVENT_KINDS = new Set([
   'task.operator.agent-override-rejected',
 ]);
 
-const ROLE_LABEL: Record<AgentOverrideRole, string> = {
-  generator: 'Generator',
-  evaluator: 'Evaluator',
-};
+const ROLE_SHORT: Record<AgentOverrideRole, string> = { generator: 'Gen', evaluator: 'Eval' };
 
 /** Catalog vendor that serves each provider's model ids. */
 function vendorFor(provider: string): string {
@@ -35,21 +34,45 @@ function vendorFor(provider: string): string {
 }
 
 function toInput(row: AgentOverride | undefined): AgentOverrideInput {
-  return {
-    backend: row?.backend ?? null,
-    model: row?.model ?? null,
-    reasoningEffort: row?.reasoningEffort ?? null,
-  };
+  return { backend: row?.backend ?? null, model: row?.model ?? null, reasoningEffort: row?.reasoningEffort ?? null };
 }
 
 function sameInput(a: AgentOverrideInput, b: AgentOverrideInput): boolean {
   return a.backend === b.backend && a.model === b.model && a.reasoningEffort === b.reasoningEffort;
 }
 
+function isOverride(i: AgentOverrideInput): boolean {
+  return i.backend !== null || i.model !== null || i.reasoningEffort !== null;
+}
+
+/** What one role will run with once the draft is applied, plus anything that blocks or qualifies it. */
+interface RoleView {
+  role: AgentOverrideRole;
+  row: AgentOverride | undefined;
+  draft: AgentOverrideInput;
+  provider: string;
+  switchesProvider: boolean;
+  modelId: string | null;
+  model: ModelInfo | undefined;
+  invokeMode: string | null;
+}
+
+function viewOf(role: AgentOverrideRole, row: AgentOverride | undefined, draft: AgentOverrideInput, models: ModelInfo[]): RoleView {
+  const defaultProvider = row?.defaultBackend ?? null;
+  const provider = draft.backend ?? defaultProvider ?? 'copilot';
+  const switchesProvider = draft.backend !== null && draft.backend !== defaultProvider;
+  const modelId = draft.model ?? row?.defaultModel ?? null;
+  return {
+    role, row, draft, provider, switchesProvider, modelId,
+    model: modelId ? models.find((m) => m.id === modelId) : undefined,
+    invokeMode: switchesProvider ? (provider === 'claude' ? 'cli' : 'sdk') : (row?.defaultInvokeMode ?? null),
+  };
+}
+
 /**
- * Operator tab — choose the agent provider, model and reasoning effort the
- * generator and the evaluator run with, or keep the crew's defaults. Saved
- * settings apply from the next turn of a running workstream; no restart.
+ * Overview tab — the provider, model and reasoning effort the generator and
+ * the evaluator run with. Each dropdown starts on the crew default; changes
+ * are applied together and take effect from the loop's next turn.
  *
  * Data source: GET/PUT /api/workstreams/{id}/agent-overrides. Re-fetched on
  * mount and whenever an override or runtime-change transcript event lands.
@@ -61,6 +84,8 @@ export function AgentRuntimeOverrides({ workItemId }: Props) {
 
   const [rows, setRows] = useState<AgentOverride[]>([]);
   const [loaded, setLoaded] = useState(false);
+  const [drafts, setDrafts] = useState<Record<AgentOverrideRole, AgentOverrideInput>>({ generator: EMPTY, evaluator: EMPTY });
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Latest override-related event: drives refetch, and carries the most
@@ -92,99 +117,72 @@ export function AgentRuntimeOverrides({ workItemId }: Props) {
     return () => { cancelled = true; };
   }, [workItemId, signature]);
 
-  const onSaved = useCallback((saved: AgentOverride) => {
-    setRows((prev) => {
-      const next = prev.filter((r) => r.role !== saved.role);
-      next.push(saved);
-      return next.sort((a, b) => (a.role === 'generator' ? -1 : b.role === 'generator' ? 1 : 0));
-    });
-  }, []);
+  const rowOf = useCallback((role: AgentOverrideRole) => rows.find((r) => r.role === role), [rows]);
+  // Keyed on the saved VALUES so a refetch that changes nothing (the loop
+  // emits a runtime event every turn) does not wipe an edit in progress.
+  const savedKey = JSON.stringify(ROLES.map((r) => toInput(rowOf(r))));
+  const saved = useMemo(() => {
+    const [g, e] = JSON.parse(savedKey) as AgentOverrideInput[];
+    return { generator: g, evaluator: e };
+  }, [savedKey]);
 
-  const byRole = (role: AgentOverrideRole) => rows.find((r) => r.role === role);
+  // Adopt the server copy whenever it changes (applied here, or in another session).
+  useEffect(() => { setDrafts(saved); }, [saved]);
 
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-      <div style={sectionLabelStyle}>Agent runtime</div>
-      <div style={helpTextStyle}>
-        Choose the provider, model and reasoning effort for each role, or keep the crew&apos;s default.
-        A change applies from the next turn; the running turn finishes on its current settings.
-      </div>
-
-      {error && <div style={errorStyle}>⚠ {error}</div>}
-      {rejection && (
-        <div style={warnStyle}>⚠ The last turn ignored an override: {rejection}</div>
-      )}
-
-      {(['generator', 'evaluator'] as const).map((role) => (
-        <RoleRow
-          key={role}
-          workItemId={workItemId}
-          role={role}
-          row={byRole(role)}
-          other={byRole(role === 'generator' ? 'evaluator' : 'generator')}
-          models={models}
-          loaded={loaded}
-          onSaved={onSaved}
-        />
-      ))}
-    </div>
+  const views = useMemo(
+    () => ROLES.map((role) => viewOf(role, rowOf(role), drafts[role], models)),
+    [rowOf, drafts, models],
   );
-}
+  const [gen, ev] = views;
+  const dirtyRoles = ROLES.filter((r) => !sameInput(drafts[r], saved[r]));
 
-function RoleRow({ workItemId, role, row, other, models, loaded, onSaved }: {
-  workItemId: string;
-  role: AgentOverrideRole;
-  row: AgentOverride | undefined;
-  other: AgentOverride | undefined;
-  models: ModelInfo[];
-  loaded: boolean;
-  onSaved: (saved: AgentOverride) => void;
-}) {
-  const saved = useMemo(() => toInput(row), [row]);
-  const [draft, setDraft] = useState<AgentOverrideInput>(saved);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  // Blocking problems stop Apply; notes only qualify what will happen.
+  const blockers: string[] = [];
+  const notes: string[] = [];
+  for (const v of views) {
+    if (v.switchesProvider && v.draft.model === null) blockers.push(`${ROLE_SHORT[v.role]}: pick a ${v.provider} model — model ids differ between providers.`);
+    if (v.switchesProvider) notes.push(`${ROLE_SHORT[v.role]} runs on ${v.provider} ${v.invokeMode?.toUpperCase()} without its cross-turn memory.`);
+    if (v.draft.reasoningEffort !== null && v.provider === 'claude' && v.invokeMode === 'sdk') notes.push(`${ROLE_SHORT[v.role]}: effort is not sent on the Claude SDK runtime.`);
+    if (v.draft.reasoningEffort !== null && v.model?.supportsReasoning === false) notes.push(`${ROLE_SHORT[v.role]}: ${v.model.id} does not report reasoning support.`);
+  }
+  if (gen.modelId && ev.modelId && gen.modelId.toLowerCase() === ev.modelId.toLowerCase()) {
+    blockers.push('Generator and evaluator must run on different models.');
+  }
 
-  // Adopt the server copy whenever it changes (save here, or in another session).
-  useEffect(() => { setDraft(saved); }, [saved]);
+  const setDraft = (role: AgentOverrideRole, patch: Partial<AgentOverrideInput>) =>
+    setDrafts((d) => ({ ...d, [role]: { ...d[role], ...patch } }));
 
-  const defaultProvider = row?.defaultBackend ?? null;
-  const provider = draft.backend ?? defaultProvider ?? 'copilot';
-  const switchesProvider = draft.backend !== null && draft.backend !== defaultProvider;
-  const effectiveModelId = draft.model ?? row?.defaultModel ?? null;
-  const effectiveModel = effectiveModelId ? models.find((m) => m.id === effectiveModelId) : undefined;
-  const otherModel = other?.model ?? other?.defaultModel ?? null;
-  const invokeMode = switchesProvider
-    ? (provider === 'claude' ? 'cli' : 'sdk')
-    : (row?.defaultInvokeMode ?? null);
-
-  const modelOptions = useMemo(
-    () => selectableModels(models, draft.model).filter((m) => m.vendor === vendorFor(provider)),
-    [models, draft.model, provider],
-  );
-
-  const dirty = !sameInput(draft, saved);
-  const hasOverride = saved.backend !== null || saved.model !== null || saved.reasoningEffort !== null;
-  const needsModel = switchesProvider && draft.model === null;
-  const clashesWithOther = !!effectiveModelId && !!otherModel && effectiveModelId.toLowerCase() === otherModel.toLowerCase();
-  const effortIgnored = provider === 'claude' && invokeMode === 'sdk' && draft.reasoningEffort !== null;
-
-  const setProvider = (value: string) => {
+  const setProvider = (v: RoleView, value: string) => {
     const backend = value === '' ? null : value;
-    const nextProvider = backend ?? defaultProvider ?? 'copilot';
-    setDraft((d) => {
-      // Model ids belong to one provider: drop a model the new provider does not serve.
-      const current = d.model ? models.find((m) => m.id === d.model) : undefined;
-      const keepModel = !!current && current.vendor === vendorFor(nextProvider);
-      return { ...d, backend, model: keepModel ? d.model : null };
-    });
+    const nextProvider = backend ?? v.row?.defaultBackend ?? 'copilot';
+    // Model ids belong to one provider: drop a model the new provider does not serve.
+    const current = v.draft.model ? models.find((m) => m.id === v.draft.model) : undefined;
+    const keepModel = !!current && current.vendor === vendorFor(nextProvider);
+    setDraft(v.role, { backend, model: keepModel ? v.draft.model : null });
   };
 
-  const save = async (input: AgentOverrideInput) => {
+  const apply = async () => {
     setBusy(true);
     setError(null);
+    // The server checks each role against the other's SAVED model, so when
+    // both change, save first the role whose new model is free right now.
+    const effective = (role: AgentOverrideRole, input: AgentOverrideInput) =>
+      (input.model ?? rowOf(role)?.defaultModel ?? '').toLowerCase();
+    const takesOthersSavedModel = (role: AgentOverrideRole) => {
+      const other = role === 'generator' ? 'evaluator' : 'generator';
+      return effective(role, drafts[role]) === effective(other, saved[other]);
+    };
+    const order = dirtyRoles.length === 2 && takesOthersSavedModel(dirtyRoles[0])
+      ? [dirtyRoles[1], dirtyRoles[0]]
+      : dirtyRoles;
     try {
-      onSaved(await forgeApi.setAgentOverride(workItemId, role, input));
+      const next = [...rows];
+      for (const role of order) {
+        const r = await forgeApi.setAgentOverride(workItemId, role, drafts[role]);
+        const i = next.findIndex((x) => x.role === role);
+        if (i >= 0) next[i] = r; else next.push(r);
+      }
+      setRows(next);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -192,135 +190,132 @@ function RoleRow({ workItemId, role, row, other, models, loaded, onSaved }: {
     }
   };
 
-  const defaultModelLabel = row?.defaultModel ?? (loaded ? 'set when the loop starts' : '…');
-  const catalogEffort = effectiveModel?.defaultReasoningEffort ?? null;
+  const savedBy = views
+    .filter((v) => isOverride(saved[v.role]) && v.row?.updatedAt)
+    .map((v) => `${ROLE_SHORT[v.role]} set${v.row?.updatedBy ? ` by ${v.row.updatedBy}` : ''} ${new Date(v.row!.updatedAt!).toLocaleString()}`)
+    .join(' · ');
 
   return (
-    <div style={{
-      border: '1px solid var(--sc-border)',
-      borderLeft: hasOverride ? '3px solid var(--sc-amber, #d99a2b)' : '3px solid var(--sc-border)',
-      borderRadius: 4,
-      padding: '8px 10px',
-      background: 'var(--sc-surface)',
-      display: 'flex',
-      flexDirection: 'column',
-      gap: 8,
-    }}>
-      <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' }}>
-        <span style={roleLabelStyle}>{ROLE_LABEL[role]}</span>
-        <span style={metaStyle}>
-          {row?.defaultAgentId ? `agent ${row.defaultAgentId} · ` : ''}
-          default {row?.defaultBackend ?? '—'} · {row?.defaultModel ?? '—'}
-          {row?.defaultInvokeMode ? ` · ${row.defaultInvokeMode}` : ''}
+    <section style={cardStyle} aria-label="Agent runtime">
+      <header style={headerStyle}>
+        <span style={titleStyle}>Runtime</span>
+        <span style={hintStyle} title={savedBy || undefined}>
+          {dirtyRoles.length > 0 ? 'unsaved changes' : 'changes apply from the next turn'}
         </span>
-        {hasOverride && <span style={overrideBadgeStyle}>Override</span>}
+      </header>
+
+      <div style={gridStyle}>
+        {views.map((v) => {
+          const other = v.role === 'generator' ? ev : gen;
+          const overridden = isOverride(drafts[v.role]);
+          const options = selectableModels(models, v.draft.model).filter((m) => m.vendor === vendorFor(v.provider));
+          const defaultModel = v.row?.defaultModel ?? (loaded ? 'crew' : '…');
+          return (
+            <div key={v.role} style={{ display: 'contents' }}>
+              <span style={roleStyle}>
+                <span style={dotStyle(overridden)} aria-hidden />
+                {ROLE_SHORT[v.role]}
+              </span>
+              <select
+                value={v.draft.backend ?? ''}
+                onChange={(e) => setProvider(v, e.target.value)}
+                disabled={busy}
+                style={selectStyle(v.draft.backend !== null)}
+                aria-label={`${v.role} provider`}
+              >
+                <option value="">{v.row?.defaultBackend ?? 'crew'} · default</option>
+                {PROVIDERS.map((p) => <option key={p} value={p}>{p}</option>)}
+              </select>
+              <select
+                value={v.draft.model ?? ''}
+                onChange={(e) => setDraft(v.role, { model: e.target.value === '' ? null : e.target.value })}
+                disabled={busy}
+                style={selectStyle(v.draft.model !== null)}
+                aria-label={`${v.role} model`}
+              >
+                <option value="">{v.switchesProvider ? `choose a ${v.provider} model…` : `${defaultModel} · default`}</option>
+                {options.map((m) => {
+                  const taken = !!other.modelId && m.id.toLowerCase() === other.modelId.toLowerCase();
+                  return (
+                    <option key={m.id} value={m.id} disabled={taken}>
+                      {m.displayName || m.id}{taken ? ` (${other.role})` : ''}
+                    </option>
+                  );
+                })}
+              </select>
+              <select
+                value={v.draft.reasoningEffort ?? ''}
+                onChange={(e) => setDraft(v.role, { reasoningEffort: e.target.value === '' ? null : e.target.value })}
+                disabled={busy}
+                style={selectStyle(v.draft.reasoningEffort !== null)}
+                aria-label={`${v.role} reasoning effort`}
+              >
+                <option value="">{v.model?.defaultReasoningEffort ?? 'auto'} · default</option>
+                {EFFORTS.map((x) => <option key={x} value={x}>{x}</option>)}
+              </select>
+              <button
+                type="button"
+                onClick={() => setDrafts((d) => ({ ...d, [v.role]: EMPTY }))}
+                disabled={busy || !overridden}
+                style={iconButtonStyle(overridden)}
+                title={overridden ? `Revert ${v.role} to the crew default` : 'Using the crew default'}
+                aria-label={`Revert ${v.role} to the crew default`}
+              >
+                ↺
+              </button>
+            </div>
+          );
+        })}
       </div>
 
-      <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' }}>
-        <Field label="Provider">
-          <select
-            value={draft.backend ?? ''}
-            onChange={(e) => setProvider(e.target.value)}
-            disabled={busy}
-            style={selectStyle}
-            aria-label={`${ROLE_LABEL[role]} provider`}
-          >
-            <option value="">Default ({defaultProvider ?? 'crew'})</option>
-            {PROVIDERS.map((p) => <option key={p} value={p}>{p}</option>)}
-          </select>
-        </Field>
+      {(blockers.length > 0 || notes.length > 0 || rejection || error) && (
+        <ul style={notesStyle}>
+          {error && <li style={noteStyle('var(--sc-red)')}>{error}</li>}
+          {rejection && <li style={noteStyle('var(--sc-red)')}>Last turn ignored an override: {rejection}</li>}
+          {blockers.map((b) => <li key={b} style={noteStyle('var(--sc-red)')}>{b}</li>)}
+          {notes.map((n) => <li key={n} style={noteStyle('var(--sc-amber)')}>{n}</li>)}
+        </ul>
+      )}
 
-        <Field label="Model">
-          <select
-            value={draft.model ?? ''}
-            onChange={(e) => setDraft((d) => ({ ...d, model: e.target.value === '' ? null : e.target.value }))}
-            disabled={busy}
-            style={{ ...selectStyle, minWidth: 220 }}
-            aria-label={`${ROLE_LABEL[role]} model`}
-          >
-            {switchesProvider
-              ? <option value="">Choose a {provider} model…</option>
-              : <option value="">Default ({defaultModelLabel})</option>}
-            {modelOptions.map((m) => {
-              const isOther = !!otherModel && m.id.toLowerCase() === otherModel.toLowerCase();
-              return (
-                <option key={m.id} value={m.id} disabled={isOther}>
-                  {m.displayName || m.id}{isOther ? ` — ${role === 'generator' ? 'evaluator' : 'generator'}'s model` : ''}
-                </option>
-              );
-            })}
-          </select>
-        </Field>
-
-        <Field label="Effort">
-          <select
-            value={draft.reasoningEffort ?? ''}
-            onChange={(e) => setDraft((d) => ({ ...d, reasoningEffort: e.target.value === '' ? null : e.target.value }))}
-            disabled={busy}
-            style={selectStyle}
-            aria-label={`${ROLE_LABEL[role]} reasoning effort`}
-          >
-            <option value="">Default ({catalogEffort ?? 'model default'})</option>
-            {EFFORTS.map((x) => <option key={x} value={x}>{x}</option>)}
-          </select>
-        </Field>
-
-        <div style={{ display: 'flex', gap: 6 }}>
-          <button
-            type="button"
-            onClick={() => void save(draft)}
-            disabled={busy || !dirty || needsModel || clashesWithOther}
-            style={primaryButtonStyle(busy || !dirty || needsModel || clashesWithOther)}
-          >
-            {busy ? 'Saving…' : 'Save'}
+      {dirtyRoles.length > 0 && (
+        <footer style={footerStyle}>
+          <button type="button" onClick={() => setDrafts(saved)} disabled={busy} style={ghostButtonStyle}>
+            Discard
           </button>
           <button
             type="button"
-            onClick={() => void save({ backend: null, model: null, reasoningEffort: null })}
-            disabled={busy || !hasOverride}
-            style={secondaryButtonStyle(busy || !hasOverride)}
-            title="Run this role on the crew's defaults again"
+            onClick={() => void apply()}
+            disabled={busy || blockers.length > 0}
+            style={applyButtonStyle(busy || blockers.length > 0)}
           >
-            Use defaults
+            {busy ? 'Applying…' : 'Apply'}
           </button>
-        </div>
-      </div>
-
-      {needsModel && <div style={warnStyle}>Model ids differ between providers: choose a {provider} model.</div>}
-      {clashesWithOther && (
-        <div style={warnStyle}>
-          The generator and evaluator must run on different models; {effectiveModelId} is the other role&apos;s model.
-        </div>
+        </footer>
       )}
-      {effectiveModel && effectiveModel.supportsReasoning === false && draft.reasoningEffort !== null && (
-        <div style={warnStyle}>{effectiveModel.id} does not report reasoning support; the effort may be refused.</div>
-      )}
-      {effortIgnored && <div style={warnStyle}>Effort is not sent on the Claude SDK runtime.</div>}
-      {switchesProvider && (
-        <div style={metaStyle}>
-          Runs on the {provider} {invokeMode?.toUpperCase()} without the role&apos;s cross-turn memory, which belongs to the default provider.
-        </div>
-      )}
-      {hasOverride && !dirty && (
-        <div style={metaStyle}>
-          Saved{row?.updatedBy ? ` by ${row.updatedBy}` : ''}{row?.updatedAt ? ` · ${new Date(row.updatedAt).toLocaleString()}` : ''} · applies from the next turn.
-        </div>
-      )}
-      {error && <div style={errorStyle}>⚠ {error}</div>}
-    </div>
+    </section>
   );
 }
 
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
-  return (
-    <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-      <span style={fieldLabelStyle}>{label}</span>
-      {children}
-    </label>
-  );
-}
+const cardStyle: React.CSSProperties = {
+  maxWidth: 760,
+  margin: '0 auto',
+  border: '1px solid var(--sc-border-2)',
+  borderRadius: 6,
+  background: 'var(--sc-surface)',
+  padding: '10px 12px',
+  display: 'flex',
+  flexDirection: 'column',
+  gap: 8,
+};
 
-const sectionLabelStyle: React.CSSProperties = {
+const headerStyle: React.CSSProperties = {
+  display: 'flex',
+  alignItems: 'baseline',
+  justifyContent: 'space-between',
+  gap: 12,
+};
+
+const titleStyle: React.CSSProperties = {
   fontFamily: 'var(--sc-font-display, monospace)',
   fontSize: 10,
   letterSpacing: '0.18em',
@@ -328,104 +323,126 @@ const sectionLabelStyle: React.CSSProperties = {
   color: 'var(--sc-text)',
 };
 
-const helpTextStyle: React.CSSProperties = {
-  fontSize: 11,
-  color: 'var(--sc-text)',
+const hintStyle: React.CSSProperties = {
   fontFamily: 'var(--sc-font-mono, monospace)',
-  lineHeight: 1.5,
-};
-
-const roleLabelStyle: React.CSSProperties = {
-  fontFamily: 'var(--sc-font-display, monospace)',
-  fontSize: 11,
-  letterSpacing: '0.14em',
-  textTransform: 'uppercase',
-  color: 'var(--sc-text)',
-  fontWeight: 600,
-};
-
-const metaStyle: React.CSSProperties = {
   fontSize: 11,
   color: 'var(--sc-text)',
-  fontFamily: 'var(--sc-font-mono, monospace)',
 };
 
-const fieldLabelStyle: React.CSSProperties = {
+const gridStyle: React.CSSProperties = {
+  display: 'grid',
+  gridTemplateColumns: 'auto 160px minmax(180px, 1fr) 160px auto',
+  alignItems: 'center',
+  gap: '6px 8px',
+};
+
+const roleStyle: React.CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: 6,
+  minWidth: 44,
   fontFamily: 'var(--sc-font-display, monospace)',
-  fontSize: 9,
+  fontSize: 10,
   letterSpacing: '0.14em',
   textTransform: 'uppercase',
   color: 'var(--sc-text)',
 };
 
-const overrideBadgeStyle: React.CSSProperties = {
-  fontFamily: 'var(--sc-font-display, monospace)',
-  fontSize: 9,
-  letterSpacing: '0.12em',
-  textTransform: 'uppercase',
-  padding: '1px 6px',
-  borderRadius: 3,
-  border: '1px solid var(--sc-amber, #d99a2b)',
-  color: 'var(--sc-amber, #d99a2b)',
-};
-
-const selectStyle: React.CSSProperties = {
-  fontFamily: 'var(--sc-font-mono, monospace)',
-  fontSize: 12,
-  padding: '5px 8px',
-  borderRadius: 4,
-  border: '1px solid var(--sc-border)',
-  background: 'var(--sc-bg, var(--sc-surface))',
-  color: 'var(--sc-text)',
-  minWidth: 140,
-};
-
-const errorStyle: React.CSSProperties = {
-  fontSize: 11,
-  color: 'var(--sc-red, rgb(220, 38, 38))',
-  background: 'rgba(255, 107, 128, 0.06)',
-  border: '1px solid var(--sc-red-d, rgb(220, 38, 38))',
-  padding: '6px 10px',
-  borderRadius: 4,
-  fontFamily: 'var(--sc-font-mono, monospace)',
-};
-
-const warnStyle: React.CSSProperties = {
-  fontSize: 11,
-  color: 'var(--sc-text)',
-  borderLeft: '3px solid var(--sc-amber, #d99a2b)',
-  padding: '4px 8px',
-  fontFamily: 'var(--sc-font-mono, monospace)',
-};
-
-function primaryButtonStyle(disabled: boolean): React.CSSProperties {
+function dotStyle(on: boolean): React.CSSProperties {
   return {
-    fontFamily: 'var(--sc-font-display, monospace)',
-    fontSize: 10,
-    letterSpacing: '0.14em',
-    textTransform: 'uppercase',
-    padding: '7px 14px',
-    borderRadius: 4,
-    border: '1px solid var(--sc-amber, #d99a2b)',
-    background: 'var(--sc-amber, #d99a2b)',
-    color: '#1a1a1a',
-    cursor: disabled ? 'default' : 'pointer',
-    opacity: disabled ? 0.5 : 1,
+    width: 6,
+    height: 6,
+    borderRadius: '50%',
+    background: on ? 'var(--sc-amber)' : 'transparent',
+    border: `1px solid ${on ? 'var(--sc-amber)' : 'var(--sc-border-2)'}`,
+    flex: 'none',
   };
 }
 
-function secondaryButtonStyle(disabled: boolean): React.CSSProperties {
+function selectStyle(overridden: boolean): React.CSSProperties {
   return {
-    fontFamily: 'var(--sc-font-display, monospace)',
-    fontSize: 10,
-    letterSpacing: '0.14em',
-    textTransform: 'uppercase',
-    padding: '7px 14px',
-    borderRadius: 4,
-    border: '1px solid var(--sc-border)',
-    background: 'transparent',
+    width: '100%',
+    height: 28,
+    padding: '0 6px',
+    fontFamily: 'var(--sc-font-mono, monospace)',
+    fontSize: 12,
     color: 'var(--sc-text)',
-    cursor: disabled ? 'default' : 'pointer',
-    opacity: disabled ? 0.5 : 1,
+    background: 'var(--sc-bg-2)',
+    border: `1px solid ${overridden ? 'var(--sc-amber-d)' : 'var(--sc-border-2)'}`,
+    borderRadius: 4,
+    cursor: 'pointer',
+  };
+}
+
+function iconButtonStyle(active: boolean): React.CSSProperties {
+  return {
+    width: 28,
+    height: 28,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    fontSize: 14,
+    lineHeight: 1,
+    color: 'var(--sc-text)',
+    background: 'transparent',
+    border: `1px solid ${active ? 'var(--sc-border-2)' : 'transparent'}`,
+    borderRadius: 4,
+    cursor: active ? 'pointer' : 'default',
+    visibility: active ? 'visible' : 'hidden',
+  };
+}
+
+const notesStyle: React.CSSProperties = {
+  listStyle: 'none',
+  margin: 0,
+  padding: 0,
+  display: 'flex',
+  flexDirection: 'column',
+  gap: 3,
+};
+
+function noteStyle(accent: string): React.CSSProperties {
+  return {
+    fontFamily: 'var(--sc-font-mono, monospace)',
+    fontSize: 11,
+    lineHeight: 1.45,
+    color: 'var(--sc-text)',
+    borderLeft: `2px solid ${accent}`,
+    paddingLeft: 8,
+  };
+}
+
+const footerStyle: React.CSSProperties = {
+  display: 'flex',
+  justifyContent: 'flex-end',
+  gap: 8,
+  paddingTop: 8,
+  borderTop: '1px solid var(--sc-border)',
+};
+
+const buttonBase: React.CSSProperties = {
+  height: 28,
+  padding: '0 14px',
+  fontFamily: 'var(--sc-font-display, monospace)',
+  fontSize: 10,
+  letterSpacing: '0.14em',
+  textTransform: 'uppercase',
+  color: 'var(--sc-text)',
+  borderRadius: 4,
+};
+
+const ghostButtonStyle: React.CSSProperties = {
+  ...buttonBase,
+  background: 'transparent',
+  border: '1px solid var(--sc-border-2)',
+  cursor: 'pointer',
+};
+
+function applyButtonStyle(disabled: boolean): React.CSSProperties {
+  return {
+    ...buttonBase,
+    background: disabled ? 'transparent' : 'var(--sc-surface-3)',
+    border: `1px solid ${disabled ? 'var(--sc-border-2)' : 'var(--sc-amber)'}`,
+    cursor: disabled ? 'not-allowed' : 'pointer',
   };
 }

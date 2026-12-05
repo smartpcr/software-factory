@@ -11,6 +11,7 @@ import { isBuildEvent } from '@/prs/prBuildEvents';
 import type { SwarmMode } from './SwarmPipelineStrip';
 import type { Selection } from './SwarmMasterPanel';
 import { isQaE2e, qaE2eByImplId } from './qaE2eSelector';
+import { AgentRuntimeOverrides } from './AgentRuntimeOverrides';
 import { computeStageNumbers } from './stageNumbering';
 import { routeArrows, DEFAULT_ROUTER_CONSTANTS, type Anchor as RouterAnchor, type RawArrow } from './dagRouter';
 import { avatarFor } from '@/agentAvatar';
@@ -1463,6 +1464,13 @@ function AgentOverviewPane({ detail, selection, workItemId }: AgentOverviewProps
           </span>
         )}
       </div>
+
+      {/* Operator override of each role's provider / model / effort. */}
+      {workItemId && (
+        <div style={{ marginBottom: 16 }}>
+          <AgentRuntimeOverrides workItemId={workItemId} />
+        </div>
+      )}
 
       {/* Prompt role switcher */}
       <div style={{ display: 'flex', gap: 0, marginBottom: 8, borderBottom: '1px solid var(--sc-border)' }}>
