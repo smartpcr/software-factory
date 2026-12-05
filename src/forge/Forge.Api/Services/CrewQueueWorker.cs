@@ -2862,28 +2862,9 @@ public sealed class CrewQueueWorker : IHostedService, IDisposable
                             }
                         }
 
-                        // Record the PR on the workstream too. The story
-                        // orchestrator also delivers workstreams, and it reads
-                        // PrsJson to tell that a PR is already open; without
-                        // this it re-ran a pass whose PR had already merged
-                        // (harness:DSH-M4 stage 7.4-e2e, PR #505, 2026-12-04).
                         if (workstreamRow is not null)
                         {
-                            List<string> wsPrs;
-                            try
-                            {
-                                wsPrs = CardMapper.Deserialize<List<string>>(workstreamRow.PrsJson) ?? new List<string>();
-                            }
-                            catch (JsonException)
-                            {
-                                wsPrs = new List<string>();
-                            }
-
-                            if (!wsPrs.Contains(pr.Id, StringComparer.Ordinal))
-                            {
-                                wsPrs.Add(pr.Id);
-                                workstreamRow.PrsJson = CardMapper.Serialize(wsPrs);
-                            }
+                            RecordShippedPr(workstreamRow, pr.Id, DateTimeOffset.UtcNow);
                         }
 
                         await db.SaveChangesAsync(ct);
@@ -3370,6 +3351,53 @@ public sealed class CrewQueueWorker : IHostedService, IDisposable
         {
             this.logger.LogDebug(ex, "Branch verification failed for {Branch}", branchName);
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Record a PR the queue worker opened for a passing run on its story
+    /// workstream.
+    ///
+    /// <para>The PR goes into <see cref="WorkstreamRow.PrsJson"/>: the story
+    /// orchestrator reads it to tell that a PR is already open, and without it
+    /// re-ran a pass whose PR had already merged (harness:DSH-M4 stage 7.4-e2e,
+    /// PR #505, 2026-12-04).</para>
+    ///
+    /// <para>A story workstream that is still active or stalled moves to
+    /// review, as the orchestrator's own PR path does: the work shipped. A
+    /// Resume of a stalled workstream otherwise left it stalled with a passing
+    /// PR, and the orchestrator neither reviews nor merges a stalled
+    /// workstream (stage 8.8, PR #534, 2026-12-05). Other statuses, and
+    /// workstreams outside a story, keep their status.</para>
+    /// </summary>
+    /// <param name="workstreamRow">The workstream the PR belongs to.</param>
+    /// <param name="prId">The PR id.</param>
+    /// <param name="now">The time to record as last active.</param>
+    internal static void RecordShippedPr(WorkstreamRow workstreamRow, string prId, DateTimeOffset now)
+    {
+        List<string> wsPrs;
+        try
+        {
+            wsPrs = CardMapper.Deserialize<List<string>>(workstreamRow.PrsJson) ?? new List<string>();
+        }
+        catch (JsonException)
+        {
+            wsPrs = new List<string>();
+        }
+
+        if (!wsPrs.Contains(prId, StringComparer.Ordinal))
+        {
+            wsPrs.Add(prId);
+            workstreamRow.PrsJson = CardMapper.Serialize(wsPrs);
+        }
+
+        if (!string.IsNullOrEmpty(workstreamRow.StorySpawnId)
+            && (string.Equals(workstreamRow.Status, "active", StringComparison.Ordinal)
+                || string.Equals(workstreamRow.Status, Forge.Api.Services.Stories.WorkstreamStatuses.Stalled, StringComparison.Ordinal)))
+        {
+            workstreamRow.Status = "review";
+            workstreamRow.StallReason = null;
+            workstreamRow.LastActive = now.ToUnixTimeSeconds();
         }
     }
 

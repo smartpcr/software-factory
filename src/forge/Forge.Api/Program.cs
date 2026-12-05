@@ -970,9 +970,24 @@ using (var scope = app.Services.CreateScope())
     // to the control DB; if it does, cancel any OPEN rows. The EnqueueAsync guard
     // now prevents new strandings; this heals legacy/leftover rows on boot.
     // Non-fatal: a failure here must never block startup.
+    //
+    // A product with no {slug}.db of its own also binds to the control DB, and
+    // the worker claims every open row there while it drains that product. Then
+    // nothing in the control DB is stranded, and cancelling it kills live work
+    // on every restart (harness:DSH-M4 stage 8.8, queue row 60, 2026-12-05).
     try
     {
-        if (string.IsNullOrEmpty(db.ProductSlug))
+        var dbPaths = scope.ServiceProvider.GetRequiredService<Forge.Api.Persistence.IForgeDbPaths>();
+        var productSlugs = await control.Products.AsNoTracking().Select(p => p.Slug).ToListAsync();
+        var sharingProducts = Forge.Api.Persistence.ControlDbProductSharing.ProductsUsingControlDb(
+            dbPaths, productSlugs, Forge.Api.Persistence.SplitMarkerCache.IsPhase73Applied(dbPaths));
+        if (string.IsNullOrEmpty(db.ProductSlug) && sharingProducts.Count > 0)
+        {
+            startupLogger?.LogInformation(
+                "Boot self-heal: kept open task_queue rows in the control DB, because product(s) {Products} use it as their product DB and the queue worker claims rows from it.",
+                string.Join(", ", sharingProducts));
+        }
+        else if (string.IsNullOrEmpty(db.ProductSlug))
         {
             var openStates = Forge.Api.Persistence.TaskQueueStates.OpenStates.ToList();
             var stranded = await db.TaskQueue.Where(r => openStates.Contains(r.State)).ToListAsync();
