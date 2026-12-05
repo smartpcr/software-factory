@@ -428,6 +428,20 @@ public sealed partial class OperatorActionService : IOperatorActionService
         ws.Status = "active";
         ws.StallReason = null;
 
+        // Retry is the operator's "go on". An answer that parks the work ("pause
+        // until the fix merges") which has not yet stopped an iteration would stop
+        // the very next one and stall the row again, so this Retry releases it.
+        // (harness:PORT-OPA-TO-.NET 5.1 and 7.1, 2026-12-05: answered while the
+        // rows were already stalled, the parks ate the Retry given after the fix
+        // merged.)
+        var parks = QuestionOptions.FindParksInForce(
+            await this.db.DeliverableQuestions.Where(q => q.WorkItemId == id).ToListAsync(ct));
+        var releasedAt = DateTimeOffset.UtcNow;
+        foreach (var park in parks)
+        {
+            park.ExplanationJson = QuestionOptions.WithParkApplied(park.ExplanationJson, releasedAt);
+        }
+
         // (4) Reset work-item ExecutionStatus (continuation, not a clean slate —
         // no PairAttemptCount/BudgetWindow/PriorPairs wipe; that's Restart).
         if (wi is not null)
@@ -458,6 +472,7 @@ public sealed partial class OperatorActionService : IOperatorActionService
             priorIter = lastDel.Iter,
             priorScore = lastDel.Score,
             memoryRowsCleaned = memoryDeleted,
+            parksReleased = parks.Select(p => p.ExternalId).Distinct().ToList(),
             status = ws.Status,
         });
     }
