@@ -2221,7 +2221,12 @@ public sealed class DeliverableLoop : IDeliverableLoop
     /// (a reassigned pair starts fresh), and at a stalled row: a stall hands
     /// the work item to the operator, so the turns after their Restart are a
     /// new run of attempts. The rows are persisted, so the count carries
-    /// across a Forge restart that resumes the loop.
+    /// across a Forge restart that resumes the loop. "Most recent" is the
+    /// order the rows were written (Id), not their iteration number: a Retry
+    /// numbers the next iterations from an earlier one, so rows of the run
+    /// before it can carry higher numbers (harness:DSH-M4 stage 7.2-e2e,
+    /// 2026-12-05: the old run's iteration 20 came first by number, so five
+    /// content-filter blocks in a row counted 0 and never stalled).
     /// </summary>
     /// <param name="db">Product DB holding the deliverables.</param>
     /// <param name="workItemId">Work item (workstream) id.</param>
@@ -2238,8 +2243,7 @@ public sealed class DeliverableLoop : IDeliverableLoop
     {
         var recent = await db.Deliverables.AsNoTracking()
             .Where(d => d.WorkItemId == workItemId)
-            .OrderByDescending(d => d.Iter)
-            .ThenByDescending(d => d.Id)
+            .OrderByDescending(d => d.Id)
             .Select(d => new { d.FailureKind, d.Verdict, d.PairAttempt })
             .Take(Math.Max(ScoringConstants.GeneratorTimeoutStallThreshold, ScoringConstants.ContentFilterStallThreshold) + 8)
             .ToListAsync(ct);

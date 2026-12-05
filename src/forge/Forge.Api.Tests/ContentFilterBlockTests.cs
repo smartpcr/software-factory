@@ -103,6 +103,35 @@ public sealed class ContentFilterBlockTests
         finally { f.Dispose(); }
     }
 
+    /// <summary>
+    /// After a Retry the iterations are numbered from an earlier one, so the
+    /// run before it left rows with higher numbers (here the old iteration 20,
+    /// stalled-no-convergence). The blocks in a row are counted in the order
+    /// the rows were written, so the third block still stalls (7.2-e2e,
+    /// 2026-12-05: five blocks in a row counted 0 behind the old iteration 20).
+    /// </summary>
+    [Fact]
+    public async Task Blocks_After_A_Retry_Count_Behind_Higher_Numbered_Old_Rows()
+    {
+        var (f, db, loop) = await SetupAsync("wi-cf-renumbered");
+        try
+        {
+            db.Deliverables.Add(Row("wi-cf-renumbered", 20, "stalled-no-convergence", failureKind: null));
+            db.Deliverables.Add(Row("wi-cf-renumbered", 8, "iterate", GeneratorFailureKinds.ContentFiltered));
+            db.Deliverables.Add(Row("wi-cf-renumbered", 9, "iterate", GeneratorFailureKinds.ContentFiltered));
+            await db.SaveChangesAsync();
+
+            var evaluated = 0;
+            var turns = new Queue<GeneratorRunOutput>(new[] { BlockedTurn(), Finished() });
+            var result = await loop.RunAsync(Request("wi-cf-renumbered", turns, new Queue<int>(new[] { 95 }), () => evaluated++), CancellationToken.None);
+
+            Assert.Equal("stalled", result.FinalVerdict);
+            Assert.Equal(0, evaluated);
+            Assert.Single(turns);
+        }
+        finally { f.Dispose(); }
+    }
+
     [Fact]
     public async Task Dropping_The_Generator_Session_Leaves_The_Evaluator_Session()
     {
@@ -122,6 +151,23 @@ public sealed class ContentFilterBlockTests
         }
         finally { f.Dispose(); }
     }
+
+    private static DeliverableRow Row(string workItemId, int iter, string verdict, string? failureKind) => new()
+    {
+        WorkItemId = workItemId,
+        CrewId = "crew-x",
+        GeneratorAgentId = "gen-1",
+        EvaluatorAgentId = "eval-1",
+        Iter = iter,
+        PairAttempt = 1,
+        Score = 0,
+        DimsJson = "{}",
+        Verdict = verdict,
+        Notes = failureKind is null ? "old run" : $"GENERATOR FAILED ({failureKind})",
+        FailureKind = failureKind,
+        FailureReason = failureKind is null ? null : CrewStoryArtifactStrategy.ContentFilteredReason,
+        CreatedAt = DateTimeOffset.UtcNow,
+    };
 
     private static GeneratorRunOutput BlockedTurn() => new(
         OutputText: Blocked,

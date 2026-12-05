@@ -205,6 +205,35 @@ public sealed class GeneratorTimeoutStallTests
         finally { f.Dispose(); }
     }
 
+    /// <summary>
+    /// After a Retry the iterations are numbered from an earlier one, so rows of
+    /// the run before it can carry higher numbers; the timeouts in a row are
+    /// counted in the order the rows were written, so they still stall.
+    /// </summary>
+    [Fact]
+    public async Task A_Timeout_After_A_Retry_Counts_Behind_Higher_Numbered_Old_Rows()
+    {
+        var (f, db, loop) = await SetupAsync("wi-renumbered");
+        try
+        {
+            var old = SeedTimeout("wi-renumbered", iter: 20, verdict: "stalled-no-convergence");
+            old.FailureKind = null;
+            old.FailureReason = null;
+            db.Deliverables.Add(old);
+            db.Deliverables.Add(SeedTimeout("wi-renumbered", iter: 8, verdict: "iterate"));
+            await db.SaveChangesAsync();
+
+            var turns = new Queue<GeneratorRunOutput>(new[] { TimedOut(), Finished() });
+            var result = await loop.RunAsync(
+                Request("wi-renumbered", turns, new Queue<int>(new[] { 95 })),
+                CancellationToken.None);
+
+            Assert.Equal("stalled", result.FinalVerdict);
+            Assert.Single(turns);
+        }
+        finally { f.Dispose(); }
+    }
+
     [Fact]
     public async Task Timeouts_From_An_Earlier_Pair_Do_Not_Count()
     {
