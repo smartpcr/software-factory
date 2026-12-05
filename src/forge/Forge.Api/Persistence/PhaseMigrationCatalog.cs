@@ -387,6 +387,11 @@ public static class PhaseMigrationCatalog
         new PhaseMigrationSpec(111, PhaseMigrationKind.Product,
             ControlTables: Array.Empty<string>(),
             ProductTables: new[] { "rule_story_choices" }),
+        // Phase 112 — operator-chosen provider / model / effort per workstream
+        // role. Product-only, one new table, no ordering dependency.
+        new PhaseMigrationSpec(112, PhaseMigrationKind.Product,
+            ControlTables: Array.Empty<string>(),
+            ProductTables: new[] { "workstream_agent_overrides" }),
     };
 
     /// <summary>Lookup table keyed by phase number.</summary>

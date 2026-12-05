@@ -724,6 +724,8 @@ export interface ModelInfo {
   /** 2026-05-30 — model produces a reasoning/thinking stream (effort-suffixed
    *  ids + gpt-5.x). Computed server-side. */
   supportsReasoning?: boolean;
+  /** The catalog's default reasoning effort for the model (e.g. "medium"), when it has one. */
+  defaultReasoningEffort?: string | null;
   status: string;
   /** 2026-06-22 — assignable to a crew/agent right now: false when the id is
    *  not in the live Copilot catalog (the runner would reject it at

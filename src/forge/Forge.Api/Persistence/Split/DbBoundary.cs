@@ -222,6 +222,8 @@ public static class DbBoundary
         new DbTableSpec("operator_prompts", DbKind.Product, PartitionStrategy.ViaWorkstreamId, "WorkstreamId"),
         // Phase 108 — the operator's tag decision for one workstream.
         new DbTableSpec("workstream_tag_overrides", DbKind.Product, PartitionStrategy.ViaWorkstreamId, "WorkstreamId"),
+        // Phase 112 — operator-chosen provider / model / effort per workstream role.
+        new DbTableSpec("workstream_agent_overrides", DbKind.Product, PartitionStrategy.ViaWorkstreamId, "WorkstreamId"),
 
         // ── Product DB — via PrId chain ──────────────────────────────────
         new DbTableSpec("pr_comments", DbKind.Product, PartitionStrategy.ViaPrId, "PrId"),

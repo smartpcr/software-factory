@@ -198,6 +198,33 @@ public sealed class CopilotSessionPool : IAsyncDisposable
     }
 
     /// <summary>
+    /// Force-dispose one agent's pooled session for a work item. A pooled
+    /// session keeps the model and reasoning effort it was created with, so
+    /// when the operator changes either between iterations the gen-eval loop
+    /// drops the entry; the next turn resumes the same session id with the new
+    /// settings. Returns false when there was no entry.
+    /// </summary>
+    public async Task<bool> DisposeForAgentForceAsync(string workItemId, string agentId, CancellationToken ct = default)
+    {
+        _ = ct;
+        if (string.IsNullOrEmpty(workItemId) || string.IsNullOrEmpty(agentId)) return false;
+        if (!this.entries.TryRemove((workItemId, agentId), out var lazy)) return false;
+        try
+        {
+            var entry = await lazy.Value;
+            await entry.DisposeAsync();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            this.log.LogWarning(ex,
+                "CopilotSessionPool: force-dispose failed for ({WorkItem}, {Agent}); leaking entry.",
+                workItemId, agentId);
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Phase 74 — force-dispose every entry for a work item regardless
     /// of refcount. Used by operator-cancel / restart / shutdown paths
     /// that explicitly want the in-flight session torn down.

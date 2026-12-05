@@ -100,6 +100,34 @@ export interface OperatorPrompt {
   dismissedAt: string | null;
 }
 
+export type AgentOverrideRole = 'generator' | 'evaluator';
+
+/**
+ * The provider / model / reasoning effort one role of a workstream runs with.
+ * `backend` / `model` / `reasoningEffort` are the operator's override (null =
+ * default); the `default*` fields are what the crew configuration resolved the
+ * last time the loop started (null until it first runs).
+ */
+export interface AgentOverride {
+  role: AgentOverrideRole;
+  backend: string | null;
+  model: string | null;
+  reasoningEffort: string | null;
+  defaultBackend: string | null;
+  defaultModel: string | null;
+  defaultInvokeMode: string | null;
+  defaultAgentId: string | null;
+  defaultsRecordedAt: string | null;
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
+export interface AgentOverrideInput {
+  backend: string | null;
+  model: string | null;
+  reasoningEffort: string | null;
+}
+
 /** Phase 108 — a tag: matches work items by repo and text, and attaches policies to them automatically. */
 export interface RuleTagInput {
   name: string;
@@ -1562,6 +1590,29 @@ export const forgeApi = {
       `/api/workstreams/${encodeURIComponent(id)}/operator-prompts/${encodeURIComponent(promptId)}/dismiss`,
       {
         method: 'POST',
+        headers: { 'X-Forge-User': writerHeader() },
+      });
+  },
+
+  /**
+   * GET /api/workstreams/{id}/agent-overrides — the provider / model / effort
+   * each role (generator, evaluator) runs with: the recorded defaults plus the
+   * operator's override. Always returns both roles, generator first.
+   */
+  async fetchAgentOverrides(id: string): Promise<AgentOverride[]> {
+    return fetchJson<AgentOverride[]>(`/api/workstreams/${encodeURIComponent(id)}/agent-overrides`);
+  },
+
+  /**
+   * PUT /api/workstreams/{id}/agent-overrides/{role} — replace one role's
+   * override. Null in a field means "use the default"; all null resets the role.
+   */
+  async setAgentOverride(id: string, role: AgentOverrideRole, body: AgentOverrideInput): Promise<AgentOverride> {
+    return fetchJson<AgentOverride>(
+      `/api/workstreams/${encodeURIComponent(id)}/agent-overrides/${encodeURIComponent(role)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(body),
         headers: { 'X-Forge-User': writerHeader() },
       });
   },

@@ -130,6 +130,17 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
         return null;
     }
 
+    /// <summary>
+    /// Passes the operator-chosen reasoning effort to the Claude CLI as
+    /// <c>--effort</c>. Without a chosen effort the CLI keeps its default.
+    /// </summary>
+    internal static void AddClaudeCliEffort(ProcessStartInfo psi, AgentContext context)
+    {
+        if (string.IsNullOrWhiteSpace(context.ReasoningEffort)) return;
+        psi.ArgumentList.Add("--effort");
+        psi.ArgumentList.Add(context.ReasoningEffort!);
+    }
+
     internal static (SessionConfig SessionConfig, ResumeSessionConfig ResumeConfig, string? MemorySessionId, bool ShouldResumeSession) CreateCopilotSessionConfigs(
         AgentContext context,
         string? ghToken)
@@ -138,7 +149,10 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
         // set, the SDK surfaces the model's chain-of-thought as
         // AssistantReasoning[Delta]Event — which Forge persists per-iteration
         // for the Summary tab. Streaming must also be on to receive it.
-        var reasoningEffort = ParseReasoningEffort(context.Model);
+        // An effort the operator chose wins over the one the model id encodes.
+        var reasoningEffort = string.IsNullOrWhiteSpace(context.ReasoningEffort)
+            ? ParseReasoningEffort(context.Model)
+            : context.ReasoningEffort;
         var memoryStorePath = PrepareCopilotMemoryStore(context);
         var memorySessionId = context.Memory?.SessionId;
         var shouldResumeSession = context.Memory?.ResumeSession == true
@@ -695,6 +709,7 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
         psi.ArgumentList.Add("--print");
         psi.ArgumentList.Add("--model");
         psi.ArgumentList.Add(context.Model);
+        AddClaudeCliEffort(psi, context);
 
         // Phase 41 — pass --disallowedTools when the caller has decided this
         // agent must NOT have certain tools (e.g. revoke Bash for the
@@ -758,6 +773,7 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
         psi.ArgumentList.Add("--verbose");
         psi.ArgumentList.Add("--model");
         psi.ArgumentList.Add(context.Model);
+        AddClaudeCliEffort(psi, context);
         if (hasResume)
         {
             psi.ArgumentList.Add("--resume");
@@ -1134,6 +1150,11 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
         psi.ArgumentList.Add("-");
         psi.ArgumentList.Add("--model");
         psi.ArgumentList.Add(context.Model);
+        if (!string.IsNullOrWhiteSpace(context.ReasoningEffort))
+        {
+            psi.ArgumentList.Add("--reasoning-effort");
+            psi.ArgumentList.Add(context.ReasoningEffort!);
+        }
         ApplyCopilotCliMemory(psi, context);
         foreach (var a in this.options.Value.CopilotCliExtraArgs) psi.ArgumentList.Add(a);
 

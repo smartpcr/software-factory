@@ -8056,6 +8056,29 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 $"Set crew.{nameof(CrewRow.EvaluatorModel)} on the evaluator crew (or agent.{nameof(AgentRow.EvaluatorModel)} override) to a different model -- typically gpt-5.5/sonnet against an opus generator.");
         }
 
+        // Operator tab -- provider / model / effort chosen per role. Keep what
+        // the crew configuration resolved as the defaults, record them so the
+        // Operator tab can show what "Default" means, and re-resolve at the
+        // start of every turn (ApplyAgentRuntimeOverridesAsync) so a change
+        // applies from the next turn without a restart.
+        var genDefaultContext = genContext;
+        var genDefaultBackendStr = genBackendStr;
+        var genDefaultInvokeStr = genInvokeStr;
+        var evalDefaultContext = evalContext;
+        var evalDefaultBackendStr = evalContext?.Backend.ToString().ToLowerInvariant() ?? string.Empty;
+        var evalDefaultInvokeStr = evalContext?.InvokeMode.ToString().ToLowerInvariant() ?? string.Empty;
+        await WorkstreamAgentOverrides.RecordDefaultsAsync(
+            this.scopeFactory, workItemId, genAgentId, genContext, genBackendStr, genInvokeStr,
+            evalAgentId, evalContext, this.logger, ct);
+        // True while the role runs on another provider or invoke mode than its
+        // default: agent memory belongs to the default runtime, so the turn
+        // runs without it (and does not overwrite it).
+        var genRuntimeSwitched = false;
+        var evalRuntimeSwitched = false;
+        string? lastGenRuntimeSignature = null;
+        string? lastEvalRuntimeSignature = null;
+        string? lastRuntimeOverrideRejection = null;
+
         // Phase 55 / Phase C+D+E (docs/forge/sloppy_guard.md) --
         // decide per role whether to wire in agent memory. Phase C
         // covered Claude/CLI (--resume); Phase D added Claude/SDK
@@ -8172,6 +8195,86 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // The stage's brief, searched for plan-question ids whose answers the
         // stage must see (BuildPlanQuestionAnswersBlockAsync).
         var planReferenceText = generatorPrompt + "\n" + evaluatorPrompt;
+
+        // Operator tab -- re-read the operator's provider / model / effort
+        // choice for one role before its turn and swap it into that role's
+        // context. A pooled Copilot session keeps the model and effort it was
+        // created with, so when the settings change between turns the pooled
+        // entry is dropped and the next turn resumes the session id with the
+        // new settings.
+        async Task ApplyAgentRuntimeOverridesAsync(bool forEvaluator, int iter, CancellationToken iterCt)
+        {
+            IReadOnlyList<WorkstreamAgentOverrideRow> overrideRows;
+            try
+            {
+                overrideRows = await WorkstreamAgentOverrides.LoadAsync(this.scopeFactory, workItemId, iterCt);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                this.logger?.LogWarning(ex,
+                    "Failed to read the operator's agent runtime overrides for {WorkItemId}; using the defaults.",
+                    workItemId);
+                overrideRows = Array.Empty<WorkstreamAgentOverrideRow>();
+            }
+
+            var resolved = WorkstreamAgentOverrides.Resolve(
+                genDefaultContext, genDefaultBackendStr, genDefaultInvokeStr,
+                evalDefaultContext, evalDefaultBackendStr, evalDefaultInvokeStr,
+                overrideRows);
+            if (resolved.Rejection is not null
+                && !string.Equals(resolved.Rejection, lastRuntimeOverrideRejection, StringComparison.Ordinal))
+            {
+                await this.taskChannel.EmitAsync(workItemId, WorkstreamAgentOverrides.RejectedEventKind, new
+                {
+                    iter,
+                    reason = resolved.Rejection,
+                }, agentId: genAgentId, crewId: crew.Id, ct: iterCt);
+            }
+            lastRuntimeOverrideRejection = resolved.Rejection;
+
+            var runtime = forEvaluator ? resolved.Evaluator : resolved.Generator;
+            if (runtime is null) return;
+
+            var roleAgentId = forEvaluator ? evalAgentId : genAgentId;
+            var previousSignature = forEvaluator ? lastEvalRuntimeSignature : lastGenRuntimeSignature;
+            var signature = runtime.Signature;
+            if (!string.Equals(previousSignature, signature, StringComparison.Ordinal))
+            {
+                if (previousSignature is not null && !string.IsNullOrEmpty(roleAgentId))
+                {
+                    await this.copilotPool.DisposeForAgentForceAsync(workItemId, roleAgentId!, CancellationToken.None);
+                }
+                if (previousSignature is not null || runtime.Overridden)
+                {
+                    await this.taskChannel.EmitAsync(workItemId, WorkstreamAgentOverrides.AppliedEventKind, new
+                    {
+                        role = forEvaluator ? WorkstreamAgentOverrides.EvaluatorRole : WorkstreamAgentOverrides.GeneratorRole,
+                        iter,
+                        backend = runtime.BackendStr,
+                        invokeMode = runtime.InvokeStr,
+                        model = runtime.Context.Model,
+                        reasoningEffort = runtime.Context.ReasoningEffort,
+                        overridden = runtime.Overridden,
+                        memoryPaused = runtime.RuntimeSwitched,
+                    }, agentId: roleAgentId, crewId: crew.Id, ct: iterCt);
+                }
+            }
+
+            if (forEvaluator)
+            {
+                evalContext = runtime.Context;
+                evalRuntimeSwitched = runtime.RuntimeSwitched;
+                lastEvalRuntimeSignature = signature;
+            }
+            else
+            {
+                genContext = runtime.Context;
+                genBackendStr = runtime.BackendStr;
+                genInvokeStr = runtime.InvokeStr;
+                genRuntimeSwitched = runtime.RuntimeSwitched;
+                lastGenRuntimeSignature = signature;
+            }
+        }
 
         async Task<GeneratorRunOutput> GeneratorDelegate(int iter, string evalNotes, CancellationToken iterCt)
         {
@@ -8452,6 +8555,10 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     + iterPrompt;
             }
 
+            // Operator tab -- the provider / model / effort chosen for the
+            // generator, re-read each turn.
+            await ApplyAgentRuntimeOverridesAsync(forEvaluator: false, iter, iterCt);
+
             // Phase 41 -- snapshot the protected file before invoking the
             // generator so an agent that deletes it mid-turn (observed:
             // architect ran `Remove-Item tech-spec.md` then forgot to write
@@ -8557,7 +8664,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             var genContextForIter = genContext;
             AgentMemoryHandle? loadedGenHandle = null;
             var genUsesProviderSession = UsesProviderSessionMemory(genContext);
-            if (genMemoryEnabled)
+            if (genMemoryEnabled && !genRuntimeSwitched)
             {
                 try
                 {
@@ -8936,7 +9043,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             // those may throw; the conversation is valid regardless
             // of whether the diff compiled. Best-effort: an upsert
             // failure logs but doesn't fail the iter.
-            if (genMemoryEnabled && UsesMessageReplayMemory(genContext))
+            if (genMemoryEnabled && !genRuntimeSwitched && UsesMessageReplayMemory(genContext))
             {
                 try
                 {
@@ -8991,7 +9098,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         workItemId, genAgentId, iter);
                 }
             }
-            else if (genMemoryEnabled)
+            else if (genMemoryEnabled && !genRuntimeSwitched)
             {
                 var sessionIdToPersist = !string.IsNullOrEmpty(capturedSessionId)
                     ? capturedSessionId
@@ -9866,6 +9973,10 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     + iterEvaluatorPrompt;
             }
 
+            // Operator tab -- the provider / model / effort chosen for the
+            // evaluator, re-read each turn.
+            await ApplyAgentRuntimeOverridesAsync(forEvaluator: true, iter, iterCt);
+
             await this.taskChannel.EmitAsync(workItemId, "task.prompt", new
             {
                 agentId = evalAgentId,
@@ -9930,7 +10041,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             var evalContextForIter = evalContext;
             AgentMemoryHandle? loadedEvalHandle = null;
             var evalUsesProviderSession = UsesProviderSessionMemory(evalContext);
-            if (evalMemoryEnabled)
+            if (evalMemoryEnabled && !evalRuntimeSwitched)
             {
                 try
                 {
@@ -10074,7 +10185,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             // persists session id; SDK path persists the rebuilt turn
             // list. Best-effort: an upsert failure logs but doesn't
             // fail the iter.
-            if (evalMemoryEnabled && UsesMessageReplayMemory(evalContext))
+            if (evalMemoryEnabled && !evalRuntimeSwitched && UsesMessageReplayMemory(evalContext))
             {
                 try
                 {
@@ -10130,7 +10241,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         workItemId, evalAgentId, iter);
                 }
             }
-            else if (evalMemoryEnabled)
+            else if (evalMemoryEnabled && !evalRuntimeSwitched)
             {
                 var sessionIdToPersist = !string.IsNullOrEmpty(capturedSessionId)
                     ? capturedSessionId

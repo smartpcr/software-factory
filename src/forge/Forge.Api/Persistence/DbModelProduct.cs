@@ -169,6 +169,13 @@ public static class DbModelProduct
             .HasIndex(x => new { x.WorkstreamId, x.DismissedAt })
             .HasDatabaseName("IX_operator_prompts_ws_dismissed");
 
+        // Phase 112 — operator-chosen provider / model / effort per workstream role.
+        mb.Entity<WorkstreamAgentOverrideRow>().ToTable("workstream_agent_overrides").HasKey(x => x.Id);
+        mb.Entity<WorkstreamAgentOverrideRow>()
+            .HasIndex(x => new { x.WorkstreamId, x.Role })
+            .IsUnique()
+            .HasDatabaseName("IX_workstream_agent_overrides_ws_role");
+
         // Phase 108 — product rule catalog (tags, rules, per-workstream tag overrides).
         mb.Entity<RuleTagRow>().ToTable("rule_tags").HasKey(x => x.Id);
         mb.Entity<RuleTagRow>()

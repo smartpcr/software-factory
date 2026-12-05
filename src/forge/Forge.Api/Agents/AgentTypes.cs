@@ -289,7 +289,15 @@ public sealed record AgentContext(
     /// That self-referential leak capped scores just under the pass threshold
     /// (PR-INGESTER stage-5.3, 2026-06-03). Default false = generator runs.
     /// </summary>
-    bool IsEvaluator = false);
+    bool IsEvaluator = false,
+    /// <summary>
+    /// Reasoning effort the operator chose for this run (low, medium, high,
+    /// xhigh or max). Null keeps the model's own default, or the effort an
+    /// effort-suffixed model id encodes. The Copilot SDK sets it on the
+    /// session; the Copilot CLI passes <c>--reasoning-effort</c> and the
+    /// Claude CLI <c>--effort</c>. The Claude SDK path ignores it.
+    /// </summary>
+    string? ReasoningEffort = null);
 
 /// <summary>
 /// Phase 55 — cross-iteration memory handed to a runner invocation. The

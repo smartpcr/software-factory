@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { forgeApi, type OperatorPrompt } from '@/api/forgeApi';
 import { useTaskLive } from '@/realtime/useTaskLiveStore';
+import { AgentRuntimeOverrides } from './AgentRuntimeOverrides';
 
 interface Props {
   /**
@@ -111,6 +112,8 @@ export function OperatorPane({ workItemId }: Props) {
 
   return (
     <div className="swarm-operator" style={{ padding: 8, overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <AgentRuntimeOverrides workItemId={workItemId} />
+
       <div style={{ fontSize: 11, color: 'var(--sc-text-dim)', fontFamily: 'var(--sc-font-mono, monospace)', lineHeight: 1.5 }}>
         Steer or follow up as the human operator. Each active directive below is
         injected into <strong>both</strong> the generator and the evaluator on every

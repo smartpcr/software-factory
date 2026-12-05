@@ -100,6 +100,9 @@ public class ProductDbContext : DbContext
     /// <summary>Phase 92 — per-workstream human operator steering / follow-up prompts.</summary>
     public DbSet<OperatorPromptRow> OperatorPrompts => this.Set<OperatorPromptRow>();
 
+    /// <summary>Phase 112 — operator-chosen provider / model / effort per workstream role.</summary>
+    public DbSet<WorkstreamAgentOverrideRow> WorkstreamAgentOverrides => this.Set<WorkstreamAgentOverrideRow>();
+
     public DbSet<TaskQueueRow> TaskQueue => this.Set<TaskQueueRow>();
 
     public DbSet<TaskQueueHistoryRow> TaskQueueHistory => this.Set<TaskQueueHistoryRow>();

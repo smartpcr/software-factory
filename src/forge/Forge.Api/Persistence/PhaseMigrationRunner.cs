@@ -146,6 +146,8 @@ public sealed class PhaseMigrationRunner
         109,
         // Phase 111 — single rules picked for or kept out of a whole story. New table.
         111,
+        // Phase 112 — operator-chosen provider / model / effort per workstream role. New table.
+        112,
     };
 
     private readonly IServiceScopeFactory scopeFactory;

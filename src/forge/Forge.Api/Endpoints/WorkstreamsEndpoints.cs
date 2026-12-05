@@ -54,6 +54,10 @@ public static class WorkstreamsEndpoints
         grp.MapGet("/{id}/operator-prompts", GetOperatorPrompts).WithName("GetWorkstreamOperatorPrompts");
         grp.MapPost("/{id}/operator-prompts", AddOperatorPrompt).WithName("AddWorkstreamOperatorPrompt");
         grp.MapPost("/{id}/operator-prompts/{promptId}/dismiss", DismissOperatorPrompt).WithName("DismissWorkstreamOperatorPrompt");
+        // Operator tab — provider / model / reasoning effort per role
+        // (generator, evaluator). Applies from the next turn of the loop.
+        grp.MapGet("/{id}/agent-overrides", GetAgentOverrides).WithName("GetWorkstreamAgentOverrides");
+        grp.MapPut("/{id}/agent-overrides/{role}", SetAgentOverride).WithName("SetWorkstreamAgentOverride");
         // Phase 59 Stage B — gate-log streaming. Reads a per-attempt
         // log file under {worktree}/.forge/logs/ and streams it as
         // text/plain with Range support. Path-traversal guard
@@ -260,6 +264,114 @@ public static class WorkstreamsEndpoints
             row.Id, row.WorkstreamId, row.Body,
             row.CreatedAt.ToString("o"), row.CreatedBy, row.DismissedAt?.ToString("o"));
         return Results.Ok(dto);
+    }
+
+    // ── Operator tab: provider / model / effort per role ─────────────────
+    // See WorkstreamAgentOverrides for the rules; the gen-eval loop re-reads
+    // the row at the start of every turn.
+
+    public sealed record AgentOverrideDto(
+        string Role,
+        string? Backend,
+        string? Model,
+        string? ReasoningEffort,
+        string? DefaultBackend,
+        string? DefaultModel,
+        string? DefaultInvokeMode,
+        string? DefaultAgentId,
+        string? DefaultsRecordedAt,
+        string? UpdatedAt,
+        string? UpdatedBy);
+
+    /// <summary>Null or blank in a field means "use the default" for that setting.</summary>
+    public sealed record SetAgentOverrideRequest(string? Backend, string? Model, string? ReasoningEffort);
+
+    private static AgentOverrideDto ToDto(string role, WorkstreamAgentOverrideRow? row) => new(
+        role,
+        row?.Backend,
+        row?.Model,
+        row?.ReasoningEffort,
+        row?.DefaultBackend,
+        row?.DefaultModel,
+        row?.DefaultInvokeMode,
+        row?.DefaultAgentId,
+        row?.DefaultsRecordedAt?.ToString("o"),
+        row?.UpdatedAt?.ToString("o"),
+        row?.UpdatedBy);
+
+    // GET /api/workstreams/{id}/agent-overrides — both roles, generator first.
+    // A role with no row yet comes back with every field null.
+    private static async Task<IResult> GetAgentOverrides(
+        string id,
+        ProductDbContext db,
+        CancellationToken ct)
+    {
+        var rows = await db.WorkstreamAgentOverrides.AsNoTracking()
+            .Where(r => r.WorkstreamId == id)
+            .ToListAsync(ct);
+        var dtos = WorkstreamAgentOverrides.Roles
+            .Select(role => ToDto(role, rows.FirstOrDefault(r => r.Role == role)))
+            .ToList();
+        return Results.Ok(dtos);
+    }
+
+    // PUT /api/workstreams/{id}/agent-overrides/{role} {Backend, Model, ReasoningEffort}
+    // — replaces the role's override; all-null resets the role to its defaults.
+    private static async Task<IResult> SetAgentOverride(
+        HttpContext ctx,
+        string id,
+        string role,
+        [FromBody] SetAgentOverrideRequest req,
+        ProductDbContext db,
+        IModelRegistry registry,
+        TaskChannel taskChannel,
+        CancellationToken ct)
+    {
+        var auth = ForgeUser.RequireWriter(ctx);
+        if (auth is not null) return auth;
+
+        if (!WorkstreamAgentOverrides.IsRole(role))
+            return Results.Problem(title: $"Unknown role '{role}'. Use generator or evaluator.", statusCode: 400);
+
+        var backend = WorkstreamAgentOverrides.Normalize(req?.Backend);
+        var model = string.IsNullOrWhiteSpace(req?.Model) ? null : req!.Model!.Trim();
+        var effort = WorkstreamAgentOverrides.Normalize(req?.ReasoningEffort);
+
+        var rows = await db.WorkstreamAgentOverrides
+            .Where(r => r.WorkstreamId == id)
+            .ToListAsync(ct);
+        var row = rows.FirstOrDefault(r => r.Role == role);
+        var other = rows.FirstOrDefault(r => r.Role != role);
+
+        var refusal = WorkstreamAgentOverrides.Validate(backend, model, effort, row, other, registry);
+        if (refusal is not null)
+            return Results.Problem(title: refusal, statusCode: 400);
+
+        if (row is null)
+        {
+            row = new WorkstreamAgentOverrideRow { WorkstreamId = id, Role = role };
+            db.WorkstreamAgentOverrides.Add(row);
+        }
+
+        row.Backend = backend;
+        row.Model = model;
+        row.ReasoningEffort = effort;
+        row.UpdatedAt = DateTimeOffset.UtcNow;
+        row.UpdatedBy = ctx.Request.Headers.TryGetValue(ForgeUser.HeaderName, out var v) && v.Count > 0
+            ? v[0]
+            : null;
+        await db.SaveChangesAsync(ct);
+
+        await taskChannel.EmitAsync(id, WorkstreamAgentOverrides.SavedEventKind, new
+        {
+            role,
+            backend,
+            model,
+            reasoningEffort = effort,
+            updatedBy = row.UpdatedBy,
+        }, ct: ct);
+
+        return Results.Ok(ToDto(role, row));
     }
 
     // POST /api/workstreams/{id}/pr — Phase 6.4. Opens a PR via the named
