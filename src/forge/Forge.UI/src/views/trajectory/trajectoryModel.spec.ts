@@ -4,7 +4,7 @@
 
 import { describe, expect, it } from 'vitest';
 import type { TaskTranscriptEvent } from '@/realtime/useTaskLiveStore';
-import { buildTrajectory, normalizeKind, recordMatches, recordOverlaps, toolCallSummary } from './trajectoryModel';
+import { buildTrajectory, mergeEvents, normalizeKind, recordMatches, recordOverlaps, toolCallSummary } from './trajectoryModel';
 
 let id = 100;
 const T0 = Date.parse('2026-12-04T00:20:00Z');
@@ -88,6 +88,37 @@ describe('buildTrajectory', () => {
     expect(tool.events).toHaveLength(2);
     const gate = traj.records.find((r) => r.kind === 'gate')!;
     expect([gate.status, gate.durationMs, gate.endedAt! - gate.startedAt!, gate.logUrl]).toEqual(['ok', 12500, 12500, '/api/workstreams/ws/logs/test-1.log']);
+  });
+
+  it('gives the failed first attempt of a retried test gate its own span', () => {
+    // 4.6 iteration 1: attempt 1 failed after 42.8 s, the retry failed after 38.4 s.
+    const traj = buildTrajectory([
+      ev('task.build-gate.passed', 20, { gateStage: 'build', durationSec: 20.2, buildCommand: 'dotnet build OpaNet.sln' }),
+      ev('task.test-gate.flake-retry', 64, { gateStage: 'test', attempt1ExitCode: 1, attempt1DurationSec: 42.8, attempt1ErrorSummary: 'undefined function trim', reason: 'attempt-1 failed; running one retry' }),
+      ev('task.test-gate.failed', 102, { gateStage: 'test', durationSec: 38.4, exitCode: 1 }),
+    ]);
+    const gates = traj.records.filter((r) => r.kind === 'gate');
+    expect(gates.map((r) => [r.title, r.status, r.durationMs])).toEqual([
+      ['build-gate.passed', 'ok', 20200], ['test-gate.flake-retry', 'error', 42800], ['test-gate.failed', 'error', 38400],
+    ]);
+    expect(gates[1].endedAt! - gates[1].startedAt!).toBe(42800);
+    expect(gates[1].output).toBe('undefined function trim');
+  });
+
+  it('draws a run from the thinned timeline when its events are not loaded', () => {
+    // The loaded window holds only the end of the run; the timeline holds the
+    // run's other events and the first and last fragment of each answer.
+    const full = iteration();
+    const loaded = full.slice(-6);
+    // Server thinning: the reply run Writ / ing the feature file. / (whole) keeps its first and last fragment.
+    const timeline = full.filter((e) => (e.payload as { text?: string }).text !== 'ing the feature file.');
+    expect(timeline).toHaveLength(full.length - 1);
+    const merged = mergeEvents(timeline, loaded);
+    expect(merged.map((e) => e.id)).toEqual([...new Set([...timeline, ...loaded].map((e) => e.id))].sort((a, b) => a - b));
+    const lanes = buildTrajectory(merged).records;
+    const whole = buildTrajectory(full).records;
+    expect(lanes.map((r) => [r.kind, r.startedAt, r.endedAt])).toEqual(whole.map((r) => [r.kind, r.startedAt, r.endedAt]));
+    expect(buildTrajectory(loaded).records.some((r) => r.kind === 'tool')).toBe(false);
   });
 
   it('marks a call without a result as running and a failed call as an error', () => {

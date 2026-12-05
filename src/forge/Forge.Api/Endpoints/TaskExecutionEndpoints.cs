@@ -44,6 +44,7 @@ public static class TaskExecutionEndpoints
         grp.MapGet("/{id}/execution", GetExecution).WithName("GetWorkItemExecution");
         grp.MapGet("/{id}/transcript", GetTranscript).WithName("GetWorkItemTranscript");
         grp.MapGet("/{id}/transcript/{eventId:long}", GetTranscriptEvent).WithName("GetWorkItemTranscriptEvent");
+        grp.MapGet("/{id}/transcript/timeline", GetTranscriptTimeline).WithName("GetWorkItemTranscriptTimeline");
         grp.MapDelete("/{id}/transcript", ClearTranscript).WithName("ClearWorkItemTranscript");
         // Phase 82.1 — durable per-iter prompt audit. Surfaces the
         // iteration_prompt rows (persisted by CrewQueueWorker +
@@ -1120,6 +1121,22 @@ public static class TaskExecutionEndpoints
             var rows = await query.OrderBy(e => e.Id).Take(size).ToListAsync(ct);
             return Results.Ok(new { events = rows.Select(MapTranscript).ToList(), totalCount });
         }
+    }
+
+    /// <summary>
+    /// The whole transcript for a timeline: every event except the streamed
+    /// reasoning and reply fragments inside a run, of which only the first and
+    /// last are kept (<see cref="TranscriptTimeline"/>). With <paramref name="from"/>
+    /// only events after that id are read, so a live view can catch up cheaply.
+    /// </summary>
+    private static async Task<IResult> GetTranscriptTimeline(
+        string id,
+        ProductDbContext db,
+        long? from,
+        CancellationToken ct)
+    {
+        var (rows, totalCount) = await TranscriptTimeline.LoadAsync(db, id, from ?? 0, ct);
+        return Results.Ok(new { events = rows.Select(MapTranscript).ToList(), totalCount });
     }
 
     private static async Task<IResult> ClearTranscript(

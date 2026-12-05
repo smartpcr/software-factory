@@ -3337,6 +3337,17 @@ export const forgeApi = {
   },
 
   /**
+   * GET /api/work-items/{id}/transcript/timeline — every event of the work
+   * item except the inside of each run of streamed reasoning/reply fragments
+   * (only a run's first and last fragment are kept), for the trajectory's
+   * swimlanes. With `from` only events after that id are returned.
+   */
+  async getWorkItemTranscriptTimeline(workItemId: string, from?: number): Promise<{ events: unknown[]; totalCount: number }> {
+    const qs = from != null ? `?from=${encodeURIComponent(String(from))}` : '';
+    return fetchJson(`/api/work-items/${encodeURIComponent(workItemId)}/transcript/timeline${qs}`);
+  },
+
+  /**
    * GET /api/work-items/{id}/transcript/{eventId} — full untruncated event
    * payload. The bulk transcript stream truncates large string fields
    * (systemPrompt / userPrompt / tool results) to 320 chars per field; this

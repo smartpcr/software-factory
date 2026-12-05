@@ -5,9 +5,10 @@
 // an inspector for the selected record. It follows the tail while you stay
 // at the bottom; scrolling up stops the following.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { forgeApi } from '@/api/forgeApi';
 import type { TaskTranscriptEvent } from '@/realtime/useTaskLiveStore';
 import {
-  buildTrajectory, formatDuration, formatTokens, recordMatches, recordOverlaps,
+  buildTrajectory, formatDuration, formatTokens, mergeEvents, recordMatches, recordOverlaps,
   type TrajGroup, type TrajKind, type TrajRecord, type TrajStep, type TrajTurn,
 } from './trajectoryModel';
 import { TrajectoryOverview, runTitle, type OverviewLane, type OverviewRun } from './TrajectoryOverview';
@@ -71,8 +72,59 @@ function usageLine(g: TrajGroup): string {
   return parts.join(' · ');
 }
 
+/**
+ * The work item's thinned timeline (GET …/transcript/timeline). It is fetched
+ * once, then again from its newest event whenever the oldest event loaded
+ * here is newer than that, which is how a live run's window (the newest 1,000
+ * events) moves past it: the lanes then never lose a stretch of the run.
+ */
+function useTimeline(workItemId: string, events: readonly TaskTranscriptEvent[]): TaskTranscriptEvent[] | null {
+  const [state, setState] = useState<{ workItemId: string; events: TaskTranscriptEvent[]; failed: boolean } | null>(null);
+  const current = useRef(workItemId);
+  current.current = workItemId;
+  const inFlight = useRef<string | null>(null);
+  const mine = state?.workItemId === workItemId ? state : null;
+  const timeline = mine?.events ?? null;
+  const newest = timeline && timeline.length > 0 ? timeline[timeline.length - 1].id : 0;
+  const oldestLoaded = events.reduce((min, e) => (e.id < min ? e.id : min), Infinity);
+  const behind = !mine?.failed && (timeline === null || (Number.isFinite(oldestLoaded) && oldestLoaded > newest));
+  useEffect(() => {
+    // One request at a time: live events arrive faster than it returns, and
+    // cancelling on each would starve it.
+    if (!behind || inFlight.current === workItemId) return;
+    inFlight.current = workItemId;
+    const wid = workItemId;
+    forgeApi.getWorkItemTranscriptTimeline(wid, timeline === null ? undefined : newest).then(
+      (r) => {
+        inFlight.current = null;
+        if (current.current !== wid) return;
+        const fetched = (r.events ?? []) as TaskTranscriptEvent[];
+        setState((cur) => ({
+          workItemId: wid,
+          events: cur?.workItemId === wid ? mergeEvents(cur.events, fetched) : fetched,
+          failed: false,
+        }));
+      },
+      () => {
+        // The lanes fall back to the loaded events; no retry loop.
+        inFlight.current = null;
+        if (current.current !== wid) return;
+        setState((cur) => ({ workItemId: wid, events: cur?.workItemId === wid ? cur.events : [], failed: true }));
+      },
+    );
+  }, [workItemId, behind, newest, behind ? oldestLoaded : 0]); // eslint-disable-line react-hooks/exhaustive-deps
+  return timeline;
+}
+
 export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onLoadOlder, totalCount }: Props): JSX.Element {
   const traj = useMemo(() => buildTrajectory(events), [events]);
+  const timeline = useTimeline(workItemId, events);
+  // The swimlanes draw the whole run: the server's thinned timeline merged
+  // with the events loaded here. The ledger shows only the loaded events.
+  const laneTraj = useMemo(
+    () => (timeline && timeline.length > 0 ? buildTrajectory(mergeEvents(timeline, events)) : traj),
+    [timeline, events, traj],
+  );
   const [query, setQuery] = useState('');
   const [hidden, setHidden] = useState<Set<TrajKind>>(() => new Set(DEFAULT_HIDDEN_KINDS));
   const [focus, setFocus] = useState<{ from: number; to: number } | null>(null);
@@ -97,7 +149,7 @@ export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onL
 
   const lanes = useMemo<OverviewLane[]>(() => {
     const byKey = new Map<string, { records: TrajRecord[]; runs: OverviewRun[] }>();
-    for (const t of traj.turns) {
+    for (const t of laneTraj.turns) {
       for (const g of t.groups) {
         const k = laneKey(g);
         const lane = byKey.get(k) ?? { records: [], runs: [] };
@@ -118,9 +170,12 @@ export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onL
       .filter(([, l]) => l.records.length > 0 || l.runs.length > 0)
       .sort(([a], [b]) => (order.indexOf(a) + 1 || 9) - (order.indexOf(b) + 1 || 9))
       .map(([key, l]) => ({ key, label: laneLabel(key), records: l.records, runs: l.runs }));
-  }, [traj, hidden]);
+  }, [laneTraj, hidden]);
 
-  const selected = selectedId ? traj.records.find((r) => r.id === selectedId) ?? null : null;
+  // A bar from a part of the run not loaded in the ledger still opens in the inspector.
+  const selected = selectedId
+    ? traj.records.find((r) => r.id === selectedId) ?? laneTraj.records.find((r) => r.id === selectedId) ?? null
+    : null;
 
   // Follow the tail while the reader is at the bottom of the ledger.
   useLayoutEffect(() => {
@@ -256,7 +311,7 @@ export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onL
         <span className="traj-toolbar__count">{filtering ? `${shownCount} of ${traj.records.length}` : traj.records.length} records</span>
       </div>
 
-      <TrajectoryOverview traj={traj} lanes={lanes} focus={focus} selectedId={selectedId} onFocus={setFocus} onSelect={setSelectedId} />
+      <TrajectoryOverview traj={laneTraj} lanes={lanes} focus={focus} selectedId={selectedId} onFocus={setFocus} onSelect={setSelectedId} />
 
       <div className={`traj-body${selected ? ' has-inspector' : ''}`}>
         <div className="traj-ledger" ref={ledgerRef} onScroll={onScroll}>

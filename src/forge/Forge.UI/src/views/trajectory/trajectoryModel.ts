@@ -215,7 +215,7 @@ export function toolCallSummary(args: string | null): string {
 function gateStatus(kind: string): TrajStatus {
   if (kind.endsWith('.passed') || kind.endsWith('-passed') || kind.endsWith('.resolved') || kind.endsWith('.flake-recovered')) return 'ok';
   if (kind.endsWith('.skipped')) return 'skipped';
-  if (kind.endsWith('-started') || kind.endsWith('.flake-retry')) return 'running';
+  if (kind.endsWith('-started')) return 'running';
   return 'error';
 }
 
@@ -547,7 +547,9 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[]): Traject
       continue;
     }
     if (GATE_KINDS.test(kind)) {
-      const durSec = num(p.durationSec);
+      // A flake retry reports the failed first attempt it is retrying; its
+      // time is attempt1DurationSec, so that attempt keeps its span too.
+      const durSec = num(p.durationSec) ?? num(p.attempt1DurationSec);
       const durMs = num(p.durationMs) ?? (durSec !== null ? durSec * 1000 : null);
       const stage = str(p.gateStage) ?? str(p.stage);
       const cmd = str(p.effectiveTestCommand) ?? str(p.testCommand) ?? str(p.buildCommand) ?? str(p.command);
@@ -556,7 +558,7 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[]): Traject
         preview: oneLine([stage, cmd, str(p.reason)].filter(Boolean).join(' · ')),
         status: gateStatus(kind), startedAt: at !== null && durMs !== null ? at - durMs : at, endedAt: at,
         durationMs: durMs, role: null, agentId: null, input: cmd ?? undefined,
-        output: str(p.stderr) ?? str(p.reason) ?? undefined, logUrl: str(p.logUrl) ?? undefined, events: [e],
+        output: str(p.stderr) ?? str(p.attempt1ErrorSummary) ?? str(p.reason) ?? undefined, logUrl: str(p.logUrl) ?? undefined, events: [e],
       });
       touch(turn, group, at);
       continue;
@@ -594,6 +596,20 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[]): Traject
     startedAt: starts.length ? Math.min(...starts) : null,
     endedAt: ends.length ? Math.max(...ends) : null,
   };
+}
+
+/**
+ * The union of two event lists by id, in id order. The swimlanes draw the
+ * server's thinned timeline of the whole run merged with the events loaded
+ * in full, so a long turn whose events are not loaded still shows its work.
+ */
+export function mergeEvents(a: readonly TaskTranscriptEvent[], b: readonly TaskTranscriptEvent[]): TaskTranscriptEvent[] {
+  if (a.length === 0) return [...b];
+  if (b.length === 0) return [...a];
+  const byId = new Map<number, TaskTranscriptEvent>();
+  for (const e of a) byId.set(e.id, e);
+  for (const e of b) byId.set(e.id, e);
+  return [...byId.values()].sort((x, y) => x.id - y.id);
 }
 
 /** Case-insensitive search over everything a record shows or holds. */
