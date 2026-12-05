@@ -93,13 +93,6 @@ public static class SyncConstants
     public const int TranscriptJanitorIntervalSeconds = 21_600;
 
     /// <summary>
-    /// Per-statement row cap for the bounded delete loop. Keeps the SQLite
-    /// write lock short so the live runner can keep inserting transcript
-    /// events alongside the prune.
-    /// </summary>
-    public const int TranscriptPruneBatchSize = 5_000;
-
-    /// <summary>
     /// Phase 27 Q27.6 — locked failure-detection regex patterns. The
     /// spec-consistency test pulls Phase 27 §Q27.6 prose and asserts each
     /// entry verbatim. Order is significant — the parser stops at the first

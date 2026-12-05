@@ -3648,6 +3648,8 @@ export interface PruneStats {
   workItemsScanned: number;
   workItemsPruned: number;
   rowsDeleted: number;
+  /** Kept timeline rows of pruned iterations whose long payload strings were cut. */
+  rowsCompacted: number;
   vacuumRan: boolean;
   elapsedMs: number;
 }

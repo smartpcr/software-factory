@@ -22,18 +22,25 @@ using Xunit;
 ///   <item>Open WI with ≤ 10 iters → keep all.</item>
 /// </list>
 /// Plus the cutoff-by-iteration-start-id rule, the deliverables-untouched
-/// invariant, and the dry-run path.
+/// invariant, and the dry-run path. A pruned iteration keeps its timeline
+/// (2026-12-05): only the inside of each run of streamed fragments is deleted.
 /// </summary>
 public class TranscriptRetentionJanitorTests
 {
     private const string ItStartedKind = "task.iteration.started";
     private const string ToolResultKind = "task.toolresult";
+    private const string ReasoningKind = "task.reasoning";
+
+    /// <summary>Streamed reasoning fragments after each tool result; pruning drops the middle one.</summary>
+    private const int FragmentsPerEvent = 3;
 
     /// <summary>
     /// Helper — seed K iterations of transcript events for a single WI.
     /// Each iteration is one task.iteration.started followed by N
-    /// task.toolresult rows. Returns the iteration.started Ids in order
-    /// so tests can assert which boundary the cutoff hit.
+    /// task.toolresult rows, each followed by a run of
+    /// <see cref="FragmentsPerEvent"/> reasoning fragments from the same agent.
+    /// Returns the iteration.started Ids in order so tests can assert which
+    /// boundary the cutoff hit.
     /// </summary>
     private static async Task<List<long>> SeedItersAsync(ControlDbContext control, ProductDbContext db, string wid, int iterCount, int eventsPerIter, DateTimeOffset baseAt)
     {
@@ -57,9 +64,21 @@ public class TranscriptRetentionJanitorTests
                 {
                     WorkItemId = wid,
                     Kind = ToolResultKind,
+                    AgentId = "G",
                     PayloadJson = $"{{\"iter\":{iter},\"k\":{k}}}",
                     At = startedAt.AddSeconds(k + 1),
                 });
+                for (var r = 0; r < FragmentsPerEvent; r++)
+                {
+                    db.TaskTranscriptEvents.Add(new TaskTranscriptEventRow
+                    {
+                        WorkItemId = wid,
+                        Kind = ReasoningKind,
+                        AgentId = "G",
+                        PayloadJson = $"{{\"text\":\"r{r}\"}}",
+                        At = startedAt.AddSeconds(k + 1).AddMilliseconds(r + 1),
+                    });
+                }
             }
             await control.SaveChangesAsync(); await db.SaveChangesAsync();
         }
@@ -89,7 +108,7 @@ public class TranscriptRetentionJanitorTests
     }
 
     [Fact]
-    public async Task Closed_WorkItem_Keeps_Only_Last_Iteration_Of_Transcript()
+    public async Task Closed_WorkItem_Keeps_Only_Last_Iteration_In_Full_And_The_Timeline_Of_Earlier_Ones()
     {
         using var f = new ForgeWebApplicationFactory();
         using (f.CreateClient()) { }
@@ -113,8 +132,8 @@ public class TranscriptRetentionJanitorTests
         var stats = await janitor.RunOnceAsync(dryRun: false, vacuum: false, default);
 
         Assert.Equal(1, stats.WorkItemsPruned);
-        // 4 dropped iters × (1 iter-started + 4 toolresult) = 20 rows deleted.
-        Assert.Equal(20, stats.RowsDeleted);
+        // 4 pruned iters × 4 fragment runs × 1 middle fragment = 16 rows deleted.
+        Assert.Equal(16, stats.RowsDeleted);
 
         using var verify = f.Services.CreateScope();
         var control_dbv = verify.ServiceProvider.GetRequiredService<ControlDbContext>();
@@ -125,8 +144,11 @@ public class TranscriptRetentionJanitorTests
             .ToListAsync();
         var startCount = remainingByKind.FirstOrDefault(x => x.Key == ItStartedKind)?.Count ?? 0;
         var resultCount = remainingByKind.FirstOrDefault(x => x.Key == ToolResultKind)?.Count ?? 0;
-        Assert.Equal(1, startCount);
-        Assert.Equal(4, resultCount);
+        var fragmentCount = remainingByKind.FirstOrDefault(x => x.Key == ReasoningKind)?.Count ?? 0;
+        Assert.Equal(5, startCount);
+        Assert.Equal(20, resultCount);
+        // Last iter keeps all 4 × 3 fragments; each pruned iter keeps 4 × 2 run edges.
+        Assert.Equal(12 + (4 * 8), fragmentCount);
 
         // Deliverables MUST be untouched — they hold the per-iter
         // GeneratorSummary + Notes the operator wants preserved.
@@ -161,8 +183,8 @@ public class TranscriptRetentionJanitorTests
         var stats = await janitor.RunOnceAsync(dryRun: false, vacuum: false, default);
 
         Assert.Equal(1, stats.WorkItemsPruned);
-        // 5 dropped iters × (1 iter-started + 3 toolresult) = 20 rows deleted.
-        Assert.Equal(20, stats.RowsDeleted);
+        // 5 pruned iters × 3 fragment runs × 1 middle fragment = 15 rows deleted.
+        Assert.Equal(15, stats.RowsDeleted);
 
         using var verify = f.Services.CreateScope();
         var control_dbv = verify.ServiceProvider.GetRequiredService<ControlDbContext>();
@@ -170,7 +192,10 @@ public class TranscriptRetentionJanitorTests
         var startedRows = await dbv.TaskTranscriptEvents.AsNoTracking()
             .Where(e => e.WorkItemId == wid && e.Kind == ItStartedKind)
             .OrderBy(e => e.Id).ToListAsync();
-        Assert.Equal(10, startedRows.Count);
+        Assert.Equal(15, startedRows.Count);
+        var fragments = await dbv.TaskTranscriptEvents.AsNoTracking()
+            .CountAsync(e => e.WorkItemId == wid && e.Kind == ReasoningKind);
+        Assert.Equal((10 * 3 * 3) + (5 * 3 * 2), fragments);
     }
 
     [Fact]
@@ -262,9 +287,9 @@ public class TranscriptRetentionJanitorTests
         var janitor = f.Services.GetRequiredService<TranscriptRetentionJanitor>();
         var stats = await janitor.RunOnceAsync(dryRun: false, vacuum: false, default);
 
-        // 2 dropped iters × (1 + 2) = 6 rows per WI, 2 WIs total = 12 rows.
+        // 2 pruned iters × 2 runs × 1 middle fragment = 4 rows per WI, 8 in total.
         Assert.Equal(2, stats.WorkItemsPruned);
-        Assert.Equal(12, stats.RowsDeleted);
+        Assert.Equal(8, stats.RowsDeleted);
     }
 
     [Fact]
@@ -292,15 +317,15 @@ public class TranscriptRetentionJanitorTests
 
         Assert.True(stats.DryRun);
         Assert.Equal(1, stats.WorkItemsPruned);
-        // 2 iters × (1 + 5) = 12 rows would be deleted.
-        Assert.Equal(12, stats.RowsDeleted);
+        // 2 pruned iters × 5 runs × 1 middle fragment = 10 rows would be deleted.
+        Assert.Equal(10, stats.RowsDeleted);
 
         using var verify = f.Services.CreateScope();
         var control_dbv = verify.ServiceProvider.GetRequiredService<ControlDbContext>();
         var dbv = verify.ServiceProvider.GetRequiredService<ProductDbContext>();
         var remaining = await dbv.TaskTranscriptEvents.AsNoTracking()
             .CountAsync(e => e.WorkItemId == wid);
-        Assert.Equal(12 * (1 + 5), remaining);
+        Assert.Equal(12 * (1 + (5 * (1 + FragmentsPerEvent))), remaining);
     }
 
     [Fact]
@@ -324,9 +349,9 @@ public class TranscriptRetentionJanitorTests
         var janitor = f.Services.GetRequiredService<TranscriptRetentionJanitor>();
         var stats = await janitor.RunOnceAsync(dryRun: false, vacuum: false, default);
 
-        // 2 dropped iters × (1 + 1) = 4 rows.
+        // 2 pruned iters × 1 run × 1 middle fragment = 2 rows.
         Assert.Equal(1, stats.WorkItemsPruned);
-        Assert.Equal(4, stats.RowsDeleted);
+        Assert.Equal(2, stats.RowsDeleted);
     }
 
     [Fact]
@@ -355,5 +380,92 @@ public class TranscriptRetentionJanitorTests
 
         Assert.True(first.RowsDeleted > 0);
         Assert.Equal(0, second.RowsDeleted);
+        Assert.Equal(0, second.RowsCompacted);
+        Assert.Equal(0, second.WorkItemsPruned);
+    }
+
+    [Fact]
+    public async Task Pruned_Iteration_Keeps_Its_Timeline_With_Long_Payload_Strings_Cut()
+    {
+        using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { }
+
+        const string wid = "wi-closed-bulky";
+        var bigOutput = new string('x', 10_000);
+        var bulky = $"{{\"toolName\":\"powershell\",\"durationMs\":42850,\"toolPayload\":\"{bigOutput}\"}}";
+        using (var seed = f.Services.CreateScope())
+        {
+            var control = seed.ServiceProvider.GetRequiredService<ControlDbContext>();
+            var db = seed.ServiceProvider.GetRequiredService<ProductDbContext>();
+            db.WorkItems.Add(new WorkItemRow
+            {
+                Id = wid, Type = "task", Track = "dev", Title = "Bulky",
+                State = "closed", ExecutionStatus = ExecutionStatuses.Completed,
+            });
+            await control.SaveChangesAsync(); await db.SaveChangesAsync();
+            await SeedItersAsync(control, db, wid, iterCount: 2, eventsPerIter: 1, baseAt: DateTimeOffset.UtcNow.AddDays(-1));
+            var results = await db.TaskTranscriptEvents.Where(e => e.WorkItemId == wid && e.Kind == ToolResultKind).OrderBy(e => e.Id).ToListAsync();
+            Assert.Equal(2, results.Count);
+            results.ForEach(r => r.PayloadJson = bulky);
+            await db.SaveChangesAsync();
+        }
+
+        var janitor = f.Services.GetRequiredService<TranscriptRetentionJanitor>();
+        var stats = await janitor.RunOnceAsync(dryRun: false, vacuum: false, default);
+        var again = await janitor.RunOnceAsync(dryRun: false, vacuum: false, default);
+
+        Assert.Equal(1, stats.RowsDeleted);
+        Assert.Equal(1, stats.RowsCompacted);
+        Assert.Equal(0, again.RowsDeleted);
+        Assert.Equal(0, again.RowsCompacted);
+
+        using var verify = f.Services.CreateScope();
+        var dbv = verify.ServiceProvider.GetRequiredService<ProductDbContext>();
+        var kept = await dbv.TaskTranscriptEvents.AsNoTracking()
+            .Where(e => e.WorkItemId == wid && e.Kind == ToolResultKind).OrderBy(e => e.Id).ToListAsync();
+        // The pruned iteration's result keeps its timing, with its output cut;
+        // the kept iteration's result is untouched.
+        using var pruned = System.Text.Json.JsonDocument.Parse(kept[0].PayloadJson);
+        Assert.Equal(42850, pruned.RootElement.GetProperty("durationMs").GetInt32());
+        Assert.Equal("powershell", pruned.RootElement.GetProperty("toolName").GetString());
+        Assert.Contains("cut from 10000 chars", pruned.RootElement.GetProperty("toolPayload").GetString());
+        Assert.True(kept[0].PayloadJson.Length < 1500);
+        Assert.Equal(bulky, kept[1].PayloadJson);
+    }
+
+    [Fact]
+    public async Task Timeline_Of_A_Pruned_Iteration_Is_Unchanged_By_Pruning()
+    {
+        using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { }
+
+        const string wid = "wi-closed-timeline";
+        using (var seed = f.Services.CreateScope())
+        {
+            var control = seed.ServiceProvider.GetRequiredService<ControlDbContext>();
+            var db = seed.ServiceProvider.GetRequiredService<ProductDbContext>();
+            db.WorkItems.Add(new WorkItemRow
+            {
+                Id = wid, Type = "task", Track = "dev", Title = "Timeline",
+                State = "closed", ExecutionStatus = ExecutionStatuses.Completed,
+            });
+            await control.SaveChangesAsync(); await db.SaveChangesAsync();
+            await SeedItersAsync(control, db, wid, iterCount: 3, eventsPerIter: 4, baseAt: DateTimeOffset.UtcNow.AddDays(-1));
+        }
+
+        async Task<List<long>> TimelineIdsAsync()
+        {
+            using var scope = f.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            var (rows, _) = await TranscriptTimeline.LoadAsync(db, wid, 0, default);
+            return rows.Select(r => r.Id).ToList();
+        }
+
+        var before = await TimelineIdsAsync();
+        var janitor = f.Services.GetRequiredService<TranscriptRetentionJanitor>();
+        var stats = await janitor.RunOnceAsync(dryRun: false, vacuum: false, default);
+
+        Assert.Equal(8, stats.RowsDeleted);
+        Assert.Equal(before, await TimelineIdsAsync());
     }
 }

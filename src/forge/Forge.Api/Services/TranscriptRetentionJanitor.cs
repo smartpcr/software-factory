@@ -14,7 +14,12 @@ using Microsoft.Extensions.Hosting;
 /// <summary>
 /// 2026-05-07 — periodic janitor that bounds <c>task_transcript_event</c>
 /// growth by retaining only the last K iterations of transcript per work
-/// item. <c>deliverables</c> is NEVER touched, so the
+/// item in full. An earlier iteration keeps its timeline (2026-12-05): every
+/// event except the inside of each run of streamed reasoning/reply fragments
+/// (<see cref="TranscriptTimeline.KeepIds"/>), with long payload strings cut
+/// (<see cref="TranscriptTimeline.CompactPayload"/>), so the trajectory's
+/// swimlanes still draw what each pruned iteration did and when; fragments are
+/// about nine in ten of a transcript's rows. <c>deliverables</c> is NEVER touched, so the
 /// <c>GeneratorSummary</c> / <c>Notes</c> / <c>DimsJson</c> fields persist
 /// for every iter regardless of pruning — that's the canonical per-iter
 /// signal the UI's Summary tab pages through.
@@ -26,7 +31,7 @@ using Microsoft.Extensions.Hosting;
 ///     Work item is in a <b>completed</b> terminal state
 ///     (<c>WorkItemRow.State == "closed"</c> or
 ///     <c>WorkItemRow.ExecutionStatus == "completed"</c>): keep events for
-///     the LAST iteration only. The deliverable rows still hold the gen +
+///     the LAST iteration only (earlier ones keep their timeline). The deliverable rows still hold the gen +
 ///     eval summary text for every prior iter.
 ///   </item>
 ///   <item>
@@ -53,8 +58,7 @@ using Microsoft.Extensions.Hosting;
 /// the next iter's <c>iteration.started</c> Id avoids that off-by-one.
 /// </para>
 /// <para>
-/// Deletes run in bounded batches
-/// (<see cref="SyncConstants.TranscriptPruneBatchSize"/> rows per
+/// Deletes and compactions run in bounded batches (1,000 ids per
 /// statement) to keep SQLite write-lock duration small and predictable.
 /// </para>
 /// <para>
@@ -65,6 +69,9 @@ using Microsoft.Extensions.Hosting;
 /// </summary>
 public sealed class TranscriptRetentionJanitor : BackgroundService
 {
+    // Ids per delete/compact statement: bounds the SQLite write lock and the query parameter.
+    private const int PruneIdChunk = 1000;
+
     private readonly IServiceScopeFactory scopeFactory;
     private readonly ILogger<TranscriptRetentionJanitor> logger;
 
@@ -88,8 +95,8 @@ public sealed class TranscriptRetentionJanitor : BackgroundService
             {
                 var stats = await this.RunOnceAsync(dryRun: false, vacuum: false, stoppingToken);
                 this.logger.LogInformation(
-                    "Transcript janitor tick: scanned={Scanned} pruned={Pruned} rowsDeleted={Rows} ms={Ms}",
-                    stats.WorkItemsScanned, stats.WorkItemsPruned, stats.RowsDeleted, stats.ElapsedMs);
+                    "Transcript janitor tick: scanned={Scanned} pruned={Pruned} rowsDeleted={Rows} rowsCompacted={Compacted} ms={Ms}",
+                    stats.WorkItemsScanned, stats.WorkItemsPruned, stats.RowsDeleted, stats.RowsCompacted, stats.ElapsedMs);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex)
@@ -171,45 +178,71 @@ public sealed class TranscriptRetentionJanitor : BackgroundService
             if (iterStartIds.Count <= keepN) continue;
             var cutoffId = iterStartIds[iterStartIds.Count - keepN];
 
-            var deleteCount = await db.TaskTranscriptEvents.AsNoTracking()
+            // Earlier iterations keep their timeline: only the inside of each
+            // fragment run is deleted, and kept rows with a bulky payload are compacted.
+            var heads = await db.TaskTranscriptEvents.AsNoTracking()
                 .Where(e => e.WorkItemId == wid && e.Id < cutoffId)
-                .CountAsync(ct);
-            if (deleteCount == 0) continue;
+                .OrderBy(e => e.Id)
+                .Select(e => new { e.Id, e.Kind, e.AgentId, Length = e.PayloadJson.Length })
+                .ToListAsync(ct);
+            var keep = TranscriptTimeline.KeepIds(heads.Select(h => (h.Id, h.Kind, h.AgentId)).ToList()).ToHashSet();
+            var drop = heads.Where(h => !keep.Contains(h.Id)).Select(h => h.Id).ToList();
+            var bulky = heads.Where(h => keep.Contains(h.Id) && h.Length > TranscriptTimeline.PrunedPayloadCap).Select(h => h.Id).ToList();
+            if (drop.Count == 0 && bulky.Count == 0) continue;
 
             if (dryRun)
             {
                 lock (statsLock)
                 {
                     stats.WorkItemsPruned++;
-                    stats.RowsDeleted += deleteCount;
+                    stats.RowsDeleted += drop.Count;
+                    stats.RowsCompacted += bulky.Count;
                 }
                 continue;
             }
 
-            // Bounded batched delete to keep SQLite write-lock duration small.
+            // Bounded batched deletes keep the SQLite write lock short. A List,
+            // not an array: on .NET 10 array.Contains binds to the span overload,
+            // which EF Core cannot translate.
             var deletedTotal = 0;
-            while (true)
+            for (var i = 0; i < drop.Count; i += PruneIdChunk)
             {
                 ct.ThrowIfCancellationRequested();
-                var deleted = await db.Database.ExecuteSqlInterpolatedAsync(
-                    $@"DELETE FROM task_transcript_event
-                       WHERE Id IN (
-                           SELECT Id FROM task_transcript_event
-                           WHERE WorkItemId = {wid} AND Id < {cutoffId}
-                           ORDER BY Id
-                           LIMIT {SyncConstants.TranscriptPruneBatchSize}
-                       )",
-                    ct);
-                if (deleted == 0) break;
-                deletedTotal += deleted;
+                var ids = drop.GetRange(i, Math.Min(PruneIdChunk, drop.Count - i));
+                deletedTotal += await db.TaskTranscriptEvents
+                    .Where(e => e.WorkItemId == wid && ids.Contains(e.Id))
+                    .ExecuteDeleteAsync(ct);
             }
 
-            if (deletedTotal > 0)
+            var compacted = 0;
+            for (var i = 0; i < bulky.Count; i += PruneIdChunk)
+            {
+                ct.ThrowIfCancellationRequested();
+                var ids = bulky.GetRange(i, Math.Min(PruneIdChunk, bulky.Count - i));
+                var rows = await db.TaskTranscriptEvents
+                    .Where(e => e.WorkItemId == wid && ids.Contains(e.Id))
+                    .ToListAsync(ct);
+                foreach (var row in rows)
+                {
+                    var compact = TranscriptTimeline.CompactPayload(row.PayloadJson);
+                    if (!ReferenceEquals(compact, row.PayloadJson))
+                    {
+                        row.PayloadJson = compact;
+                        compacted++;
+                    }
+                }
+
+                await db.SaveChangesAsync(ct);
+                db.ChangeTracker.Clear();
+            }
+
+            if (deletedTotal > 0 || compacted > 0)
             {
                 lock (statsLock)
                 {
                     stats.WorkItemsPruned++;
                     stats.RowsDeleted += deletedTotal;
+                    stats.RowsCompacted += compacted;
                 }
             }
         }
@@ -260,6 +293,10 @@ public sealed record PruneStats
     public int WorkItemsScanned { get; set; }
     public int WorkItemsPruned { get; set; }
     public int RowsDeleted { get; set; }
+
+    /// <summary>Kept timeline rows of pruned iterations whose long payload strings were cut.</summary>
+    public int RowsCompacted { get; set; }
+
     public bool VacuumRan { get; set; }
     public long ElapsedMs { get; set; }
 }

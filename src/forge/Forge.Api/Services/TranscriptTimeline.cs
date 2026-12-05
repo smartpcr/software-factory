@@ -9,6 +9,7 @@ namespace Forge.Api.Services;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Forge.Api.Persistence;
@@ -25,6 +26,15 @@ using Microsoft.EntityFrameworkCore;
 /// </summary>
 public static class TranscriptTimeline
 {
+    /// <summary>
+    /// A kept event of a pruned iteration whose payload is longer than this is
+    /// compacted (<see cref="CompactPayload"/>).
+    /// </summary>
+    public const int PrunedPayloadCap = 4096;
+
+    /// <summary>The longest top-level string a compacted payload keeps.</summary>
+    public const int PrunedStringCap = 1000;
+
     private const int IdChunk = 500;
 
     /// <summary>
@@ -114,5 +124,50 @@ public static class TranscriptTimeline
         }
 
         return ids;
+    }
+
+    /// <summary>
+    /// Cuts every top-level string of a JSON object payload longer than
+    /// <see cref="PrunedStringCap"/> characters (a tool's full output, a system
+    /// prompt, a gate's stderr) and marks the cut. Timing fields are numbers
+    /// and short strings, so the timeline is unchanged. Returns
+    /// <paramref name="json"/> itself when there is nothing to cut.
+    /// </summary>
+    public static string CompactPayload(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return json;
+            }
+
+            var cut = false;
+            using var ms = new System.IO.MemoryStream();
+            using (var w = new Utf8JsonWriter(ms))
+            {
+                w.WriteStartObject();
+                foreach (var prop in doc.RootElement.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind == JsonValueKind.String && prop.Value.GetString() is { Length: > PrunedStringCap } s)
+                    {
+                        w.WriteString(prop.Name, $"{s[..PrunedStringCap]}…[cut from {s.Length} chars when this iteration's transcript was pruned]");
+                        cut = true;
+                        continue;
+                    }
+
+                    prop.WriteTo(w);
+                }
+
+                w.WriteEndObject();
+            }
+
+            return cut ? System.Text.Encoding.UTF8.GetString(ms.ToArray()) : json;
+        }
+        catch (JsonException)
+        {
+            return json;
+        }
     }
 }

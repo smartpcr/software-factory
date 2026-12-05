@@ -50,7 +50,7 @@ export function MaintenancePanel(): JSX.Element {
       const before = stats?.fileBytes ?? 0;
       const result = await forgeApi.pruneTranscripts({ dryRun: true });
       setLastResult({ stats: result, before, after: null });
-      showToast(`Dry-run: ${fmtNum(result.rowsDeleted)} rows would be deleted across ${result.workItemsPruned} work items.`, 'info');
+      showToast(`Dry-run: ${fmtNum(result.rowsDeleted)} rows would be deleted and ${fmtNum(result.rowsCompacted)} cut across ${result.workItemsPruned} work items.`, 'info');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Dry-run failed', 'danger');
     } finally {
@@ -63,14 +63,15 @@ export function MaintenancePanel(): JSX.Element {
       title: 'Prune transcript history?',
       body: [
         'This deletes older transcript events per the retention policy and runs SQLite VACUUM to reclaim disk space.',
-        'Per-iteration generator and evaluator summaries (in the deliverables table) are preserved untouched — only the noisy task.toolresult / task.toolcall stream is pruned.',
+        'Per-iteration generator and evaluator summaries (in the deliverables table) are preserved untouched. Older iterations keep their timeline; the streamed reasoning/reply fragments inside it are deleted and long tool outputs are cut.',
       ].join('\n'),
       tone: 'warn',
       confirmLabel: '✓ PRUNE + VACUUM',
       cancelLabel: 'Cancel',
       checklist: [
-        'Closed/Completed work items: keep events for the LAST iteration only',
-        'Open work items > 10 iterations: keep events for the LAST 10 iterations',
+        'Closed/Completed work items: keep every event of the LAST iteration only',
+        'Open work items > 10 iterations: keep every event of the LAST 10 iterations',
+        'Earlier iterations keep their timeline for the trajectory view',
         'All deliverable summaries (per iteration) are kept',
         'VACUUM rewrites the DB file to reclaim deleted-row space',
         'Briefly stalls writers while VACUUM runs (~10–30 s on a multi-GB DB)',
@@ -87,7 +88,7 @@ export function MaintenancePanel(): JSX.Element {
       setLastResult({ stats: result, before, after: fresh.fileBytes });
       const reclaimed = before - fresh.fileBytes;
       const reclaimedStr = reclaimed > 0 ? ` Reclaimed ${fmtBytes(reclaimed)}.` : '';
-      showToast(`Pruned ${fmtNum(result.rowsDeleted)} rows across ${result.workItemsPruned} work items.${reclaimedStr}`, 'success');
+      showToast(`Pruned ${fmtNum(result.rowsDeleted)} rows and cut ${fmtNum(result.rowsCompacted)} across ${result.workItemsPruned} work items.${reclaimedStr}`, 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Prune failed', 'danger');
     } finally {
@@ -148,8 +149,10 @@ export function MaintenancePanel(): JSX.Element {
       )}
 
       <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-        Retention policy: <strong>completed</strong> work items keep the last 1 iteration of transcript;
-        <strong> open</strong> work items with more than 10 iterations keep the last 10. Per-iteration
+        Retention policy: <strong>completed</strong> work items keep the last 1 iteration of transcript in full;
+        <strong> open</strong> work items with more than 10 iterations keep the last 10. Earlier iterations keep
+        their timeline (every event except the middle of each streamed reply, with long outputs cut), so the
+        trajectory still shows what they did and when. Per-iteration
         generator/evaluator summaries in the <code>deliverables</code> table are never deleted.
         The periodic janitor runs every 6 hours; use the buttons below to dry-run or trigger an immediate prune + VACUUM.
       </div>
@@ -191,7 +194,8 @@ export function MaintenancePanel(): JSX.Element {
           <div>
             <span style={{ color: 'var(--text-secondary)' }}>{lastResult.stats.dryRun ? 'Dry-run' : 'Prune'} result · </span>
             <strong>{fmtNum(lastResult.stats.rowsDeleted)}</strong> rows
-            {lastResult.stats.dryRun ? ' would be ' : ' '}deleted across <strong>{lastResult.stats.workItemsPruned}</strong> /
+            {lastResult.stats.dryRun ? ' would be ' : ' '}deleted, <strong>{fmtNum(lastResult.stats.rowsCompacted)}</strong> cut,
+            {' '}across <strong>{lastResult.stats.workItemsPruned}</strong> /
             {' '}{lastResult.stats.workItemsScanned} work items
             {' · '}<span style={{ color: 'var(--text-tertiary)' }}>{lastResult.stats.elapsedMs} ms</span>
           </div>
