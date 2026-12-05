@@ -44,6 +44,15 @@ export interface TrajRecord {
   agentId: string | null;
   toolName?: string;
   toolCallId?: string;
+  /**
+   * Tool calls only: when the model began writing this call, i.e. the run's
+   * last streamed output or tool result before it. A call is recorded only
+   * once its arguments are complete, so writing a long one (a whole file for
+   * `create`) is otherwise a silent gap. Calls that arrive together share it.
+   */
+  writingFrom?: number | null;
+  /** The first call of a batch written in one go: how many, which tools, and when the last arrived. */
+  writingBatch?: { calls: number; tools: string[]; to: number } | null;
   input?: string;
   output?: string;
   thinking?: string;
@@ -250,6 +259,16 @@ export function worktreeTickSummary(p: Record<string, unknown>): string {
 
 interface OpenAnswer { record: TrajRecord; reasoning: string; reply: string; replyClosed: boolean }
 
+/** A shorter wait before a call is ordinary latency, not worth a bar of its own. */
+export const WRITING_MIN_MS = 2000;
+
+/** "create ×3, view" for a batch's tools. */
+export function toolTally(tools: readonly string[]): string {
+  const counts = new Map<string, number>();
+  for (const t of tools) counts.set(t, (counts.get(t) ?? 0) + 1);
+  return [...counts.entries()].map(([t, n]) => (n > 1 ? `${t} ×${n}` : t)).join(', ');
+}
+
 export function buildTrajectory(events: readonly TaskTranscriptEvent[]): Trajectory {
   const turns: TrajTurn[] = [];
   const records: TrajRecord[] = [];
@@ -259,6 +278,8 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[]): Traject
   const lastEnd = new Map<TrajGroup, number>();
   // Calls that carry no toolCallId (the story crew's): results pair with them in order.
   const pendingCalls = new Map<TrajGroup, TrajRecord[]>();
+  // The first call of the batch the model is writing; any other event of the run ends the batch.
+  const writingBatch = new Map<TrajGroup, TrajRecord>();
   let verdictRecord: TrajRecord | null = null;
 
   const newTurn = (iter: number | null, at: number | null, firstId: number): TrajTurn => {
@@ -348,6 +369,7 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[]): Traject
     // ── model output: reasoning and reply fragments ─────────────────────
     if (kind === 'task.reasoning' || kind === 'task.token') {
       const group = agentGroup(turn, e);
+      writingBatch.delete(group);
       const text = str(p.text) ?? str(p.delta) ?? '';
       let open = openAnswer.get(group) ?? null;
       const isReasoning = kind === 'task.reasoning';
@@ -412,6 +434,23 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[]): Traject
           if (callId) tools.set(callId, created);
           else pending.push(created);
           created.events.push(e);
+          // A top-level call: the model wrote it since the run's last output or result.
+          if (!parent && at !== null) {
+            const batch = writingBatch.get(group);
+            if (batch?.writingBatch) {
+              created.writingFrom = batch.writingFrom;
+              batch.writingBatch.calls++;
+              batch.writingBatch.tools.push(name);
+              batch.writingBatch.to = Math.max(batch.writingBatch.to, at);
+            } else {
+              const from = lastEnd.get(group);
+              if (from !== undefined && at - from >= WRITING_MIN_MS) {
+                created.writingFrom = from;
+                created.writingBatch = { calls: 1, tools: [name], to: at };
+                writingBatch.set(group, created);
+              }
+            }
+          }
           touch(turn, group, at);
           continue;
         }
@@ -419,6 +458,7 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[]): Traject
         created.startedAt = null;
         rec = created;
       }
+      writingBatch.delete(group);
       rec.events.push(e);
       const out = toolResultText(str(p.toolPayload) ?? str(p.result));
       const err = str(p.error);
@@ -449,6 +489,7 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[]): Traject
     if (RUN_META_KINDS.has(kind)) {
       const group = agentGroup(turn, e);
       openAnswer.delete(group);
+      writingBatch.delete(group);
       if (kind === 'task.started') {
         group.started = true;
         if (at !== null) lastEnd.set(group, at);

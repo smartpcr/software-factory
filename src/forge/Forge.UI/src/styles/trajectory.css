@@ -120,8 +120,19 @@ rect.traj-bar.is-error { fill: var(--k-error); }
 .traj-seg--wait { fill: var(--k-assistant); opacity: 0.25; }
 .traj-seg--think { fill: var(--k-think); }
 .traj-seg--reply { fill: var(--k-assistant); }
+/* The model writing a batch of tool calls' arguments: no output streams, so
+   it is hatched in the tool colour rather than left as an empty gap. */
+.traj-seg--writing { fill: url(#traj-writing-hatch); stroke: var(--k-tool); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.traj-hatch-bg { fill: var(--traj-surface); }
+.traj-hatch-line { fill: var(--k-tool); opacity: 0.6; }
 .traj-bar.is-selected,
 .traj-bar.is-selected rect { stroke: var(--traj-text); stroke-width: 2; vector-effect: non-scaling-stroke; }
+/* The selected record's span across every lane, in the text colour so it
+   stands apart from every kind colour in both themes. */
+.traj-select-mark { pointer-events: none; }
+.traj-select-mark__band { fill: var(--traj-text); opacity: 0.1; }
+.traj-select-mark__lane { fill: var(--traj-text); opacity: 0.22; }
+.traj-select-mark__edge { stroke: var(--traj-text); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
 .traj-focus-band { fill: var(--traj-accent); opacity: 0.14; stroke: var(--traj-accent); stroke-width: 1; vector-effect: non-scaling-stroke; pointer-events: none; }
 
 /* ── body: ledger + inspector ────────────────────────────────────────── */
@@ -169,7 +180,13 @@ rect.traj-bar.is-error { fill: var(--k-error); }
   cursor: pointer;
 }
 .traj-row:hover { background: var(--traj-surface); }
-.traj-row.is-selected { background: var(--traj-surface-2); border-top-color: var(--traj-accent); box-shadow: inset 3px 0 0 var(--traj-accent); }
+.traj-row.is-selected {
+  background: color-mix(in srgb, var(--traj-accent) 20%, var(--traj-surface-2));
+  outline: 1px solid var(--traj-accent);
+  outline-offset: -1px;
+  box-shadow: inset 5px 0 0 var(--traj-accent);
+}
+.traj-row.is-selected .traj-row__idx { font-weight: 700; }
 .traj-row.is-error .traj-row__status { color: var(--traj-text); font-weight: 700; }
 .traj-row--folded .traj-row__status { text-decoration: underline; }
 .traj-row__idx, .traj-row__time, .traj-row__dur { font-variant-numeric: tabular-nums; }

@@ -7,7 +7,7 @@ import { Fragment, useEffect, useMemo, useState } from 'react';
 import { forgeApi } from '@/api/forgeApi';
 import type { TaskTranscriptEvent } from '@/realtime/useTaskLiveStore';
 import { LogAttachmentChip } from '@/views/conversation/TranscriptLine';
-import { buildTrajectory, formatDuration, prettyJson, type TrajRecord } from './trajectoryModel';
+import { buildTrajectory, formatDuration, prettyJson, toolTally, type TrajRecord } from './trajectoryModel';
 
 type Tab = 'summary' | 'input' | 'output' | 'thinking' | 'timing' | 'raw';
 
@@ -75,6 +75,12 @@ export function TrajectoryInspector(props: { record: TrajRecord; workItemId: str
       timing.push(['Reply began', `${clock(record.replyAt)} (after ${formatDuration(record.replyAt - record.firstOutputAt)} of reasoning)`]);
     }
   }
+  // A call is recorded only when the model has written all its arguments.
+  const writtenMs = record.writingFrom != null && record.startedAt !== null ? record.startedAt - record.writingFrom : null;
+  const writtenText = writtenMs === null ? null
+    : `${formatDuration(writtenMs)}${record.writingBatch && record.writingBatch.calls > 1
+      ? ` · ${record.writingBatch.calls} calls written together (${toolTally(record.writingBatch.tools)})` : ''}`;
+  if (writtenText) timing.unshift(['Writing began', `${clock(record.writingFrom)} (the model wrote the call for ${writtenText})`]);
   timing.push(['Ended', clock(record.endedAt)], ['Duration', formatDuration(record.durationMs)]);
 
   const body = (() => {
@@ -123,6 +129,10 @@ export function TrajectoryInspector(props: { record: TrajRecord; workItemId: str
               {record.agentId && <><dt>Agent</dt><dd>{record.agentId}{record.role ? ` (${record.role})` : ''}</dd></>}
               <dt>Started</dt><dd>{clock(record.startedAt)}</dd>
               <dt>Duration</dt><dd>{formatDuration(record.durationMs)}</dd>
+              {writtenText && <><dt>Writing</dt><dd>{writtenText}</dd></>}
+              {record.kind === 'tool' && record.input && (!clipped || fullMatches) && (
+                <><dt>Arguments</dt><dd>{record.input.length.toLocaleString()} chars</dd></>
+              )}
               {record.children.length > 0 && <><dt>Nested calls</dt><dd>{record.children.length}</dd></>}
             </dl>
             {record.logUrl && record.events[0] && <div className="traj-inspector__log"><LogAttachmentChip evt={record.events[record.events.length - 1]} /></div>}

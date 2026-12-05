@@ -6,7 +6,7 @@
 // to clear the focus, wheel to zoom around the pointer; Shift+wheel pans and
 // Fit shows the whole run again.
 import { useEffect, useRef, useState } from 'react';
-import { formatDuration, type TrajGroup, type Trajectory, type TrajRecord } from './trajectoryModel';
+import { formatDuration, toolTally, type TrajGroup, type Trajectory, type TrajRecord } from './trajectoryModel';
 
 /** One agent run drawn as a band across its lane, under its records. */
 export interface OverviewRun { id: string; from: number; to: number; title: string }
@@ -69,6 +69,17 @@ function barTitle(r: TrajRecord): string {
   }
   if (r.preview) parts.push(r.preview.slice(0, 120));
   return parts.filter(Boolean).join(' · ');
+}
+
+/** Hover text of the span the model spent writing a batch of tool calls. */
+export function writingTitle(r: TrajRecord): string {
+  const b = r.writingBatch!;
+  const calls = b.calls === 1 ? '1 tool call' : `${b.calls} tool calls`;
+  return [
+    `Writing ${calls} (${toolTally(b.tools)}) · ${formatDuration(b.to - r.writingFrom!)}`,
+    `from ${clock(r.writingFrom!)} to ${clock(b.to)}`,
+    'The model streams no output while it writes a call\'s arguments; the call is recorded only when they are complete.',
+  ].join('\n');
 }
 
 /** Zoom by `factor` around the fraction `fx` of the visible range, kept inside the full range. */
@@ -139,6 +150,8 @@ export function TrajectoryOverview({ traj, lanes, focus, selectedId, onFocus, on
 
   const runs: JSX.Element[] = [];
   const bars: JSX.Element[] = [];
+  // The selected record's span, highlighted across every lane so it is easy to find.
+  const sel: { mark: { from: number; to: number; lane: number } | null } = { mark: null };
   lanes.forEach((lane, li) => {
     const y = li * LANE_H + 3;
     const h = LANE_H - 6;
@@ -154,8 +167,21 @@ export function TrajectoryOverview({ traj, lanes, focus, selectedId, onFocus, on
       const start = r.startedAt ?? r.endedAt;
       if (start === null) continue;
       const end = r.endedAt ?? start;
-      if (end < dom.from || start > dom.to) continue;
       const selected = r.id === selectedId;
+      if (selected) sel.mark = { from: r.writingBatch ? r.writingFrom! : start, to: end, lane: li };
+      if (r.writingBatch && r.writingFrom != null && r.writingBatch.to >= dom.from && r.writingFrom <= dom.to) {
+        bars.push(
+          <rect
+            key={`${r.id}:writing`}
+            className={`traj-bar traj-seg traj-seg--writing${selected ? ' is-selected' : ''}`}
+            x={x(r.writingFrom)} y={y} width={Math.max(x(r.writingBatch.to) - x(r.writingFrom), MIN_BAR)} height={h}
+            onClick={(ev) => { ev.stopPropagation(); onSelect(r.id); }}
+          >
+            <title>{writingTitle(r)}</title>
+          </rect>,
+        );
+      }
+      if (end < dom.from || start > dom.to) continue;
       const common = {
         className: `traj-bar traj-bar--${r.kind}${r.status === 'error' ? ' is-error' : ''}${selected ? ' is-selected' : ''}`,
         onClick: (ev: React.MouseEvent) => { ev.stopPropagation(); onSelect(r.id); },
@@ -231,13 +257,34 @@ export function TrajectoryOverview({ traj, lanes, focus, selectedId, onFocus, on
           {traj.turns.filter((t) => t.startedAt !== null && t.startedAt >= dom.from && t.startedAt <= dom.to).map((t) => (
             <line key={t.id} className="traj-turn-line" x1={x(t.startedAt!)} x2={x(t.startedAt!)} y1={0} y2={height} />
           ))}
+          <defs>
+            <pattern id="traj-writing-hatch" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)">
+              <rect width="6" height="6" className="traj-hatch-bg" />
+              <rect width="2.5" height="6" className="traj-hatch-line" />
+            </pattern>
+          </defs>
           {runs}
+          {sel.mark && (() => {
+            const m = sel.mark;
+            if (m.to < dom.from || m.from > dom.to) return null;
+            const mx = x(m.from);
+            const mw = Math.max(x(m.to) - mx, 2);
+            return (
+              <g className="traj-select-mark" aria-hidden="true">
+                <rect className="traj-select-mark__band" x={mx} y={0} width={mw} height={height} />
+                <rect className="traj-select-mark__lane" x={mx} y={m.lane * LANE_H} width={mw} height={LANE_H} />
+                <line className="traj-select-mark__edge" x1={mx} x2={mx} y1={0} y2={height} />
+                <line className="traj-select-mark__edge" x1={mx + mw} x2={mx + mw} y1={0} y2={height} />
+              </g>
+            );
+          })()}
           {bars}
-          {band && <rect className="traj-focus-band" x={band.a} y={0} width={Math.max(band.b - band.a, MIN_BAR)} height={height} />}
+          {band &&<rect className="traj-focus-band" x={band.a} y={0} width={Math.max(band.b - band.a, MIN_BAR)} height={height} />}
         </svg>
         <div className="traj-overview__axis" aria-hidden="true">
           <span>{clock(dom.from)}</span>
-          {traj.turns.filter((t) => t.startedAt !== null && t.iter !== null && t.startedAt > dom.from && t.startedAt <= dom.to).map((t) => (
+          {/* A turn label near either end would sit on the clock labels there. */}
+          {traj.turns.filter((t) => t.startedAt !== null && t.iter !== null && x(t.startedAt) > W * 0.08 && x(t.startedAt) < W * 0.92).map((t) => (
             <span key={t.id} className="traj-overview__turn" style={{ left: `${(x(t.startedAt!) / W) * 100}%` }}>it {t.iter}</span>
           ))}
           <span>{clock(dom.to)}</span>

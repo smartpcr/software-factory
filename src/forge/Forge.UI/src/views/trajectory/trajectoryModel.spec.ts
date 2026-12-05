@@ -4,7 +4,7 @@
 
 import { describe, expect, it } from 'vitest';
 import type { TaskTranscriptEvent } from '@/realtime/useTaskLiveStore';
-import { buildTrajectory, mergeEvents, normalizeKind, recordMatches, recordOverlaps, toolCallSummary } from './trajectoryModel';
+import { buildTrajectory, mergeEvents, normalizeKind, recordMatches, recordOverlaps, toolCallSummary, toolTally } from './trajectoryModel';
 
 let id = 100;
 const T0 = Date.parse('2026-12-04T00:20:00Z');
@@ -239,5 +239,51 @@ describe('trajectory helpers', () => {
     expect(recordMatches(tool, 'nothing like this')).toBe(false);
     expect(recordOverlaps(tool, T0 + 15000, T0 + 16000)).toBe(true);
     expect(recordOverlaps(tool, T0 + 22000, T0 + 23000)).toBe(false);
+  });
+});
+
+// The 8.10-e2e generator (2026-12-05): its reasoning ended "Next I'll write
+// the probes." at 14:57:38.96, then nothing streamed until three `create`
+// calls (14.4k chars of file text) all arrived at 14:58:26.47.
+describe('the time the model spends writing tool calls', () => {
+  const writing = () => buildTrajectory([
+    ev('task.iteration.started', 0, { iter: 1 }),
+    ev('task.started', 1, gen()),
+    ev('task.reasoning', 2, gen({ text: 'Next I\'ll write the probes.' })),
+    ev('task.toolcall', 49.51, gen({ toolName: 'create', toolCallId: 'a', toolPayload: '{"path":"first_run_probe.go.txt"}' })),
+    ev('task.toolcall', 49.515, gen({ toolName: 'create', toolCallId: 'b', toolPayload: '{"path":"shell_probe.go.txt"}' })),
+    ev('task.toolcall', 49.52, gen({ toolName: 'view', toolCallId: 'c', toolPayload: '{"path":"x"}' })),
+    ev('task.toolresult', 49.68, gen({ toolCallId: 'a', toolPayload: '{"content":"Parent directory does not exist"}', error: 'failed' })),
+    ev('task.toolresult', 49.7, gen({ toolCallId: 'b', toolPayload: '{"content":"ok"}' })),
+    ev('task.toolresult', 49.71, gen({ toolCallId: 'c', toolPayload: '{"content":"ok"}' })),
+    ev('task.toolcall', 50, gen({ toolName: 'powershell', toolCallId: 'd', toolPayload: '{"command":"mkdir probes"}' })),
+    ev('task.toolresult', 51, gen({ toolCallId: 'd', toolPayload: '{"content":""}' })),
+    ev('task.toolcall', 90, gen({ toolName: 'create', toolCallId: 'e', toolPayload: '{"path":"first_run_probe.go.txt"}' })),
+  ]).records.filter((r) => r.kind === 'tool');
+
+  it('spans a batch of calls from the run\'s last output to the last call\'s arrival', () => {
+    const [a, b, c] = writing();
+    expect(a.writingFrom! - T0).toBe(2000);
+    expect(a.writingBatch).toEqual({ calls: 3, tools: ['create', 'create', 'view'], to: T0 + 49520 });
+    // The rest of the batch shares the span but does not draw it again.
+    expect([b.writingFrom, c.writingFrom]).toEqual([a.writingFrom, a.writingFrom]);
+    expect([b.writingBatch, c.writingBatch]).toEqual([undefined, undefined]);
+    expect(toolTally(a.writingBatch!.tools)).toBe('create ×2, view');
+  });
+
+  it('starts the next span at the last tool result, and skips a call written in under two seconds', () => {
+    const [, , , mkdir, retry] = writing();
+    expect(mkdir.writingFrom).toBeUndefined();
+    expect(retry.writingFrom! - T0).toBe(51000);
+    expect(retry.writingBatch).toEqual({ calls: 1, tools: ['create'], to: T0 + 90000 });
+  });
+
+  it('gives a nested call no span of its own', () => {
+    const nested = buildTrajectory([
+      ev('task.started', 0, gen()),
+      ev('task.toolcall', 1, gen({ toolName: 'task', toolCallId: 'p', toolPayload: '{}' })),
+      ev('task.toolcall', 30, gen({ toolName: 'view', toolCallId: 'n', parentToolCallId: 'p', toolPayload: '{}' })),
+    ]).records.find((r) => r.toolCallId === 'n')!;
+    expect(nested.writingFrom).toBeUndefined();
   });
 });
