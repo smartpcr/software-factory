@@ -42,18 +42,22 @@ public class TaskChannelEvictionTests
         for (var i = 0; i < 10; i++) db.TaskTranscriptEvents.Add(Row("task.token"));
         await db.SaveChangesAsync();
 
-        // cap = 5 → 11 rows, 6 to evict. Only the 6 oldest NON-protected
-        // (token) rows may be removed.
+        // cap = 5 → 11 rows, trimmed to 4 (four fifths of the cap): 7 to
+        // evict, all from the middle of the token run.
+        var tokenIds = await db.TaskTranscriptEvents.AsNoTracking()
+            .Where(e => e.WorkItemId == WorkItemId && e.Kind == "task.token")
+            .OrderBy(e => e.Id).Select(e => e.Id).ToListAsync();
         await TaskChannel.EvictOverCapAsync(db, WorkItemId, cap: 5, ct: default);
 
         var rows = await db.TaskTranscriptEvents.AsNoTracking()
             .Where(e => e.WorkItemId == WorkItemId)
+            .OrderBy(e => e.Id)
             .ToListAsync();
 
-        // Total trimmed to cap, prompt survives, remainder are tokens.
-        Assert.Equal(5, rows.Count);
+        // Prompt survives; the run keeps its first and last token.
+        Assert.Equal(4, rows.Count);
         Assert.Single(rows, r => r.Kind == "task.prompt");
-        Assert.Equal(4, rows.Count(r => r.Kind == "task.token"));
+        Assert.Equal(new[] { tokenIds[0], tokenIds[8], tokenIds[9] }, rows.Where(r => r.Kind == "task.token").Select(r => r.Id));
     }
 
     [Fact]
@@ -87,6 +91,36 @@ public class TaskChannelEvictionTests
     }
 
     [Fact]
+    public async Task Evict_TakesTheMiddleOfFragmentRunsFirst_SoEveryIterationKeepsItsToolCalls()
+    {
+        using var f = new ForgeWebApplicationFactory();
+        using var scope = f.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+
+        // Three iterations, each: a tool call then a run of 6 reasoning
+        // fragments from the generator. 21 rows.
+        for (var iter = 0; iter < 3; iter++)
+        {
+            db.TaskTranscriptEvents.Add(Row("task.toolcall", "XH"));
+            for (var r = 0; r < 6; r++) db.TaskTranscriptEvents.Add(Row("task.reasoning", "XH"));
+        }
+
+        await db.SaveChangesAsync();
+
+        // cap = 15 → trimmed to 12: 9 to evict. There are 12 run-middle
+        // fragments; the 9 oldest go, oldest-first eviction would have taken
+        // the first iteration's tool call.
+        await TaskChannel.EvictOverCapAsync(db, WorkItemId, cap: 15, ct: default);
+
+        var rows = await db.TaskTranscriptEvents.AsNoTracking()
+            .Where(e => e.WorkItemId == WorkItemId)
+            .ToListAsync();
+        Assert.Equal(12, rows.Count);
+        Assert.Equal(3, rows.Count(r => r.Kind == "task.toolcall"));
+        Assert.Equal(9, rows.Count(r => r.Kind == "task.reasoning"));
+    }
+
+    [Fact]
     public async Task Evict_NoOp_WhenUnderCap()
     {
         using var f = new ForgeWebApplicationFactory();
@@ -104,10 +138,11 @@ public class TaskChannelEvictionTests
         Assert.Equal(2, count);
     }
 
-    private static TaskTranscriptEventRow Row(string kind) => new()
+    private static TaskTranscriptEventRow Row(string kind, string? agentId = null) => new()
     {
         WorkItemId = WorkItemId,
         Kind = kind,
+        AgentId = agentId,
         PayloadJson = "{}",
         At = DateTimeOffset.UtcNow,
     };

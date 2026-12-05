@@ -24,7 +24,13 @@ using Microsoft.AspNetCore.SignalR;
 /// </summary>
 public sealed class TaskChannel
 {
-    private const int TranscriptCapPerWorkItem = 10_000;
+    /// <summary>
+    /// Rows a work item's transcript may hold before eviction. Raised from
+    /// 10 000 (2026-12-05): one long generator turn streams 5 000–9 000 rows
+    /// (4.6 iteration 1: 4 500 in 15 minutes), so the old cap evicted earlier
+    /// iterations' tool calls and answers while the workstream was still running.
+    /// </summary>
+    public const int TranscriptCapPerWorkItem = 50_000;
 
     /// <summary>
     /// Kinds that are NEVER evicted by the per-work-item cap, and which the
@@ -102,8 +108,9 @@ public sealed class TaskChannel
     /// <summary>
     /// Persist a transcript event AND broadcast it to the matching SignalR
     /// group. Persistence is best-effort: a DB write failure should never
-    /// stop the live tail (transient SQLite locks happen). The cap (10 000
-    /// rows per work-item) is enforced lazily — every 100th write checks.
+    /// stop the live tail (transient SQLite locks happen). The cap
+    /// (<see cref="TranscriptCapPerWorkItem"/> rows per work item) is enforced
+    /// lazily — every 100th write checks.
     /// </summary>
     public async Task EmitAsync(
         string workItemId,
@@ -182,13 +189,18 @@ public sealed class TaskChannel
     }
 
     /// <summary>
-    /// Evict oldest evictable rows for a work item once its transcript
-    /// exceeds <paramref name="cap"/>. <see cref="NeverEvictKinds"/> are never
-    /// deleted. Public + <paramref name="cap"/>-parameterised (mirrors the
-    /// codebase's public-test-seam convention, e.g.
-    /// <c>ChildProcessEnv.CaptureBaseline</c>) so tests can drive it
-    /// deterministically with a small cap instead of seeding 10 000+ rows and
-    /// relying on the probabilistic trigger.
+    /// Evicts rows of a work item once its transcript exceeds
+    /// <paramref name="cap"/>, down to four fifths of it so the next check is a
+    /// plain count for a while. The middle of the oldest runs of streamed
+    /// reasoning/reply fragments goes first: those rows are about nine in ten of
+    /// a transcript and the timeline (<see cref="TranscriptTimeline"/>) does not
+    /// need them, so every iteration keeps its tool calls and the edges of its
+    /// answers. Only if that is not enough are the oldest other rows evicted.
+    /// <see cref="NeverEvictKinds"/> are never deleted. Public +
+    /// <paramref name="cap"/>-parameterised (mirrors the codebase's
+    /// public-test-seam convention, e.g. <c>ChildProcessEnv.CaptureBaseline</c>)
+    /// so tests can drive it deterministically with a small cap instead of
+    /// seeding 50 000+ rows and relying on the probabilistic trigger.
     /// </summary>
     public static async Task EvictOverCapAsync(ProductDbContext db, string workItemId, int cap, CancellationToken ct)
     {
@@ -196,23 +208,35 @@ public sealed class TaskChannel
             .CountAsync(db.TaskTranscriptEvents, e => e.WorkItemId == workItemId, ct);
         if (count <= cap) return;
 
-        var toEvict = count - cap;
-        // Pull just the ids to evict (oldest first), then delete in one batch.
-        // Protected kinds (prompts / iteration markers / gate results) are
-        // excluded so they survive regardless of surrounding token/tool
-        // volume — see NeverEvictKinds. Only the bulky, replaceable rows
-        // (tokens, tool-calls, worktree-ticks) are candidates for eviction.
-        var oldIds = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions
+        var toEvict = count - (cap - (cap / 5));
+        var heads = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions
             .ToListAsync(
                 db.TaskTranscriptEvents
-                    .Where(e => e.WorkItemId == workItemId && !NeverEvictKinds.Contains(e.Kind))
+                    .Where(e => e.WorkItemId == workItemId)
                     .OrderBy(e => e.Id)
-                    .Take(toEvict)
-                    .Select(e => e.Id),
+                    .Select(e => new { e.Id, e.Kind, e.AgentId }),
                 ct);
-        var rows = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions
-            .ToListAsync(db.TaskTranscriptEvents.Where(e => oldIds.Contains(e.Id)), ct);
-        db.TaskTranscriptEvents.RemoveRange(rows);
-        await db.SaveChangesAsync(ct);
+        var timeline = Forge.Api.Services.TranscriptTimeline.KeepIds(heads.Select(h => (h.Id, h.Kind, h.AgentId)).ToList()).ToHashSet();
+        var evict = heads.Where(h => !timeline.Contains(h.Id)).Select(h => h.Id).Take(toEvict).ToList();
+        if (evict.Count < toEvict)
+        {
+            // Not enough fragments: fall back to the oldest rows that are not
+            // protected (tool calls, worktree ticks, fragment run edges).
+            var chosen = evict.ToHashSet();
+            evict.AddRange(heads
+                .Where(h => !chosen.Contains(h.Id) && !NeverEvictKinds.Contains(h.Kind))
+                .Select(h => h.Id)
+                .Take(toEvict - evict.Count));
+        }
+
+        // Bounded statements; a List, not an array (on .NET 10 array.Contains
+        // binds to the span overload, which EF Core cannot translate).
+        for (var i = 0; i < evict.Count; i += 1000)
+        {
+            var ids = evict.GetRange(i, Math.Min(1000, evict.Count - i));
+            await Microsoft.EntityFrameworkCore.RelationalQueryableExtensions.ExecuteDeleteAsync(
+                db.TaskTranscriptEvents.Where(e => e.WorkItemId == workItemId && ids.Contains(e.Id)),
+                ct);
+        }
     }
 }

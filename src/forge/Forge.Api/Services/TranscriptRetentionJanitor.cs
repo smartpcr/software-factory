@@ -44,7 +44,7 @@ using Microsoft.Extensions.Hosting;
 ///   <item>
 ///     Otherwise (open and ≤ keepN iters, or no iter markers): leave the
 ///     transcript alone. The pre-existing
-///     <see cref="Forge.Api.Realtime.TaskChannel"/> 10k-row-per-WI cap
+///     <see cref="Forge.Api.Realtime.TaskChannel"/> 50k-row-per-WI cap (which evicts the middle of fragment runs first)
 ///     still bounds runaway growth within a single iteration.
 ///   </item>
 /// </list>
