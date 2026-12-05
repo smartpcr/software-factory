@@ -5465,7 +5465,18 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 workstream.Id, safePath);
         }
 
-        var fileContextSection = worktreeHintPath is not null && !seededFileAbsent
+        var fileContextSection = worktreeHintPath is not null && string.IsNullOrEmpty(comment.FilePath)
+            ? $$"""
+
+                ## Branch context
+                This comment is about the branch as a whole (for example its build
+                or test gate failed), not about one file. The workstream's worktree
+                at `{{worktreeHintPath}}` is a read-only reference: read what you
+                need there, and write the FULL content of each file you change at
+                its repo-relative path in your working directory. To fix a failing
+                test, find its cause in the worktree before you change anything.
+                """
+            : worktreeHintPath is not null && !seededFileAbsent
             ? $$"""
 
                 ## File context (already seeded)
@@ -5508,7 +5519,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             `{{workstream.Id}}` (story `{{spawn.StoryId}}`).
 
             ## Reviewer comment
-            File: `{{comment.FilePath}}` line {{comment.Line}}
+            File: `{{(string.IsNullOrEmpty(comment.FilePath) ? "(the whole branch)" : comment.FilePath)}}` line {{comment.Line}}
             Body: {{comment.Body}}
             {{attachmentPromptSection}}{{fileContextSection}}{{sliceSection}}
             ## Decide first
@@ -5526,9 +5537,18 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                  file. Inside your working directory, create whatever
                  subdirectories are needed and write the FULL updated content to
                  `{{comment.FilePath}}`.
-              2. Write a SECOND file at the working-directory root named
+              2. If the fix needs other files too (the code a test or data file
+                 depends on, a test, a doc), write each one's FULL content at its
+                 repo-relative path in your working directory as well. Every file
+                 you write there that differs from the worktree is committed, so
+                 write only files you changed. A change you describe in the reply
+                 but do not write is not made.
+              3. Write a file at the working-directory root named
                  `reply.md` containing a 1-3 sentence reply for the reviewer
                  summarising what you changed and why.
+
+            The branch must pass its build and test gates again before it
+            merges, so a change that breaks a test sends the PR back to you.
 
             ### Path B -- Reply only (no code change)
             Use this when the comment doesn't require a code change -- e.g. the
@@ -5574,9 +5594,27 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         }
         var reply = (await File.ReadAllTextAsync(replyFile, ct)).Trim();
 
-        // Path A (code change) vs Path B (reply only) -- determined by
-        // whether the engineer wrote the fixed file. Empty / missing →
-        // reply-only path; present → commit the file content.
+        // Path A (code change) vs Path B (reply only). With the worktree on
+        // disk, every file the engineer wrote that differs from the worktree
+        // is the fix: the commented file, and any test, doc or other source
+        // file the fix needed. Before 2026-12-05 only the commented file was
+        // committed and the rest was silently dropped while the reply said
+        // they were fixed (harness:PORT-OPA-TO-.NET stage 4.6: the evaluator
+        // fixes behind an exclusions.json change were lost and main merged
+        // with 17 failing conformance cases). No worktree: the commented
+        // file alone, as before.
+        if (worktreeHintPath is not null)
+        {
+            var changed = CollectReviewFixFiles(workspace, worktreeHintPath);
+            if (changed.Count == 0)
+            {
+                return new ReviewFix(FilePath: null, NewContent: null, ReplyBody: reply);
+            }
+
+            var primary = changed.ContainsKey(comment.FilePath) ? comment.FilePath : changed.Keys.First();
+            return new ReviewFix(primary, changed[primary], reply) { Files = changed };
+        }
+
         var fixedFile = Path.Combine(workspace, safePath);
         if (File.Exists(fixedFile))
         {
@@ -5584,6 +5622,107 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             return new ReviewFix(comment.FilePath, content, reply);
         }
         return new ReviewFix(FilePath: null, NewContent: null, ReplyBody: reply);
+    }
+
+    /// <inheritdoc />
+    public async Task<PreMergeGateResult> RunPreMergeGatesAsync(
+        StorySpawnRow spawn, WorkstreamRow workstream, CancellationToken ct = default)
+    {
+        // Own the worktree while the gates run, as a drive does: a run in
+        // flight owns it.
+        using var reservation = DeliverableLoop.TryReserveWorkItem(workstream.Id)
+            ?? throw new WorkstreamInFlightException(workstream.Id);
+
+        var repo = await this.LookupRepoAsync(spawn.RepoId, ct);
+        var baseBranch = string.IsNullOrEmpty(spawn.BaseBranch) ? "main" : spawn.BaseBranch;
+        var worktreeSlug = await this.ComputeWorkstreamWorktreeSlugAsync(workstream, ct);
+        var workspace = await this.git.EnsureWorktreeAsync(repo, workstream.Branch, baseBranch, ct, worktreeSlug: worktreeSlug);
+        var agentId = ParseAgentsList(workstream.AgentsJson).FirstOrDefault();
+
+        // The same chain, commands and budgets as the impl path's post-pass
+        // gate (ProduceWorkstreamChangesAsync), on the branch as it will merge.
+        var failure = await this.RunGateChainAsync(
+            workstream.Id,
+            workspace,
+            iter: 0,
+            stagePrefix: "pre-merge",
+            buildCommand: ResolveBuildCommand(repo, workspace),
+            qualityCommands: ResolveQualityCommands(repo, workspace),
+            testCommand: ResolveTestCommand(repo, workspace),
+            agentId: agentId,
+            crewId: null,
+            ct: ct,
+            testBaseRef: baseBranch,
+            testImpactedOnly: ResolveImpactedTestOnly(repo, this.config),
+            buildTimeout: TimeoutFromSeconds(repo?.BuildTimeoutSec),
+            testTimeout: TimeoutFromSeconds(repo?.TestTimeoutSec),
+            initCommand: ResolveInitCommand(repo),
+            restoreCommand: ResolveRestoreCommand(repo),
+            runTestsElevated: repo?.RunTestsElevated == true);
+        await this.PersistGateOutcomeAsync(
+            workstream.Id, ResolveBuildCommand(repo, workspace), ResolveTestCommand(repo, workspace), failure, ct);
+
+        return failure is null
+            ? PreMergeGateResult.Pass
+            : new PreMergeGateResult(false, failure.Stage, failure.Command, failure.Result.ErrorSummary);
+    }
+
+    /// <summary>The most files one review fix may commit.</summary>
+    internal const int MaxReviewFixFiles = 100;
+
+    private static readonly HashSet<string> ReviewFixSkippedDirs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".git", ".forge", ".forge-attachments", ".vs", "bin", "obj", "node_modules", "TestResults",
+    };
+
+    /// <summary>
+    /// The files a review-fix agent wrote in its scratch workspace that differ
+    /// from the workstream's worktree (new, or changed), by repo-relative path
+    /// with forward slashes. Skips <c>reply.md</c> at the root, attachment and
+    /// build-output folders, and binary files. A seeded file the agent left
+    /// unchanged is not a change. Above <see cref="MaxReviewFixFiles"/> the
+    /// workspace is a copy of the repo, not a fix, and an
+    /// <see cref="InvalidOperationException"/> says so.
+    /// </summary>
+    /// <param name="workspace">The agent's scratch workspace.</param>
+    /// <param name="worktree">The workstream's worktree.</param>
+    /// <returns>The changed files and their content.</returns>
+    internal static IReadOnlyDictionary<string, string> CollectReviewFixFiles(string workspace, string worktree)
+    {
+        var changed = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        var pending = new Stack<string>();
+        pending.Push(workspace);
+        while (pending.Count > 0)
+        {
+            var dir = pending.Pop();
+            foreach (var sub in Directory.EnumerateDirectories(dir))
+            {
+                if (!ReviewFixSkippedDirs.Contains(Path.GetFileName(sub))) pending.Push(sub);
+            }
+
+            foreach (var file in Directory.EnumerateFiles(dir))
+            {
+                var rel = Path.GetRelativePath(workspace, file).Replace('\\', '/');
+                if (string.Equals(rel, "reply.md", StringComparison.OrdinalIgnoreCase)) continue;
+                var content = File.ReadAllText(file);
+                if (content.Contains('\0')) continue;
+                var inWorktree = Path.Combine(worktree, rel.Replace('/', Path.DirectorySeparatorChar));
+                if (File.Exists(inWorktree) && string.Equals(File.ReadAllText(inWorktree), content, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                changed[rel] = content;
+                if (changed.Count > MaxReviewFixFiles)
+                {
+                    throw new InvalidOperationException(
+                        $"The review fix in {workspace} changed more than {MaxReviewFixFiles} files; "
+                        + "a fix writes only the files it changes, not a copy of the repo.");
+                }
+            }
+        }
+
+        return new Dictionary<string, string>(changed, StringComparer.Ordinal);
     }
 
     /// <summary>

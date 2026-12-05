@@ -412,7 +412,7 @@ public static class GateLogPaths
         {
             var m = DotnetTestFailedLine.Match(lines[i]);
             if (!m.Success) continue;
-            var name = m.Groups[1].Value.Trim();
+            var name = m.Groups["name"].Value.Trim();
             if (string.IsNullOrEmpty(name) || !seen.Add(name)) continue;
             string? message = null;
             // Look ahead a few lines for "Error Message:" then capture the
@@ -441,9 +441,12 @@ public static class GateLogPaths
     //   "  Failed Foo.Bar.Baz [Duration: 5s]"
     //   "Failed Foo.Bar.Baz [5 s]"
     // and ignores the summary line "Failed!  - Failed: 4, Passed: ..." (no
-    // identifier capture there, since "!" or ":" follow).
+    // identifier capture there, since "!" or ":" follow). With a duration
+    // bracket the name may be any display name, as data-driven tests have:
+    //   "  Failed dataderef/test-data-derefs.yaml#data/toplevel integer [22 ms]"
+    //   "  Failed A5 conformance gate [4 s]"
     private static readonly Regex DotnetTestFailedLine = new(
-        @"^\s*Failed\s+([A-Za-z_][\w\.<>+`,]*?)(?:\s*\[[^\]]+\])?\s*$",
+        @"^\s*Failed\s+(?:(?<name>[^\s!:].*?)\s*\[[^\]]+\]|(?<name>[A-Za-z_][\w\.<>+`,]*?))\s*$",
         RegexOptions.Compiled);
 
     /// <summary>

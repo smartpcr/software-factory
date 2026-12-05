@@ -4579,6 +4579,7 @@ public sealed class StorySpawnOrchestrator
         // (SCR 95, PR ready to merge) sat for 8h+ because ws 2.4's
         // review-fix loop blocked the foreach on every tick.
         var fixNeeded = new List<(WorkstreamRow ws, string prId, List<PrCommentRow> activeComments)>();
+        var regateNeeded = new List<(WorkstreamRow ws, string prId)>();
 
         // 2026-05-26 — concurrent-dispatch guard. The impl DeliverableLoop runs
         // a workstream's generator in the BACKGROUND (it can't block the per-spawn
@@ -4920,25 +4921,24 @@ public sealed class StorySpawnOrchestrator
             // surfaces as "ORCHESTRATOR HALTED" and freezes the
             // remaining workstreams. Marking only THIS row stalled keeps
             // the spawn's other workstreams progressing.
-            var approveReviewer = this.allocation.ForTeam("Review").FirstOrDefault()?.Id ?? "rev-default";
-            try
+            // Review fixes committed since the branch last passed its gates
+            // must pass them again before the merge (2026-12-05: stage 4.6's
+            // fixes merged into opa-net main untested and failed 18 tests,
+            // stalling every later stage). The gates take minutes, so they
+            // run in pass 2 with the other slow work.
+            if (await NeedsPreMergeGateAsync(db, w.Id, ct))
             {
-                await this.ApproveAndMergeAsync(control, db, prId, w.Branch, approveReviewer, repo, baseBranch, ct);
-                w.Status = "merging";
-                await db.SaveChangesAsync(ct);
-                changed = true;
+                regateNeeded.Add((w, prId));
+                continue;
             }
-            catch (EmptyPrMergeRefusedException emptyEx)
-            {
-                await this.StallForEmptyMergeAsync(db, hub, spawn, w, emptyEx, ct);
-                changed = true;
-            }
-            catch (Exception mergeEx) when (mergeEx is not OperationCanceledException)
-            {
-                await this.TryResolveConflictsAndRetryMergeAsync(
-                    control, db, hub, spawn, w, prId, approveReviewer, repo, baseBranch, mergeEx, ct);
-                changed = true;
-            }
+
+            changed |= await this.TryMergeReviewedAsync(control, db, hub, spawn, w, prId, repo, baseBranch, ct);
+        }
+
+        // ── Pass 2a: pre-merge gates for branches review fixes changed ───
+        foreach (var (gw, gPrId) in regateNeeded)
+        {
+            changed |= await this.RunPreMergeGateAsync(control, db, hub, spawn, gw, gPrId, repo, baseBranch, ct);
         }
 
         // ── Pass 2: review-fix agent invocations (deferred) ──────────────
@@ -4951,6 +4951,142 @@ public sealed class StorySpawnOrchestrator
         }
 
         return changed;
+    }
+
+    /// <summary>Transcript kind: a review fix was committed to the branch.</summary>
+    internal const string ReviewFixCommittedKind = "task.review-fix.committed";
+
+    /// <summary>Transcript kind: the branch passed its gates before merge.</summary>
+    internal const string PreMergeGatePassedKind = "task.pre-merge-gate.passed";
+
+    /// <summary>Transcript kind: the branch failed its gates before merge.</summary>
+    internal const string PreMergeGateFailedKind = "task.pre-merge-gate.failed";
+
+    /// <summary>
+    /// Pre-merge gate failures in a row, each sent back to the engineer as a
+    /// PR comment, after which the workstream stalls for the operator.
+    /// </summary>
+    internal const int MaxPreMergeGateFailures = 3;
+
+    /// <summary>
+    /// True when a review fix was committed after the branch last passed its
+    /// pre-merge gate (or it never ran one), so the branch must pass its
+    /// gates again before it merges. Ordered by row id, the order the events
+    /// were written.
+    /// </summary>
+    /// <param name="db">The product DB.</param>
+    /// <param name="wsId">The workstream.</param>
+    /// <param name="ct">Cancellation.</param>
+    /// <returns>Whether the merge must wait for a gate run.</returns>
+    internal static async Task<bool> NeedsPreMergeGateAsync(ProductDbContext db, string wsId, CancellationToken ct)
+    {
+        var lastFix = await db.TaskTranscriptEvents
+            .Where(e => e.WorkItemId == wsId && e.Kind == ReviewFixCommittedKind)
+            .MaxAsync(e => (long?)e.Id, ct);
+        if (lastFix is null) return false;
+        var lastPass = await db.TaskTranscriptEvents
+            .Where(e => e.WorkItemId == wsId && e.Kind == PreMergeGatePassedKind)
+            .MaxAsync(e => (long?)e.Id, ct);
+        return lastPass is null || lastPass < lastFix;
+    }
+
+    /// <summary>
+    /// Runs the branch's gates after review fixes. A pass merges the PR. A
+    /// failure posts the failing gate and its output on the PR as a comment,
+    /// which the review-fix loop then works like any other; the
+    /// <see cref="MaxPreMergeGateFailures"/>th failure in a row stalls the
+    /// workstream instead. A run that owns the worktree, or a gate that
+    /// throws, leaves the PR unmerged for the next tick.
+    /// </summary>
+    private async Task<bool> RunPreMergeGateAsync(
+        ControlDbContext control, ProductDbContext db, IHubContext<ForgeHub>? hub,
+        StorySpawnRow spawn, WorkstreamRow w, string prId, RepoRow? repo, string baseBranch, CancellationToken ct)
+    {
+        PreMergeGateResult result;
+        try
+        {
+            result = await this.strategy.RunPreMergeGatesAsync(spawn, w, ct);
+        }
+        catch (WorkstreamInFlightException)
+        {
+            return false;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            this.logger?.LogWarning(ex,
+                "RunPreMergeGateAsync: gates threw for ws {WsId} PR {PrId}; the PR stays unmerged and the next tick retries.",
+                w.Id, prId);
+            return false;
+        }
+
+        if (result.Passed)
+        {
+            await this.EmitSpawnEventAsync(w.Id, PreMergeGatePassedKind, new { wsId = w.Id, prId }, ct);
+            return await this.TryMergeReviewedAsync(control, db, hub, spawn, w, prId, repo, baseBranch, ct);
+        }
+
+        var lastPass = await db.TaskTranscriptEvents
+            .Where(e => e.WorkItemId == w.Id && e.Kind == PreMergeGatePassedKind)
+            .MaxAsync(e => (long?)e.Id, ct) ?? 0L;
+        var failures = 1 + await db.TaskTranscriptEvents
+            .CountAsync(e => e.WorkItemId == w.Id && e.Kind == PreMergeGateFailedKind && e.Id > lastPass, ct);
+        await this.EmitSpawnEventAsync(w.Id, PreMergeGateFailedKind, new
+        {
+            wsId = w.Id,
+            prId,
+            gateStage = result.Stage,
+            command = result.Command,
+            failures,
+            max = MaxPreMergeGateFailures,
+        }, ct);
+
+        if (failures >= MaxPreMergeGateFailures)
+        {
+            w.Status = WorkstreamStatuses.Stalled;
+            w.StallReason =
+                $"The {result.Stage} gate (`{result.Command}`) failed {failures} times in a row after review fixes, "
+                + $"so PR {prId} was not merged. Fix the branch and Retry, or Restart the workstream.";
+            await db.SaveChangesAsync(ct);
+            await EmitChange(hub, "ws-stalled", spawn, ct);
+            return true;
+        }
+
+        var summary = result.Summary ?? string.Empty;
+        if (summary.Length > 4000) summary = summary[..4000] + "\n…(truncated; the full log is on the workstream's Build tab)";
+        var reviewer = this.allocation.ForTeam("Review").FirstOrDefault()?.Id ?? "rev-default";
+        await this.provider.PostPrCommentAsync(prId, string.Empty, 0,
+            $"The {result.Stage} gate fails on this branch after the review fixes, so it can't merge yet "
+            + $"(attempt {failures} of {MaxPreMergeGateFailures}). Make `{result.Command}` pass.\n\n```\n{summary}\n```",
+            reviewer, ct);
+        return true;
+    }
+
+    /// <summary>
+    /// Approves and merges a reviewed PR; a refused or failed merge stalls
+    /// only this workstream (see the Step 1 merge for why).
+    /// </summary>
+    private async Task<bool> TryMergeReviewedAsync(
+        ControlDbContext control, ProductDbContext db, IHubContext<ForgeHub>? hub,
+        StorySpawnRow spawn, WorkstreamRow w, string prId, RepoRow? repo, string baseBranch, CancellationToken ct)
+    {
+        var approveReviewer = this.allocation.ForTeam("Review").FirstOrDefault()?.Id ?? "rev-default";
+        try
+        {
+            await this.ApproveAndMergeAsync(control, db, prId, w.Branch, approveReviewer, repo, baseBranch, ct);
+            w.Status = "merging";
+            await db.SaveChangesAsync(ct);
+        }
+        catch (EmptyPrMergeRefusedException emptyEx)
+        {
+            await this.StallForEmptyMergeAsync(db, hub, spawn, w, emptyEx, ct);
+        }
+        catch (Exception mergeEx) when (mergeEx is not OperationCanceledException)
+        {
+            await this.TryResolveConflictsAndRetryMergeAsync(
+                control, db, hub, spawn, w, prId, approveReviewer, repo, baseBranch, mergeEx, ct);
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -5114,9 +5250,22 @@ public sealed class StorySpawnOrchestrator
                     var slugControl = slugScope.ServiceProvider.GetRequiredService<ControlDbContext>();
                     var slugDb = slugScope.ServiceProvider.GetRequiredService<ProductDbContext>();
                     var wsSlug = await WorkstreamWorktreeSlug.ComputeAsync(w, slugControl, slugDb, ct);
-                    await this.git.CommitFilesAsync(repo, w.Branch, wsSlug,
-                        new Dictionary<string, string>(StringComparer.Ordinal) { [fix.FilePath!] = fix.NewContent! },
+                    var files = fix.ChangedFiles;
+                    var sha = await this.git.CommitFilesAsync(repo, w.Branch, wsSlug,
+                        new Dictionary<string, string>(files, StringComparer.Ordinal),
                         $"fix({w.Id}): address review comment", ct);
+
+                    // Marks the branch as changed since its last gate: the
+                    // merge waits for RunPreMergeGateAsync to pass on it
+                    // (NeedsPreMergeGateAsync). Never evicted.
+                    await this.EmitSpawnEventAsync(w.Id, ReviewFixCommittedKind, new
+                    {
+                        wsId = w.Id,
+                        prId,
+                        commentId = oc.Id,
+                        sha,
+                        files = files.Keys.ToList(),
+                    }, ct);
                 }
                 // Path A & B — always post the reply so the reviewer
                 // (and operator) sees an explicit response.

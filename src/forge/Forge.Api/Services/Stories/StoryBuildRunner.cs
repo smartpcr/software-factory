@@ -92,6 +92,51 @@ public static class StoryBuildRunner
     /// </summary>
     private const int GoFailCaptureLimit = 120;
 
+    /// <summary>
+    /// Lines of <c>dotnet test</c> failure output kept as they stream: each
+    /// <c>  Failed &lt;test&gt; [time]</c> line and the error lines under it.
+    /// A suite that reports skips writes them after its failures, so the
+    /// tail ring held only skips and the gate said "no parsed error lines"
+    /// (harness:PORT-OPA-TO-.NET stage 5.1, 2026-12-05: 18 failing tests
+    /// under 1,100 skipped conformance cases).
+    /// </summary>
+    private const int DotnetFailCaptureLimit = 200;
+
+    /// <summary>Lines kept under each failed test (its message and stack top).</summary>
+    private const int DotnetFailDetailLines = 6;
+
+    // A per-test result line: "  Failed Name [12 ms]", "  Passed …", "  Skipped …".
+    private static readonly Regex DotnetResultLineRegex = new(
+        @"^\s+(Failed|Passed|Skipped)\s+\S",
+        RegexOptions.Compiled);
+
+    /// <summary>
+    /// Decides whether a streamed <c>dotnet test</c> line belongs to a failed
+    /// test's report: the <c>Failed</c> result line opens one, and up to
+    /// <see cref="DotnetFailDetailLines"/> lines after it are kept until the
+    /// next result line. <paramref name="detailLeft"/> threads the count
+    /// through one stream.
+    /// </summary>
+    internal static bool ShouldCaptureDotnetFailLine(string line, ref int detailLeft)
+    {
+        var result = DotnetResultLineRegex.Match(line);
+        if (result.Success)
+        {
+            var failed = result.Groups[1].Value == "Failed";
+            detailLeft = failed ? DotnetFailDetailLines : 0;
+            return failed;
+        }
+
+        if (detailLeft <= 0 || string.IsNullOrWhiteSpace(line)) return false;
+        detailLeft--;
+        return true;
+    }
+
+    /// <summary>True for a <c>dotnet test</c> or <c>dotnet vstest</c> command.</summary>
+    internal static bool IsDotnetTestCommand(string? command) =>
+        command is not null
+        && Regex.IsMatch(command, @"\bdotnet(\.exe)?""?\s+(test|vstest)\b", RegexOptions.IgnoreCase);
+
     // Go failure capture is verdict-aware. A `file.go:NN:` (or `file.go:NN:CC:`)
     // detail line is byte-identical whether it belongs to a real `--- FAIL`
     // assertion, a `# pkg` build error, OR a `t.Log` / `t.Skip` message under a
@@ -518,6 +563,9 @@ public static class StoryBuildRunner
         // output can never be misclassified as Go failures.
         var isGoCmd = GoWorkspaceGate.IsGoCommand(buildCommand);
         var goFailLines = isGoCmd ? new List<string>(GoFailCaptureLimit) : null;
+        var dotnetFailLines = !isGoCmd && IsDotnetTestCommand(buildCommand)
+            ? new List<string>(DotnetFailCaptureLimit)
+            : null;
         var lockObj = new object();
 
         async Task PumpAsync(StreamReader reader)
@@ -526,6 +574,7 @@ public static class StoryBuildRunner
             // each pump so stdout (test verdicts) and stderr (build errors)
             // track their own `--- FAIL`/`# pkg` context without interleaving.
             var goInFailContext = false;
+            var dotnetDetailLeft = 0;
             string? line;
             while ((line = await reader.ReadLineAsync(effectiveCt).ConfigureAwait(false)) is not null)
             {
@@ -545,6 +594,12 @@ public static class StoryBuildRunner
                         && goFailLines.Count < GoFailCaptureLimit)
                     {
                         goFailLines.Add(line.TrimEnd());
+                    }
+                    if (dotnetFailLines is not null
+                        && ShouldCaptureDotnetFailLine(line, ref dotnetDetailLeft)
+                        && dotnetFailLines.Count < DotnetFailCaptureLimit)
+                    {
+                        dotnetFailLines.Add(line.TrimEnd());
                     }
                     tail.Append(line);
                     if (logWriter is not null)
@@ -658,6 +713,15 @@ public static class StoryBuildRunner
                 }
                 summary = "(go test/build failures captured from stream)\n" + goBlock;
             }
+            else if (dotnetFailLines is { Count: > 0 })
+            {
+                var dotnetBlock = string.Join("\n", dotnetFailLines);
+                if (dotnetBlock.Length > ErrorSummaryMaxChars)
+                {
+                    dotnetBlock = dotnetBlock[..ErrorSummaryMaxChars] + "…(truncated; full log at the chip link)";
+                }
+                summary = "(dotnet test failures captured from stream)\n" + dotnetBlock;
+            }
             else
             {
                 summary = "(no parsed error lines; raw output tail below)\n" + tail.Snapshot().Trim();
@@ -718,6 +782,10 @@ public static class StoryBuildRunner
                 if (goFailLines is { Count: > 0 })
                 {
                     trxFailures.AddRange(GateLogPaths.ParseGoTestFailuresFromText(string.Join("\n", goFailLines)));
+                }
+                if (trxFailures.Count == 0 && dotnetFailLines is { Count: > 0 })
+                {
+                    trxFailures.AddRange(GateLogPaths.ParseDotnetTestFailuresFromText(string.Join("\n", dotnetFailLines)));
                 }
                 if (trxFailures.Count == 0)
                 {

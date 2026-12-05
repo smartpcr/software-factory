@@ -107,6 +107,17 @@ public interface IStoryArtifactStrategy
         StorySpawnRow spawn, WorkstreamRow workstream, ReviewCommentContext comment, CancellationToken ct = default);
 
     /// <summary>
+    /// Runs the workstream's gates (build, quality, test) on its worktree as
+    /// it stands now, before its PR merges. The orchestrator calls this when
+    /// review fixes were committed after the last gate the branch passed, so
+    /// a fix can't merge untested. The default passes, for strategies with
+    /// no gates.
+    /// </summary>
+    Task<PreMergeGateResult> RunPreMergeGatesAsync(
+        StorySpawnRow spawn, WorkstreamRow workstream, CancellationToken ct = default) =>
+        Task.FromResult(PreMergeGateResult.Pass);
+
+    /// <summary>
     /// docs/forge/e2e.md Stage 4.1 — produce every artifact a per-stage
     /// qa-e2e workstream owns: one Gherkin <c>.feature</c> file plus its
     /// matching step-definition source AND (for <c>compose</c> / <c>lab-*</c>
@@ -325,9 +336,44 @@ public sealed record ReviewCommentContext(string FilePath, int Line, string Body
 /// </summary>
 public sealed record ReviewFix(string? FilePath, string? NewContent, string ReplyBody)
 {
+    /// <summary>
+    /// Every file the fix changed, by repo-relative path, when the fix
+    /// touched more than the commented file (a test, a doc, another
+    /// source file). Null means the fix is <see cref="FilePath"/> alone.
+    /// (harness:PORT-OPA-TO-.NET stage 4.6, 2026-12-05: a fix to
+    /// <c>exclusions.json</c> also changed the evaluator and a test, only
+    /// the commented file was committed, and main merged with 17 failing
+    /// conformance cases.)
+    /// </summary>
+    public IReadOnlyDictionary<string, string>? Files { get; init; }
+
     /// <summary>True when no code change is committed — the response is
     /// the <see cref="ReplyBody"/> alone.</summary>
-    public bool IsReplyOnly => string.IsNullOrEmpty(FilePath) || NewContent is null;
+    public bool IsReplyOnly => this.ChangedFiles.Count == 0;
+
+    /// <summary>The files to commit: <see cref="Files"/> when set, else the
+    /// commented file alone, else none.</summary>
+    public IReadOnlyDictionary<string, string> ChangedFiles =>
+        this.Files is { Count: > 0 }
+            ? this.Files
+            : string.IsNullOrEmpty(this.FilePath) || this.NewContent is null
+                ? new Dictionary<string, string>(StringComparer.Ordinal)
+                : new Dictionary<string, string>(StringComparer.Ordinal) { [this.FilePath] = this.NewContent };
+}
+
+/// <summary>
+/// What <see cref="IStoryArtifactStrategy.RunPreMergeGatesAsync"/> found:
+/// whether the branch may merge, and when it may not, the failing gate, its
+/// command and the failure (which tests, which errors).
+/// </summary>
+/// <param name="Passed">True when every gate passed or was skipped.</param>
+/// <param name="Stage">The failing gate: build, quality or test.</param>
+/// <param name="Command">The command that failed.</param>
+/// <param name="Summary">The failure summary.</param>
+public sealed record PreMergeGateResult(bool Passed, string? Stage = null, string? Command = null, string? Summary = null)
+{
+    /// <summary>Every gate passed or was skipped.</summary>
+    public static readonly PreMergeGateResult Pass = new(true);
 }
 
 /// <summary>
