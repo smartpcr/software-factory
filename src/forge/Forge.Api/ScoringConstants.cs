@@ -292,6 +292,21 @@ public static class ScoringConstants
     /// </summary>
     public const int GeneratorTimeoutStallThreshold = 2;
 
+    /// <summary>
+    /// Consecutive generator turns the provider's content filter blocked
+    /// (<c>generator-content-filtered</c>) before the loop stops retrying and
+    /// stalls the work item. Each blocked turn already drops the generator's
+    /// session, so the next turn starts without the history that tripped the
+    /// filter; blocks that persist across that many fresh sessions mean the
+    /// stage's own prompt or files trip it, which another retry cannot fix.
+    /// <para>harness:DSH-M4 stage 7.2-e2e (2026-12-04): its owner-takeover
+    /// scripts filled one resumed session; 11 of 15 turns came back as "The
+    /// model returned no content because the response was blocked by content
+    /// filtering.", each graded against the unchanged worktree, until the loop
+    /// stopped at iteration 20 with stalled-no-convergence.</para>
+    /// </summary>
+    public const int ContentFilterStallThreshold = 3;
+
     // ── Phase 90 — flat-score-plateau sloppy trigger ────────────────────
 
     /// <summary>

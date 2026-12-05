@@ -310,4 +310,18 @@ public sealed class AgentMemoryStore
             .Where(m => m.WorkItemId == workItemId)
             .ExecuteDeleteAsync(ct);
     }
+
+    /// <summary>
+    /// Deletes the memory row of one agent in one role on a work item, so its
+    /// next turn starts a fresh session instead of resuming this one (used when
+    /// the provider's content filter blocked a turn: the resumed history is
+    /// what tripped it). Idempotent; returns the rows deleted.
+    /// </summary>
+    public async Task<int> DeleteAsync(string workItemId, string agentId, string role, CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(workItemId) || string.IsNullOrEmpty(agentId) || string.IsNullOrEmpty(role)) return 0;
+        return await this.db.AgentMemory
+            .Where(m => m.WorkItemId == workItemId && m.AgentId == agentId && m.Role == role)
+            .ExecuteDeleteAsync(ct);
+    }
 }

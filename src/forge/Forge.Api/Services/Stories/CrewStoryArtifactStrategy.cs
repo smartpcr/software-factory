@@ -8618,6 +8618,52 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 }, agentId: genAgentId, crewId: crew.Id, ct: iterCt);
             }
 
+            // The provider's content filter blocked the response: the turn
+            // ended with "The model returned no content because the response
+            // was blocked by content filtering." in place of the rest of its
+            // output. Grading it scores an unchanged worktree and burns an
+            // iteration, and resuming the same session sends the history that
+            // tripped the filter again (harness:DSH-M4 stage 7.2-e2e,
+            // 2026-12-04: 11 of 15 turns blocked in one resumed session, until
+            // the loop stopped with stalled-no-convergence). Fail the turn
+            // instead, so the evaluator is skipped, and drop the generator's
+            // session so the next turn starts without that history.
+            if (string.IsNullOrEmpty(failureReason) && IsContentFilteredOutput(output.ToString()))
+            {
+                failureReason = ContentFilteredReason;
+                var droppedRows = 0;
+                try
+                {
+                    using var memScope = this.scopeFactory.CreateScope();
+                    droppedRows = await memScope.ServiceProvider.GetRequiredService<AgentMemoryStore>()
+                        .DeleteAsync(workItemId, genAgentId, AgentMemoryRoles.Generator, iterCt);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    this.logger?.LogWarning(ex,
+                        "Content-filter block: could not drop the generator memory of {WorkItem}/{Agent}; the next turn may resume the blocked session.",
+                        workItemId, genAgentId);
+                }
+
+                try
+                {
+                    await this.copilotPool.DisposeForWorkItemForceAsync(workItemId, CancellationToken.None);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    this.logger?.LogWarning(ex,
+                        "Content-filter block: could not dispose the pooled sessions of {WorkItem}.", workItemId);
+                }
+
+                await this.taskChannel.EmitAsync(workItemId, "task.generator.content-filtered", new
+                {
+                    iter,
+                    invocationId = invocation.InvocationId,
+                    memoryRowsDropped = droppedRows,
+                    note = "The provider's content filter blocked the generator's response, so Forge failed the turn without grading it and dropped the generator's session; the next turn starts a fresh one.",
+                }, agentId: genAgentId, crewId: crew.Id, ct: iterCt);
+            }
+
             // A turn the hard wall-clock budget cut off while it was still
             // changing the worktree is graded, not failed. Failing it scored a
             // productive turn 0, skipped the evaluator, and after
@@ -10462,6 +10508,27 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         + "and is grading the work so far. In the next iteration, continue from the current worktree and keep each "
         + "iteration's work smaller: finish and verify one change before starting the next, and run long suites in "
         + "the background, reading their logs instead of waiting for them inside the iteration.";
+
+    /// <summary>
+    /// The phrase the Copilot backend streams as the turn's content when the
+    /// provider's content filter blocked the response.
+    /// </summary>
+    internal const string ContentFilteredMarker = "blocked by content filtering";
+
+    /// <summary>
+    /// Failure reason of a generator turn the content filter blocked; it
+    /// classifies as <see cref="GeneratorFailureKinds.ContentFiltered"/>.
+    /// </summary>
+    internal const string ContentFilteredReason =
+        "Copilot response blocked by the provider's content filter: the model returned no content";
+
+    /// <summary>
+    /// Whether a generator turn's output shows the provider's content filter
+    /// blocked it, alone or after the text the turn produced before the block.
+    /// </summary>
+    internal static bool IsContentFilteredOutput(string? output) =>
+        !string.IsNullOrEmpty(output)
+        && output.Contains(ContentFilteredMarker, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Whether <paramref name="failureReason"/> is the generator's hard wall-clock timeout.</summary>
     internal static bool IsTimeoutFailure(string? failureReason) =>

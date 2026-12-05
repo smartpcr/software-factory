@@ -341,6 +341,15 @@ public static class GeneratorFailureKinds
     public const string ModelUnavailable = "generator-model-unavailable";
 
     /// <summary>
+    /// 2026-12-04 — the provider's content filter blocked the generator's
+    /// response; the turn ended with no content. Transient: the strategy drops
+    /// the generator's session on such a turn, so the next turn starts without
+    /// the history that tripped the filter. Repeated blocks stall the loop at
+    /// <see cref="ScoringConstants.ContentFilterStallThreshold"/>.
+    /// </summary>
+    public const string ContentFiltered = "generator-content-filtered";
+
+    /// <summary>
     /// Classify a free-form Failed-event error message into one of the
     /// kinds above. Pattern-matching is conservative: we look for the
     /// exact phrases the dispatcher emits (see
@@ -369,6 +378,10 @@ public static class GeneratorFailureKinds
         if (error.Contains("AUTHENTICATION_FAILED", StringComparison.OrdinalIgnoreCase))
         {
             return AuthFailed;
+        }
+        if (error.Contains("content filter", StringComparison.OrdinalIgnoreCase))
+        {
+            return ContentFiltered;
         }
         // Copilot SDK / CrewQueueWorker max-turn loop emits
         // "Max turns ({n}) reached" verbatim (CrewQueueWorker.cs ~1450,
@@ -1161,7 +1174,8 @@ public sealed class DeliverableLoop : IDeliverableLoop
 
                 // Transient failures auto-retry; non-transient stall.
                 var isTransient = failKind is GeneratorFailureKinds.Timeout
-                    or GeneratorFailureKinds.Inactive;
+                    or GeneratorFailureKinds.Inactive
+                    or GeneratorFailureKinds.ContentFiltered;
 
                 // A timeout repeated turn after turn is not transient: the
                 // turn's own work does not fit the budget, and every retry
@@ -1170,7 +1184,15 @@ public sealed class DeliverableLoop : IDeliverableLoop
                     ? 1 + await CountTrailingTimeoutsAsync(this.db, request.WorkItemId, workItemRow?.PairAttemptCount ?? 1, ct)
                     : 0;
                 var repeatedTimeout = consecutiveTimeouts >= ScoringConstants.GeneratorTimeoutStallThreshold;
-                if (repeatedTimeout)
+
+                // Nor is a content-filter block that persists across fresh
+                // sessions: each blocked turn drops the generator's session,
+                // so repeated blocks come from the stage's own prompt or files.
+                var consecutiveBlocks = failKind == GeneratorFailureKinds.ContentFiltered
+                    ? 1 + await CountTrailingTimeoutsAsync(this.db, request.WorkItemId, workItemRow?.PairAttemptCount ?? 1, ct, GeneratorFailureKinds.ContentFiltered)
+                    : 0;
+                var repeatedBlock = consecutiveBlocks >= ScoringConstants.ContentFilterStallThreshold;
+                if (repeatedTimeout || repeatedBlock)
                 {
                     isTransient = false;
                 }
@@ -1178,7 +1200,9 @@ public sealed class DeliverableLoop : IDeliverableLoop
                 var failVerdict = isTransient ? "iterate" : "stalled";
                 var failReason = repeatedTimeout
                     ? $"{consecutiveTimeouts} generator turns in a row exceeded the wall-clock budget (latest: {gen.FailureReason})"
-                    : gen.FailureReason;
+                    : repeatedBlock
+                        ? $"{consecutiveBlocks} generator turns in a row were blocked by the provider's content filter, each in a fresh session (latest: {gen.FailureReason})"
+                        : gen.FailureReason;
 
                 var failNote = $"GENERATOR FAILED ({failKind}): {failReason}\n\n"
                     + "The evaluator was skipped to avoid burning tokens against a "
@@ -1192,6 +1216,12 @@ public sealed class DeliverableLoop : IDeliverableLoop
                                 + "Check the transcript for what the turn spent its time on (long build "
                                 + "or test runs, waits on background commands), narrow that work with a "
                                 + "pin, raise WorkItem.Points or split the stage, then Restart.",
+                            GeneratorFailureKinds.ContentFiltered =>
+                                "Stalled instead of retrying: the provider's content filter blocks this "
+                                + "stage's work even from a fresh session, so the trigger is in the prompt, "
+                                + "the plan or the files the turn reads. Reword the stage's plan or pins, or "
+                                + "point crew.Model / agent.GeneratorModel at a model whose filter allows "
+                                + "the work, then Retry.",
                             GeneratorFailureKinds.ModelUnavailable =>
                                 "The crew/agent is pinned to a model the Copilot backend will not serve "
                                 + "(retired or not in the live catalog). Repoint crew.Model / "
@@ -2166,25 +2196,27 @@ public sealed class DeliverableLoop : IDeliverableLoop
     /// <param name="workItemId">Work item (workstream) id.</param>
     /// <param name="pairAttempt">Current pair attempt of the work item.</param>
     /// <param name="ct">Cancellation token.</param>
-    /// <returns>Number of trailing timeout rows, excluding the turn being recorded.</returns>
+    /// <param name="kind">Failure kind counted; <see cref="GeneratorFailureKinds.Timeout"/> by default.</param>
+    /// <returns>Number of trailing rows of that kind, excluding the turn being recorded.</returns>
     internal static async Task<int> CountTrailingTimeoutsAsync(
         ProductDbContext db,
         string workItemId,
         int pairAttempt,
-        CancellationToken ct)
+        CancellationToken ct,
+        string kind = GeneratorFailureKinds.Timeout)
     {
         var recent = await db.Deliverables.AsNoTracking()
             .Where(d => d.WorkItemId == workItemId)
             .OrderByDescending(d => d.Iter)
             .ThenByDescending(d => d.Id)
             .Select(d => new { d.FailureKind, d.Verdict, d.PairAttempt })
-            .Take(ScoringConstants.GeneratorTimeoutStallThreshold + 8)
+            .Take(Math.Max(ScoringConstants.GeneratorTimeoutStallThreshold, ScoringConstants.ContentFilterStallThreshold) + 8)
             .ToListAsync(ct);
 
         var count = 0;
         foreach (var d in recent)
         {
-            if (d.FailureKind != GeneratorFailureKinds.Timeout
+            if (d.FailureKind != kind
                 || d.Verdict == "stalled"
                 || (d.PairAttempt ?? 1) != pairAttempt)
             {
