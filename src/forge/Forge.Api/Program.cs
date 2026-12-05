@@ -66,8 +66,21 @@ if (Array.Exists(args, a => string.Equals(a, Forge.Api.Agents.ElevatedCommandBro
 if (Array.Exists(args, a => string.Equals(a, Forge.Api.Agents.ElevatedCommandBroker.ModeArg, StringComparison.Ordinal)))
 {
     using var brokerCts = new CancellationTokenSource();
-    Console.CancelKeyPress += (_, e) => { e.Cancel = true; brokerCts.Cancel(); };
-    AppDomain.CurrentDomain.ProcessExit += (_, _) => brokerCts.Cancel();
+
+    // The runtime raises ProcessExit AFTER Main returns, by which point the
+    // `using` above has disposed brokerCts. Cancelling a disposed source throws
+    // ObjectDisposedException, which crashed every broker exit (WER CLR20r3).
+    // Detach the handlers before disposal and tolerate a late cancel.
+    void CancelBroker()
+    {
+        try { brokerCts.Cancel(); }
+        catch (ObjectDisposedException) { /* broker already shut down */ }
+    }
+
+    ConsoleCancelEventHandler onCancelKey = (_, e) => { e.Cancel = true; CancelBroker(); };
+    EventHandler onProcessExit = (_, _) => CancelBroker();
+    Console.CancelKeyPress += onCancelKey;
+    AppDomain.CurrentDomain.ProcessExit += onProcessExit;
 
     // --watch-pid <pid>: exit when the (non-elevated) Forge.Api web host this
     // broker serves exits. That way a plain non-elevated `-Stop` (which kills
@@ -85,11 +98,20 @@ if (Array.Exists(args, a => string.Equals(a, Forge.Api.Agents.ElevatedCommandBro
                 await host.WaitForExitAsync(brokerCts.Token);
             }
             catch { /* host already gone / bad pid */ }
-            brokerCts.Cancel();
+            CancelBroker();
         });
     }
 
-    await Forge.Api.Agents.ElevatedCommandBroker.RunServerAsync(brokerCts.Token);
+    try
+    {
+        await Forge.Api.Agents.ElevatedCommandBroker.RunServerAsync(brokerCts.Token);
+    }
+    finally
+    {
+        Console.CancelKeyPress -= onCancelKey;
+        AppDomain.CurrentDomain.ProcessExit -= onProcessExit;
+    }
+
     return;
 }
 
