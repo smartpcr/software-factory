@@ -7,7 +7,7 @@ import { Fragment, useEffect, useMemo, useState } from 'react';
 import { forgeApi } from '@/api/forgeApi';
 import type { TaskTranscriptEvent } from '@/realtime/useTaskLiveStore';
 import { LogAttachmentChip } from '@/views/conversation/TranscriptLine';
-import { buildTrajectory, formatDuration, prettyJson, toolTally, type TrajRecord } from './trajectoryModel';
+import { buildTrajectory, formatDuration, prettyJson, toolFamily, toolTally, type TrajRecord } from './trajectoryModel';
 
 type Tab = 'summary' | 'input' | 'output' | 'thinking' | 'timing' | 'raw';
 
@@ -96,7 +96,7 @@ export function TrajectoryInspector(props: { record: TrajRecord; workItemId: str
   return (
     <section className="traj-inspector" aria-label={`Record #${record.index}`}>
       <div className="traj-inspector__head">
-        <span className={`traj-kind traj-kind--${record.kind}`}>{KIND_LABEL[record.kind]}</span>
+        <span className={`traj-kind traj-kind--${record.kind}${record.kind === 'tool' ? ` traj-tool--${toolFamily(record.toolName)}` : ''}`}>{KIND_LABEL[record.kind]}</span>
         <span className="traj-inspector__title">#{record.index} {record.title}</span>
         {record.status && <span className={`traj-status traj-status--${record.status}`}>{record.status}</span>}
         <span className="traj-inspector__dur">{formatDuration(record.durationMs)}</span>

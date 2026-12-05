@@ -9,16 +9,32 @@
   --traj-surface-2: var(--sc-surface-2, var(--bg-sunken));
   --traj-border: var(--sc-border-2, var(--border-strong));
   --traj-accent: var(--sc-amber, var(--accent));
-  --k-assistant: var(--sc-cyan, #5eead4);
-  --k-think: var(--sc-magenta, #c89bff);
-  --k-tool: var(--sc-amber, var(--warning));
-  --k-prompt: var(--sc-blue, var(--info));
-  --k-context: var(--sc-magenta, #c89bff);
-  --k-gate: var(--sc-green, var(--success));
-  --k-verdict: var(--sc-orange, var(--accent));
-  --k-event: var(--sc-border-2, var(--border-strong));
-  --k-worktree: var(--sc-blue-d, var(--info));
-  --k-error: var(--sc-red, var(--danger));
+  /* Timeline palette (dataviz reference ramps, validated with
+     validate_palette.js against these lanes' surfaces). Any two tool marks
+     can sit side by side, so the tool families use the three hues that pass
+     every pair in both themes (orange, aqua, violet) and fold the rest into
+     a neutral. The model's two hues live in their own thin row, and status
+     green/red are reserved for gates and failures. Dark steps here; the
+     light steps are below. */
+  --c-reply: #3987e5;
+  --c-think: #d55181;
+  --c-shell: #d95926;
+  --c-read: #199e70;
+  --c-edit: #9085e9;
+  --c-other: #898781;
+  --c-tick: #898781;
+  --c-good: #0ca30c;
+  --c-critical: #d03b3b;
+  --k-assistant: var(--c-reply);
+  --k-think: var(--c-think);
+  --k-tool: var(--c-shell);
+  --k-prompt: var(--c-tick);
+  --k-context: var(--c-tick);
+  --k-gate: var(--c-good);
+  --k-verdict: var(--traj-text);
+  --k-event: var(--c-tick);
+  --k-worktree: var(--c-tick);
+  --k-error: var(--c-critical);
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -26,6 +42,13 @@
   color: var(--traj-text);
   font-family: var(--sc-font-mono, monospace);
   font-size: 12px;
+}
+:root[data-theme="light"] .traj {
+  --c-reply: #2a78d6;
+  --c-think: #e87ba4;
+  --c-shell: #eb6834;
+  --c-read: #1baf7a;
+  --c-edit: #6250d6;
 }
 
 /* ── toolbar ─────────────────────────────────────────────────────────── */
@@ -92,6 +115,42 @@
 }
 .traj-overview--empty { display: block; color: var(--traj-text); }
 .traj-overview__lane-label { display: flex; align-items: center; color: var(--traj-text); font-size: 11px; }
+.traj-overview__actions { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
+
+/* ── legend dialog (native modal: the browser centres it) ────────────── */
+.traj-legend {
+  /* Centred on both axes; stated outright because a global reset zeroes the
+     browser's own dialog margin and pinned it to the top-left corner. */
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  height: fit-content;
+  width: min(640px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  padding: 0;
+  color: var(--traj-text);
+  background: var(--traj-surface);
+  border: 1px solid var(--traj-border);
+  border-radius: 6px;
+  font-family: var(--sc-font-mono, monospace);
+  font-size: 12px;
+  user-select: text;
+}
+.traj-legend::backdrop { background: rgba(0, 0, 0, 0.55); }
+.traj-legend__body { padding: 14px 18px 16px; }
+.traj-legend__head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+.traj-legend h2 { margin: 0; font-size: 13px; letter-spacing: 0.1em; text-transform: uppercase; }
+.traj-legend h3 { margin: 12px 0 4px; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; }
+.traj-legend p { margin: 0 0 6px; line-height: 1.45; }
+.traj-legend dl { margin: 0; display: grid; gap: 4px; }
+.traj-legend__item { display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 10px; align-items: baseline; }
+.traj-legend dt { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; }
+.traj-legend dd { margin: 0; line-height: 1.45; }
+.traj-legend__swatch { flex: none; }
+@media (max-width: 560px) {
+  .traj-legend__item { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+}
 .traj-overview__plot { position: relative; min-width: 0; }
 .traj-overview__plot svg { display: block; width: 100%; cursor: crosshair; }
 .traj-overview__axis {
@@ -109,22 +168,46 @@
    loaded reads as one run of work (hover for its time split), not a gap. */
 .traj-run { fill: var(--traj-surface-2); stroke: var(--traj-border); stroke-width: 1; vector-effect: non-scaling-stroke; cursor: help; }
 .traj-bar { cursor: pointer; }
-rect.traj-bar--tool { fill: var(--k-tool); }
-rect.traj-bar--gate { fill: var(--k-gate); }
-rect.traj-bar--prompt { fill: var(--k-prompt); }
-rect.traj-bar--context { fill: var(--k-context); }
-rect.traj-bar--verdict { fill: var(--k-verdict); }
-rect.traj-bar--event { fill: var(--traj-text); opacity: 0.35; }
-rect.traj-bar--worktree { fill: var(--k-worktree); }
-rect.traj-bar.is-error { fill: var(--k-error); }
-.traj-seg--wait { fill: var(--k-assistant); opacity: 0.25; }
-.traj-seg--think { fill: var(--k-think); }
-.traj-seg--reply { fill: var(--k-assistant); }
+/* Tool calls by family; the same classes tint the ledger's TOOL tags. */
+rect.traj-bar--tool { fill: var(--c-other); }
+rect.traj-bar--tool.traj-tool--shell { fill: var(--c-shell); }
+rect.traj-bar--tool.traj-tool--read { fill: var(--c-read); }
+rect.traj-bar--tool.traj-tool--edit { fill: var(--c-edit); }
+rect.traj-bar--tool.traj-tool--other { fill: var(--c-other); }
+.traj-kind.traj-tool--shell { border-left-color: var(--c-shell); }
+.traj-kind.traj-tool--read { border-left-color: var(--c-read); }
+.traj-kind.traj-tool--edit { border-left-color: var(--c-edit); }
+.traj-kind.traj-tool--other { border-left-color: var(--c-other); }
+/* A failed call keeps its family colour: status red sits too close to
+   shell orange to carry the failure by hue, so it is an outline instead. */
+rect.traj-bar--tool.is-error { stroke: var(--c-critical); stroke-width: 2.5; vector-effect: non-scaling-stroke; }
+/* Gates are status: green passed, red failed, neutral skipped or running. */
+rect.traj-bar--gate { fill: var(--c-tick); }
+rect.traj-bar--gate.is-ok { fill: var(--c-good); }
+rect.traj-bar--gate.is-error { fill: var(--c-critical); }
+rect.traj-bar--gate.is-running { fill: none; stroke: var(--c-good); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+rect.traj-bar--verdict { fill: var(--traj-text); }
+rect.traj-bar--prompt,
+rect.traj-bar--context,
+rect.traj-bar--event,
+rect.traj-bar--worktree { fill: var(--c-tick); }
+rect.traj-bar--event.is-error { fill: var(--c-critical); }
+/* The model's own time, in the lane's thin top row. */
+.traj-seg--wait { fill: none; stroke: var(--c-reply); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.traj-seg--think { fill: var(--c-think); }
+.traj-seg--reply { fill: var(--c-reply); }
 /* The model writing a batch of tool calls' arguments: no output streams, so
-   it is hatched in the tool colour rather than left as an empty gap. */
-.traj-seg--writing { fill: url(#traj-writing-hatch); stroke: var(--k-tool); stroke-width: 1; vector-effect: non-scaling-stroke; }
+   it is hatched in the calls' family colour rather than left as an empty gap. */
+.traj-seg--writing { stroke-width: 1; vector-effect: non-scaling-stroke; }
+.traj-seg--writing-shell { fill: url(#traj-hatch-shell); stroke: var(--c-shell); }
+.traj-seg--writing-read { fill: url(#traj-hatch-read); stroke: var(--c-read); }
+.traj-seg--writing-edit { fill: url(#traj-hatch-edit); stroke: var(--c-edit); }
+.traj-seg--writing-other { fill: url(#traj-hatch-other); stroke: var(--c-other); }
 .traj-hatch-bg { fill: var(--traj-surface); }
-.traj-hatch-line { fill: var(--k-tool); opacity: 0.6; }
+.traj-hatch-line { fill: var(--c-other); }
+.traj-hatch-line.traj-tool--shell { fill: var(--c-shell); }
+.traj-hatch-line.traj-tool--read { fill: var(--c-read); }
+.traj-hatch-line.traj-tool--edit { fill: var(--c-edit); }
 .traj-bar.is-selected,
 .traj-bar.is-selected rect { stroke: var(--traj-text); stroke-width: 2; vector-effect: non-scaling-stroke; }
 /* The selected record's span across every lane, in the text colour so it

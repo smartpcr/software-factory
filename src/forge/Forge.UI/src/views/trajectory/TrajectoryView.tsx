@@ -8,7 +8,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { forgeApi } from '@/api/forgeApi';
 import type { TaskTranscriptEvent } from '@/realtime/useTaskLiveStore';
 import {
-  buildTrajectory, formatDuration, formatTokens, mergeEvents, recordMatches, recordOverlaps,
+  buildTrajectory, formatDuration, formatTokens, mergeEvents, recordMatches, recordOverlaps, toolFamily,
   type TrajGroup, type TrajKind, type TrajRecord, type TrajStep, type TrajTurn,
 } from './trajectoryModel';
 import { TrajectoryOverview, runTitle, type OverviewLane, type OverviewRun } from './TrajectoryOverview';
@@ -217,7 +217,7 @@ export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onL
         style={depth > 0 ? { paddingLeft: 8 + depth * 18 } : undefined}
       >
         <span className="traj-row__idx">#{r.index}</span>
-        <span className={`traj-kind traj-kind--${r.kind}`}>{depth > 0 ? 'SUBCALL' : KIND_TAG[r.kind]}</span>
+        <span className={`traj-kind traj-kind--${r.kind}${r.kind === 'tool' ? ` traj-tool--${toolFamily(r.toolName)}` : ''}`}>{depth > 0 ? 'SUBCALL' : KIND_TAG[r.kind]}</span>
         <span className="traj-row__text">
           <span className="traj-row__title">{r.title}</span>
           {r.preview && <span className="traj-row__preview">{r.preview}</span>}

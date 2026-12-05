@@ -262,6 +262,35 @@ interface OpenAnswer { record: TrajRecord; reasoning: string; reply: string; rep
 /** A shorter wait before a call is ordinary latency, not worth a bar of its own. */
 export const WRITING_MIN_MS = 2000;
 
+/**
+ * What a tool call does, for colour: running commands (builds, tests, git),
+ * reading or searching files, changing files, or anything else (subagents,
+ * web fetches, MCP tools). Three families plus "other" is as many hues as
+ * stay distinguishable when any two can sit side by side on the timeline.
+ */
+export type ToolFamily = 'shell' | 'read' | 'edit' | 'other';
+
+const SHELL_TOOL = /^(powershell|pwsh|bash|sh|zsh|cmd|shell|terminal|exec|execute|run|run_command|run_in_terminal|command)$|_(powershell|bash|shell|terminal)$|^(read|write|stop|list)_(powershell|bash|shell)$/;
+const READ_TOOL = /^(view|read|read_file|cat|glob|grep|rg|ripgrep|ls|list|list_dir|list_directory|find|find_files|search|search_code|search_files|codebase_search|semantic_search|show|open)$/;
+const EDIT_TOOL = /^(edit|create|write|write_file|create_file|str_replace|str_replace_editor|str_replace_based_edit_tool|apply_patch|patch|multi_edit|multiedit|insert|delete|delete_file|remove|rename|move|notebook_edit)$/;
+
+export function toolFamily(name: string | null | undefined): ToolFamily {
+  const n = (name ?? '').toLowerCase();
+  if (SHELL_TOOL.test(n)) return 'shell';
+  if (READ_TOOL.test(n)) return 'read';
+  if (EDIT_TOOL.test(n)) return 'edit';
+  return 'other';
+}
+
+/** The family most of a batch's calls belong to (the first call's on a tie). */
+export function batchFamily(tools: readonly string[]): ToolFamily {
+  const counts = new Map<ToolFamily, number>();
+  for (const t of tools) counts.set(toolFamily(t), (counts.get(toolFamily(t)) ?? 0) + 1);
+  let best: ToolFamily = toolFamily(tools[0]);
+  for (const [f, n] of counts) if (n > (counts.get(best) ?? 0)) best = f;
+  return best;
+}
+
 /** "create ×3, view" for a batch's tools. */
 export function toolTally(tools: readonly string[]): string {
   const counts = new Map<string, number>();

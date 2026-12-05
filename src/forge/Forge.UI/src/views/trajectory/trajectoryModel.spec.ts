@@ -4,7 +4,9 @@
 
 import { describe, expect, it } from 'vitest';
 import type { TaskTranscriptEvent } from '@/realtime/useTaskLiveStore';
-import { buildTrajectory, mergeEvents, normalizeKind, recordMatches, recordOverlaps, toolCallSummary, toolTally } from './trajectoryModel';
+import {
+  batchFamily, buildTrajectory, mergeEvents, normalizeKind, recordMatches, recordOverlaps, toolCallSummary, toolFamily, toolTally,
+} from './trajectoryModel';
 
 let id = 100;
 const T0 = Date.parse('2026-12-04T00:20:00Z');
@@ -276,6 +278,16 @@ describe('the time the model spends writing tool calls', () => {
     expect(mkdir.writingFrom).toBeUndefined();
     expect(retry.writingFrom! - T0).toBe(51000);
     expect(retry.writingBatch).toEqual({ calls: 1, tools: ['create'], to: T0 + 90000 });
+  });
+
+  it('colours a call by what it does: commands, reading, changing files, or anything else', () => {
+    // Every tool the 8.10-e2e run used, plus the common names of other runtimes.
+    expect(['powershell', 'bash', 'read_powershell', 'run_in_terminal'].map(toolFamily)).toEqual(['shell', 'shell', 'shell', 'shell']);
+    expect(['view', 'grep', 'glob', 'rg', 'read_file'].map(toolFamily)).toEqual(['read', 'read', 'read', 'read', 'read']);
+    expect(['edit', 'create', 'write', 'apply_patch', 'str_replace_editor'].map(toolFamily)).toEqual(['edit', 'edit', 'edit', 'edit', 'edit']);
+    expect(['task', 'web_fetch', 'mcp__github__get_pr', undefined].map(toolFamily)).toEqual(['other', 'other', 'other', 'other']);
+    expect(batchFamily(['view', 'create', 'create'])).toBe('edit');
+    expect(batchFamily(['view', 'create'])).toBe('read');
   });
 
   it('gives a nested call no span of its own', () => {

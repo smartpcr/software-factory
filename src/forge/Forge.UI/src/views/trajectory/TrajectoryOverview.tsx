@@ -6,7 +6,10 @@
 // to clear the focus, wheel to zoom around the pointer; Shift+wheel pans and
 // Fit shows the whole run again.
 import { useEffect, useRef, useState } from 'react';
-import { formatDuration, toolTally, type TrajGroup, type Trajectory, type TrajRecord } from './trajectoryModel';
+import { TrajectoryLegend } from './TrajectoryLegend';
+import {
+  batchFamily, formatDuration, toolFamily, toolTally, type ToolFamily, type TrajGroup, type Trajectory, type TrajRecord,
+} from './trajectoryModel';
 
 /** One agent run drawn as a band across its lane, under its records. */
 export interface OverviewRun { id: string; from: number; to: number; title: string }
@@ -53,8 +56,17 @@ interface Props {
 
 type Range = { from: number; to: number };
 
-const LANE_H = 18;
+// Each lane has two rows: a thin one for the model's own time (waiting,
+// reasoning, reply) above the main one for tool calls and Forge's steps.
+// Splitting them means a model colour never has to be told apart from a
+// tool colour by hue alone.
+const LANE_H = 22;
+const MODEL_Y = 2;
+const MODEL_H = 5;
+const MAIN_Y = 9;
+const MAIN_H = 11;
 const W = 1000;
+const FAMILIES: ToolFamily[] = ['shell', 'read', 'edit', 'other'];
 const MIN_BAR = 1.2;
 const MIN_SPAN = 1000;
 
@@ -102,6 +114,7 @@ export function TrajectoryOverview({ traj, lanes, focus, selectedId, onFocus, on
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [drag, setDrag] = useState<{ x0: number; x1: number; moved: boolean } | null>(null);
   const [view, setView] = useState<Range | null>(null);
+  const [legendOpen, setLegendOpen] = useState(false);
   const hasData = traj.startedAt !== null && traj.endedAt !== null && lanes.length > 0;
   const full: Range = hasData
     ? { from: traj.startedAt!, to: Math.max(traj.endedAt!, traj.startedAt! + MIN_SPAN) }
@@ -153,8 +166,9 @@ export function TrajectoryOverview({ traj, lanes, focus, selectedId, onFocus, on
   // The selected record's span, highlighted across every lane so it is easy to find.
   const sel: { mark: { from: number; to: number; lane: number } | null } = { mark: null };
   lanes.forEach((lane, li) => {
-    const y = li * LANE_H + 3;
-    const h = LANE_H - 6;
+    const y = li * LANE_H + MAIN_Y;
+    const h = MAIN_H;
+    const my = li * LANE_H + MODEL_Y;
     for (const run of lane.runs ?? []) {
       if (run.to < dom.from || run.from > dom.to) continue;
       runs.push(
@@ -173,7 +187,7 @@ export function TrajectoryOverview({ traj, lanes, focus, selectedId, onFocus, on
         bars.push(
           <rect
             key={`${r.id}:writing`}
-            className={`traj-bar traj-seg traj-seg--writing${selected ? ' is-selected' : ''}`}
+            className={`traj-bar traj-seg traj-seg--writing traj-seg--writing-${batchFamily(r.writingBatch.tools)}${selected ? ' is-selected' : ''}`}
             x={x(r.writingFrom)} y={y} width={Math.max(x(r.writingBatch.to) - x(r.writingFrom), MIN_BAR)} height={h}
             onClick={(ev) => { ev.stopPropagation(); onSelect(r.id); }}
           >
@@ -182,8 +196,9 @@ export function TrajectoryOverview({ traj, lanes, focus, selectedId, onFocus, on
         );
       }
       if (end < dom.from || start > dom.to) continue;
+      const family = r.kind === 'tool' ? ` traj-tool--${toolFamily(r.toolName)}` : '';
       const common = {
-        className: `traj-bar traj-bar--${r.kind}${r.status === 'error' ? ' is-error' : ''}${selected ? ' is-selected' : ''}`,
+        className: `traj-bar traj-bar--${r.kind}${family}${r.status ? ` is-${r.status}` : ''}${selected ? ' is-selected' : ''}`,
         onClick: (ev: React.MouseEvent) => { ev.stopPropagation(); onSelect(r.id); },
       };
       if (r.kind === 'assistant') {
@@ -196,9 +211,9 @@ export function TrajectoryOverview({ traj, lanes, focus, selectedId, onFocus, on
           <g key={r.id} {...common}>
             <title>{barTitle(r)}</title>
             {segs.filter(([a, b]) => b > a).map(([a, b, part]) => (
-              <rect key={part} className={`traj-seg traj-seg--${part}`} x={x(a)} y={y} width={Math.max(x(b) - x(a), MIN_BAR)} height={h} />
+              <rect key={part} className={`traj-seg traj-seg--${part}`} x={x(a)} y={my} width={Math.max(x(b) - x(a), MIN_BAR)} height={MODEL_H} />
             ))}
-            {segs.every(([a, b]) => b <= a) && <rect className="traj-seg traj-seg--reply" x={x(start)} y={y} width={MIN_BAR} height={h} />}
+            {segs.every(([a, b]) => b <= a) && <rect className="traj-seg traj-seg--reply" x={x(start)} y={my} width={MIN_BAR} height={MODEL_H} />}
           </g>,
         );
         continue;
@@ -220,10 +235,15 @@ export function TrajectoryOverview({ traj, lanes, focus, selectedId, onFocus, on
     <div className="traj-overview">
       <div className="traj-overview__lanes">
         {lanes.map((l) => <div key={l.key} className="traj-overview__lane-label" style={{ height: LANE_H }} aria-hidden="true">{l.label}</div>)}
-        {view && (
-          <button type="button" className="traj-btn traj-overview__fit" onClick={() => setView(null)}>Fit</button>
-        )}
+        <div className="traj-overview__actions">
+          <button type="button" className="traj-btn" onClick={() => setLegendOpen(true)} aria-haspopup="dialog"
+            title="What each colour, row and gap on the timeline means">Legend</button>
+          {view && (
+            <button type="button" className="traj-btn" onClick={() => setView(null)}>Fit</button>
+          )}
+        </div>
       </div>
+      {legendOpen && <TrajectoryLegend onClose={() => setLegendOpen(false)} />}
       <div className="traj-overview__plot">
         <svg
           ref={svgRef}
@@ -258,10 +278,12 @@ export function TrajectoryOverview({ traj, lanes, focus, selectedId, onFocus, on
             <line key={t.id} className="traj-turn-line" x1={x(t.startedAt!)} x2={x(t.startedAt!)} y1={0} y2={height} />
           ))}
           <defs>
-            <pattern id="traj-writing-hatch" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)">
-              <rect width="6" height="6" className="traj-hatch-bg" />
-              <rect width="2.5" height="6" className="traj-hatch-line" />
-            </pattern>
+            {FAMILIES.map((f) => (
+              <pattern key={f} id={`traj-hatch-${f}`} patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)">
+                <rect width="6" height="6" className="traj-hatch-bg" />
+                <rect width="2.5" height="6" className={`traj-hatch-line traj-tool--${f}`} />
+              </pattern>
+            ))}
           </defs>
           {runs}
           {sel.mark && (() => {
