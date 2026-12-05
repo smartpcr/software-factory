@@ -2006,16 +2006,11 @@ public sealed class StorySpawnOrchestrator
             .OrderBy(w => w.Sort)
             .ToListAsync(ct);
         if (workstreams.Count == 0) return false;
-        var workstreamIds = workstreams.Select(w => w.Id).ToList();
-        var prIdsByWorkstream = (await db.Prs.AsNoTracking()
-                .Where(p => p.Workstream != null && workstreamIds.Contains(p.Workstream))
-                .Select(p => new { p.Workstream, p.Id })
-                .ToListAsync(ct))
-            .GroupBy(p => p.Workstream!, StringComparer.Ordinal)
-            .ToDictionary(
-                g => g.Key,
-                g => g.Select(p => p.Id).Distinct(StringComparer.Ordinal).ToList(),
-                StringComparer.Ordinal);
+        // A workstream's open or merged PRs, matched on the PR row's workstream
+        // column, work item id or branch. The crew queue worker records the PR
+        // it opens by work item id and branch only, so a workstream-column match
+        // alone missed it (harness:DSH-M4 stage 7.4-e2e, PR #505, 2026-12-04).
+        var prIdsByWorkstream = await WorkstreamPrLookup.ByWorkstreamAsync(db, workstreams, ct);
 
         // 2026-05-28 — build a merged-PRs-by-branch map for the
         // already-shipped heal below. Matching by Branch (not Workstream)
@@ -2145,6 +2140,20 @@ public sealed class StorySpawnOrchestrator
                 && mergedPrIds.Count > 0
                 && w.Status is not "complete" and not "cancelled" and not "historic")
             {
+                // A gen-eval loop still running in the worktree finishes its
+                // iteration first: removing the worktree and branch under it
+                // destroyed its uncommitted work (harness:DSH-M4 stage 7.4-e2e,
+                // 2026-12-04). The loop stops at its next iteration once the PR
+                // has merged (DeliverableLoop.SupersededVerdict); a later sweep
+                // then completes the workstream here.
+                if (DeliverableLoop.IsWorkItemInFlight(w.Id))
+                {
+                    this.logger?.LogInformation(
+                        "Workstream {WsId} has merged PR(s) {MergedPrs} but a run is still in flight; completing it on a later sweep.",
+                        w.Id, string.Join(",", mergedPrIds));
+                    continue;
+                }
+
                 var priorStatus = w.Status;
                 var priorPrsJson = w.PrsJson;
 
@@ -2223,6 +2232,18 @@ public sealed class StorySpawnOrchestrator
             // Phase 79c exhaustion) still surface for operator triage.
             if (string.Equals(w.Status, WorkstreamStatuses.Stalled, StringComparison.Ordinal))
             {
+                // A stall whose PR another path already opened (the crew queue
+                // worker records it as a PR row only) is not a failed post-pass
+                // step: the work shipped. Move it to review instead of demoting
+                // the pass and re-running it (harness:DSH-M4 stage 7.4-e2e,
+                // PR #505, 2026-12-04). A PR already in PrsJson keeps the old
+                // behaviour: a merge-side stall the operator triages.
+                if (ParseStringList(w.PrsJson).Count == 0
+                    && await this.TryMoveExistingPrWorkstreamToReviewAsync(db, hub, spawn, w, prIdsByWorkstream, ct))
+                {
+                    continue;
+                }
+
                 if (!await this.TryAutoHealPassStalledAsync(control, db, w, ct))
                 {
                     continue;
@@ -4122,7 +4143,18 @@ public sealed class StorySpawnOrchestrator
                 w.Id, freshRow.Status);
             return;
         }
-        if (ParseStringList(freshRow.PrsJson).Count > 0)
+        var openedPrs = ParseStringList(freshRow.PrsJson);
+        if (openedPrs.Count == 0
+            && (await WorkstreamPrLookup.ByWorkstreamAsync(db2, new[] { freshRow }, ct)).TryGetValue(freshRow.Id, out var rowPrs))
+        {
+            // Opened by the crew queue worker, which records the PR as a PR
+            // row only. Producing again would re-run a pass that already
+            // shipped (harness:DSH-M4 stage 7.4-e2e, PR #505, 2026-12-04).
+            openedPrs = rowPrs;
+            freshRow.PrsJson = JsonSerializer.Serialize(openedPrs);
+        }
+
+        if (openedPrs.Count > 0)
         {
             // PR already opened by an earlier tick. Just mark review and
             // bail so the review loop picks it up.

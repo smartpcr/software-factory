@@ -636,6 +636,17 @@ public sealed class DeliverableLoop : IDeliverableLoop
     public const string SkippedConcurrentVerdict = "skipped-concurrent";
 
     /// <summary>
+    /// Verdict when the loop stops before an iteration because its work is
+    /// already finished elsewhere: the workstream is complete or cancelled, or
+    /// a PR from its branch has merged (<see cref="WorkstreamPrLookup.FinishedElsewhereAsync"/>).
+    /// Callers treat it like <see cref="SkippedConcurrentVerdict"/>: no commit,
+    /// no PR, no status change. Without it a loop started before the merge kept
+    /// iterating on shipped work (harness:DSH-M4 stage 7.4-e2e, 2026-12-04:
+    /// three iterations ran after PR #505 merged).
+    /// </summary>
+    public const string SupersededVerdict = "superseded";
+
+    /// <summary>
     /// The work-item mutexes the current async flow already holds through
     /// <see cref="TryReserveWorkItem"/>, so <see cref="RunAsync"/> inside that
     /// flow runs without taking the (non-reentrant) mutex a second time.
@@ -1100,6 +1111,26 @@ public sealed class DeliverableLoop : IDeliverableLoop
 
         while (iter < maxIter)
         {
+            // Stop before starting an iteration on work that another path has
+            // already finished (workstream complete, or its PR merged). The
+            // caller then leaves the worktree to the completion path.
+            var finishedElsewhere = await WorkstreamPrLookup.FinishedElsewhereAsync(this.db, request.WorkItemId, ct);
+            if (finishedElsewhere is not null)
+            {
+                await this.EmitAsync(request.WorkItemId, "task.deliverable-loop.superseded", new
+                {
+                    workItemId = request.WorkItemId,
+                    lastIter = iter,
+                    reason = finishedElsewhere,
+                }, ct);
+                return new DeliverableLoopResult(
+                    SupersededVerdict,
+                    iter,
+                    lastScore?.Score ?? 0,
+                    rowIds,
+                    totalCost);
+            }
+
             // Phase 20 — re-read per-work-item override each iteration so
             // the lead can raise/lower the cap from the Live Execution view.
             // Prefer the active (non-completed) row, fall back to any row with an override.

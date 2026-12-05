@@ -2823,6 +2823,7 @@ public sealed class CrewQueueWorker : IHostedService, IDisposable
                         var inheritedAutoMerge = await Forge.Api.Services.Stories.SpawnAutoMergeResolver
                             .ResolveAsync(control, db, workItemId, ct);
                         var existingPr = await db.Prs.FirstOrDefaultAsync(p => p.Id == pr.Id, ct);
+                        var workstreamRow = await db.Workstreams.FirstOrDefaultAsync(w => w.Id == workItemId, ct);
                         if (existingPr is null)
                         {
                             db.Prs.Add(new Persistence.PrRow
@@ -2840,12 +2841,17 @@ public sealed class CrewQueueWorker : IHostedService, IDisposable
                                 Provider = wiRepo?.Kind,
                                 AutoMerge = inheritedAutoMerge,
                                 UpdatedAt = DateTimeOffset.UtcNow.ToString("o"),
+                                Workstream = workstreamRow?.Id ?? string.Empty,
                             });
                         }
                         else
                         {
                             existingPr.WorkItemId ??= workItemId;
                             existingPr.WebUrl ??= pr.WebUrl;
+                            if (workstreamRow is not null && string.IsNullOrEmpty(existingPr.Workstream))
+                            {
+                                existingPr.Workstream = workstreamRow.Id;
+                            }
                             // Backfill AutoMerge on a row that pre-existed
                             // before the resolver was wired — only when
                             // inheriting "true" so we don't clobber an
@@ -2855,6 +2861,31 @@ public sealed class CrewQueueWorker : IHostedService, IDisposable
                                 existingPr.AutoMerge = true;
                             }
                         }
+
+                        // Record the PR on the workstream too. The story
+                        // orchestrator also delivers workstreams, and it reads
+                        // PrsJson to tell that a PR is already open; without
+                        // this it re-ran a pass whose PR had already merged
+                        // (harness:DSH-M4 stage 7.4-e2e, PR #505, 2026-12-04).
+                        if (workstreamRow is not null)
+                        {
+                            List<string> wsPrs;
+                            try
+                            {
+                                wsPrs = CardMapper.Deserialize<List<string>>(workstreamRow.PrsJson) ?? new List<string>();
+                            }
+                            catch (JsonException)
+                            {
+                                wsPrs = new List<string>();
+                            }
+
+                            if (!wsPrs.Contains(pr.Id, StringComparer.Ordinal))
+                            {
+                                wsPrs.Add(pr.Id);
+                                workstreamRow.PrsJson = CardMapper.Serialize(wsPrs);
+                            }
+                        }
+
                         await db.SaveChangesAsync(ct);
                     }
                     catch (Exception prRowEx)
@@ -2963,6 +2994,21 @@ public sealed class CrewQueueWorker : IHostedService, IDisposable
                 }, crewId: crewId, ct: ct);
 
                 await this.CompleteQueueRowAsync(workItemId, ct);
+
+                // The loop stopped because the work already finished elsewhere
+                // (workstream complete or its PR merged). Nothing failed: leave
+                // the work item to the completion path that finished it.
+                if (string.Equals(result.FinalVerdict, DeliverableLoop.SupersededVerdict, StringComparison.Ordinal))
+                {
+                    await this.taskChannel.EmitAsync(workItemId, "task.superseded", new
+                    {
+                        agentId,
+                        crewId,
+                        iterations = result.Iterations,
+                        reason = "The work is already finished: its workstream is complete or its PR has merged.",
+                    }, crewId: crewId, ct: ct);
+                    return;
+                }
 
                 // Phase 51 — stalled-budget is recoverable: the operator can
                 // raise the crew's MaxTaskBudgetUsd and the reconciler will

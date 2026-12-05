@@ -10328,6 +10328,17 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             return true;
         }
 
+        // The loop stopped because the work already finished elsewhere
+        // (workstream complete, or its PR merged). Same no-op as above: no
+        // commit, no PR, no stall; the completion path owns the worktree.
+        if (string.Equals(result.FinalVerdict, DeliverableLoop.SupersededVerdict, StringComparison.OrdinalIgnoreCase))
+        {
+            this.logger?.LogInformation(
+                "{Phase} stopped: its work already finished elsewhere (workstream complete or PR merged).",
+                phaseTag);
+            return true;
+        }
+
         if (!string.Equals(result.FinalVerdict, "pass", StringComparison.OrdinalIgnoreCase))
         {
             // Phase 88 — sloppy verdicts (iter-cap, agent-refusal,
