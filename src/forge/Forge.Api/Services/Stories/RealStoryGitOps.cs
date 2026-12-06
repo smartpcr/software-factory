@@ -1300,13 +1300,20 @@ public sealed class RealStoryGitOps : IStoryGitOps
             return null;
         }
 
+        // --include-untracked never stashes ignored files, so a repo that ignores
+        // .forge/ needs no pathspec. With one, git stash runs "git add" on it,
+        // which fails on the ignored .forge path after the stash is saved and
+        // before the worktree is cleaned (exit 128, 9.2-e2e on 2026-12-05).
+        var (ignoreCode, _, _) = await this.RunGitCaptureAsync(wtPath, ct, "check-ignore", "-q", ".forge");
+        var message = $"forge merge-upstream {branch} {Guid.NewGuid():N}";
+        string[] pushArgs = ignoreCode == 0
+            ? ["stash", "push", "--include-untracked", "-m", message]
+            : ["stash", "push", "--include-untracked", "-m", message, "--", ".", ":(exclude).forge"];
         var gate = stashLocks.GetOrAdd(root, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(ct);
         try
         {
-            await this.GitAsync(
-                wtPath, ct, "stash", "push", "--include-untracked",
-                "-m", $"forge merge-upstream {branch} {Guid.NewGuid():N}", "--", ".", ":(exclude).forge");
+            await this.GitAsync(wtPath, ct, pushArgs);
             var (revCode, revOut, revErr) = await this.RunGitCaptureAsync(wtPath, ct, "rev-parse", "--verify", "refs/stash");
             if (revCode != 0)
             {
