@@ -1,0 +1,237 @@
+# Claude SDK runtime on the official Anthropic C# SDK — design
+
+Status: **design** (nothing built). Companion plan:
+[claude-sdk-runtime-implementation-plan.md](claude-sdk-runtime-implementation-plan.md).
+
+## Summary
+
+Forge can run an agent on Anthropic in two ways. The **Claude CLI** runtime
+starts `claude --print` and gets tools from the CLI. The **Claude SDK** runtime
+is named after the SDK it was meant to use, but it does not use one: it is
+about 190 lines of hand-written `HttpClient` code in
+`AgentRunnerDispatcher.RunClaudeSdk` that posts to `/v1/messages`, reads the
+server-sent-event stream line by line, and retries on its own.
+
+This design replaces that hand-written transport with Anthropic's official C#
+SDK (NuGet package `Anthropic`, 13.17.0 at the time of writing) while keeping
+everything the rest of Forge sees the same. It also fixes the cost the runtime
+reports, and it records what stays out of scope, chiefly tools.
+
+## Vocabulary
+
+- **Runtime** — one way of running an agent turn: Copilot SDK, Copilot CLI,
+  Claude CLI or Claude SDK. Each crew and agent picks a provider (`backend`)
+  and a way of calling it (`invokeMode`). The pair selects the runtime.
+- **Agent event** — what every runtime emits to the rest of Forge:
+  `Started`, `Token` (a piece of the reply), `Finished` (with token counts and
+  cost) or `Failed` (with a reason). The gen-eval loop, the transcript and
+  the cost ledger only see these events, so a runtime can change inside
+  without anything else changing.
+- **Reasoning effort** — how hard the model works on a turn (`low`, `medium`,
+  `high`, `xhigh`, `max`). Forge passes it in `AgentContext.ReasoningEffort`;
+  a crew sets it (Phase 113) and a workstream can override it per turn
+  (Phase 112).
+- **Prompt cache** — Anthropic keeps a prefix of the request for five minutes.
+  A later request with the same prefix costs about a tenth for that part. The
+  runtime marks the agent's instructions and its previous turns as cacheable.
+- **API version** — the `anthropic-version` header. The runtime sends
+  `2023-06-01` today; the SDK's 13.x releases send `2026-10-21`.
+
+## Where things stand (verified 2026-12-05)
+
+| Area | Today | Source |
+|---|---|---|
+| Transport | Raw `HttpClient`, `POST /v1/messages`, `stream: true`, line-by-line SSE parse | `AgentRunnerDispatcher.RunClaudeSdk` |
+| Reply | Only `content_block_delta` text becomes `Token` events | same |
+| Token counts | Read from `message_delta.usage` only; cache tokens not read | same |
+| Retries | Own loop: connection errors and 429/503/529, `MaxRetries` attempts, own backoff; ignores `retry-after` | same |
+| Prompt cache | Agent instructions and the last earlier turn marked `ephemeral`; sends the old `prompt-caching-2024-07-31` beta header, no longer needed | same |
+| Memory | Earlier turns replayed into `messages` | same |
+| Effort | `output_config.effort` when chosen (added 2026-12-05) | `WithClaudeEffort` |
+| Thinking | Not requested; thinking stream not read | same |
+| Tools | None: the runtime is text-only (UI says "until Phase 13.4a") | `CrewsView.tsx` |
+| Models | `claude-opus-4-7`, `claude-sonnet-4-6`, `claude-haiku-4-5-20251001` | `Agents/Models/models.json` |
+| Prices | Opus 4.7 listed at $15 / $75 per million tokens; Anthropic's price is $5 / $25 | `models.json` vs Anthropic's price table |
+| Tests | No test exercises the runtime end to end | `Forge.Api.Tests` |
+| Use | All four crews run Copilot SDK; the workstream override switches Claude to the CLI, not the SDK | Crews view, `WorkstreamAgentOverrides.Apply` |
+
+The last row matters for priority: today almost nothing runs on this
+runtime, so the change is low risk, and its value is in making the runtime
+correct and maintainable before anything depends on it.
+
+## A. What we want to achieve
+
+### Problem
+
+The hand-written transport repeats work the SDK already does: request shapes,
+stream parsing, retries that honour `retry-after`, typed errors. Each new API
+feature (effort, thinking, the 2026-10-21 version) has to be added by hand and
+can be added wrongly without a compile error. Its reported cost is also wrong
+for Opus 4.7, and it may under-count input tokens.
+
+### Audience
+
+Operators who pick a runtime for a crew, reviewers of runtime changes, and
+engineers who maintain `AgentRunnerDispatcher`.
+
+### Outcomes
+
+| ID | Outcome | Observable result |
+|---|---|---|
+| O1 | Claude SDK turns call Anthropic through the official `Anthropic` package, with the same agent events as today | A Claude SDK turn streams its reply as `Token` events and ends in `Finished` or `Failed`, as now |
+| O2 | The chosen effort reaches Anthropic through the SDK's typed request, including `xhigh` | The request carries the effort; a level a model rejects fails the turn with Anthropic's reason |
+| O3 | The runtime sends a current API version on purpose | Requests carry `anthropic-version: 2026-10-21`, and nothing in the request breaks under it |
+| O4 | Token counts and cost are right | Input, output and cache tokens match Anthropic's usage; Opus 4.7 is priced at $5 / $25 |
+| O5 | The change can be undone without a deploy | A setting switches back to the hand-written transport for one release |
+
+### Non-goals
+
+- **Tools.** The runtime stays text-only. Giving it tools needs a tool loop
+  and a tool set (Phase 13.4a); moving the transport does not provide them.
+- **Thinking.** Turning on adaptive thinking and showing it in the Summary
+  tab is listed as deferred work (D9), not part of this change.
+- Amazon Bedrock, Google Vertex AI, Microsoft Foundry and Managed Agents.
+- The Claude CLI, Copilot SDK and Copilot CLI runtimes.
+- Adding new models to the catalog (Opus 5.5, Sonnet 5.5, Fable 5.2).
+
+## B. How we get there
+
+### Decisions
+
+**D1 — Use the official `Anthropic` NuGet package, pinned.**
+*Choice:* reference `Anthropic` 13.17.0 (or the newest 13.x at build time)
+from `Forge.Api`, pinned like the Copilot SDK.
+*Why:* typed request and response types catch shape errors at compile time;
+streaming, retries and error types are maintained upstream; new API features
+arrive as properties instead of hand-built JSON.
+*Tradeoff:* a new dependency that versions quickly. Pinning keeps upgrades
+deliberate.
+*Supports:* O1, O2, O3. *Verified by:* T1, T4.
+
+**D2 — Keep the agent-event contract; put the SDK code in its own class.**
+*Choice:* a new `ClaudeSdkRunner` produces the same `AgentEvent` sequence.
+The dispatcher's `(Claude, Sdk)` case calls it.
+*Why:* nothing outside the runtime changes, so the gen-eval loop, transcript,
+cost ledger and UI need no edits.
+*Tradeoff:* none of the SDK's richer events (thinking, stop reasons) reach
+Forge yet; that waits for D9.
+*Supports:* O1. *Verified by:* T2, T3.
+
+**D3 — Keep the old transport behind a setting for one release.**
+*Choice:* `Forge:Agents:ClaudeSdkTransport` = `sdk` (default) or `http`.
+*Why:* an operator can switch back without a deploy if the SDK behaves
+differently against the live API.
+*Tradeoff:* two code paths for one release; the old one is deleted in the
+release after acceptance (P6 in the plan).
+*Supports:* O5. *Verified by:* T3, E2.
+
+**D4 — Let the SDK retry; map its errors to `Failed`.**
+*Choice:* set the client's `MaxRetries` from `AgentRunnerOptions.MaxRetries`
+and drop the hand-written loop. Catch the SDK's typed exceptions (rate limit,
+5xx, other API errors, connection errors, most specific first) and turn each
+into a `Failed` event with the status and Anthropic's message.
+*Why:* the SDK honours `retry-after` and `x-should-retry`, which the
+hand-written loop does not.
+*Tradeoff:* retry timing is no longer Forge's own backoff; the attempt count
+stays the same setting.
+*Supports:* O1. *Verified by:* T2.
+
+**D5 — Send API version `2026-10-21`.**
+*Choice:* accept the version the 13.x SDK sends.
+*Why:* `2026-10-21` breaks requests that send `temperature`, `top_p` or
+`top_k`, or `citations` on user text. This runtime sends none of them, so no
+request changes.
+*Tradeoff:* none expected. If the live check shows a problem, the SDK lets the
+version be set back explicitly.
+*Supports:* O3. *Verified by:* T4, E1.
+
+**D6 — Mark the same two cache breakpoints; drop the old beta header.**
+*Choice:* `CacheControlEphemeral` on the agent-instructions block and on the
+last earlier turn, as today. Prompt caching needs no beta header.
+*Why:* keeps today's cache savings.
+*Supports:* O1, O4. *Verified by:* T1, E1 (cache-read tokens above zero on a
+repeated turn).
+
+**D7 — Pass effort through the typed `OutputConfig`, including `xhigh`.**
+*Choice:* set `OutputConfig.Effort` from `AgentContext.ReasoningEffort`. The
+C# reference lists `Low`, `Medium`, `High` and `Max`; `xhigh` must be
+confirmed representable before relying on it (the effort field is an
+`ApiEnum<string, Effort>`, which may take the raw string). If it is not, the
+runtime fails a turn that asks for `xhigh` with a clear reason instead of
+dropping the setting.
+*Why:* the effort must never be silently lost.
+*Supports:* O2. *Verified by:* T1.
+
+**D8 — Count tokens from the whole stream and fix the Opus 4.7 price.**
+*Choice:* read input and cache tokens from `message_start` and output tokens
+from `message_delta`; correct `claude-opus-4-7` in `models.json` to
+$5 / $25.
+*Why:* today's parser reads input tokens only from `message_delta`; if
+Anthropic reports them only at the start, input is counted as zero. The
+recorded capture in E1 settles which.
+*Supports:* O4. *Verified by:* T2, E1.
+
+**D9 — Defer thinking (not built here).**
+Adaptive thinking would let effort shape the model's reasoning on Opus 4.7 and
+Sonnet 4.6, which run without thinking unless asked. It raises cost, and the
+reasoning must be streamed to the transcript as the Copilot runtime does.
+It gets its own design when wanted.
+
+### Deliverables
+
+| ID | Result | How | Files | Depends on | Priority | Done when |
+|---|---|---|---|---|---|---|
+| B1 | Forge can call Anthropic through the SDK | Add the pinned package; register one `AnthropicClient` built from `AnthropicApiKey`, `AnthropicBaseUrl`, `MaxRetries` and a timeout | `Forge.Api.csproj` or `Directory.Packages.props`, `Program.cs` | — | P0 | Builds; client resolves from DI (T4) |
+| B2 | Claude SDK turns run on the SDK with today's events | `ClaudeSdkRunner`: build `MessageCreateParams` (model, max tokens, cached instructions, replayed turns with the cache mark, effort); stream with `CreateStreaming`; text deltas become `Token`; usage becomes `Finished`; SDK errors become `Failed` | `Agents/ClaudeSdkRunner.cs` (new), `AgentRunnerDispatcher.cs` | B1 | P0 | T1, T2 pass |
+| B3 | Switch back without a deploy | `ClaudeSdkTransport` setting; dispatcher picks `ClaudeSdkRunner` or the old method | `AgentRunnerOptions.cs`, `AgentRunnerDispatcher.cs` | B2 | P0 | T3 passes |
+| B4 | Correct tokens and cost | Usage from `message_start` + `message_delta`, cache tokens included; Opus 4.7 price fixed | `ClaudeSdkRunner.cs`, `models.json` | B2 | P1 | T2 passes; E1 matches Anthropic's usage |
+| B5 | Proof | Unit, fixture and live checks below | `Forge.Api.Tests` | B2–B4 | P0 | Section C passes |
+| B6 | One transport left | Delete the hand-written method and the setting | `AgentRunnerDispatcher.cs`, `AgentRunnerOptions.cs` | E2 accepted, one release later | P2 | Build and T1–T4 pass without it |
+
+## C. How we prove it
+
+### Local tests
+
+| ID | Proves | Deliverable | What it checks |
+|---|---|---|---|
+| T1 | The request is built as today, plus effort | B2, D6, D7 | Model, max tokens, instructions with the cache mark, replayed turns with the mark on the last one, `OutputConfig.Effort` for each level, `xhigh` included or refused with a clear reason, no effort when none is chosen |
+| T2 | Stream and errors map to the same events | B2, B4, D4 | Against a recorded SSE fixture served by a local test server: the text becomes the same `Token` sequence as the old parser produced; `Finished` carries input, output and cache tokens and the cost; 429, 529, 400 and a dropped connection become `Failed` with the status and message |
+| T3 | The setting chooses the transport | B3 | `sdk` runs `ClaudeSdkRunner`; `http` runs the old method; both give the same events for the same fixture |
+| T4 | Client and version | B1, D5 | The client resolves with the configured key and base URL; a captured request carries `anthropic-version: 2026-10-21` and no beta header |
+
+### Live checks against Anthropic (E)
+
+These call the real API with Forge's configured key and cost money. They run
+only with the operator's approval.
+
+**E1 — one turn per catalog model, through the deployed API**
+- *Given:* Forge.Api running the new build on the host; `ClaudeSdkTransport =
+  sdk`; a scratch agent on a crew set to Claude SDK; models `claude-opus-4-7`,
+  `claude-sonnet-4-6`, `claude-haiku-4-5-20251001`.
+- *When:* for each model, invoke the agent through `POST /api/agents/{agentId}/invocations`
+  with a short fixed prompt, first with no effort and then with `low`; repeat
+  the first call within five minutes.
+- *Then:* each turn streams text and ends in `Finished`; the usage in the
+  `agent_usage` row matches the `usage` Anthropic returned (logged request ID
+  kept); the repeated call shows cache-read tokens above zero; Opus 4.7 cost
+  uses $5 / $25; Haiku 4.5 with `low` fails with Anthropic's "effort not
+  supported" reason (expected), the others succeed.
+- *Cleanup:* delete the scratch agent; the usage rows stay as the record.
+
+**E2 — switch back**
+- *Given:* as E1.
+- *When:* set `ClaudeSdkTransport = http`, restart, repeat one E1 call.
+- *Then:* the turn succeeds through the old transport with the same events.
+- *Cleanup:* set it back to `sdk` and restart.
+
+### Evidence to record
+
+For each run: build commit, package version, the test names and results, the
+E1/E2 request IDs and `agent_usage` row IDs, and the cleanup. A skipped or
+failed E check keeps the change open; a local pass alone is not acceptance.
+
+### Scope of the guarantee
+
+The evidence covers the three catalog models, text-only turns and the
+Claude API endpoint for the tested build. It says nothing about thinking,
+tools, other platforms or models outside the catalog.
