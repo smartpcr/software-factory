@@ -298,7 +298,21 @@ export function toolTally(tools: readonly string[]): string {
   return [...counts.entries()].map(([t, n]) => (n > 1 ? `${t} ×${n}` : t)).join(', ');
 }
 
-export function buildTrajectory(events: readonly TaskTranscriptEvent[]): Trajectory {
+export interface BuildOptions {
+  /**
+   * Oldest id of the loaded contiguous window when older events exist that are
+   * not loaded. Events below it are pinned ones (prompts, iteration markers).
+   * The ledger marks the stretch after them as not loaded; otherwise the first
+   * loaded answer would be timed from the pinned prompt and look like it took
+   * the whole unloaded stretch.
+   */
+  windowStartId?: number | null;
+}
+
+export function buildTrajectory(events: readonly TaskTranscriptEvent[], options?: BuildOptions): Trajectory {
+  const windowStart = options?.windowStartId ?? null;
+  let sawPinned = false;
+  let gapMarked = false;
   const turns: TrajTurn[] = [];
   const records: TrajRecord[] = [];
   const tools = new Map<string, TrajRecord>();
@@ -376,7 +390,36 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[]): Traject
     }
   };
 
+  /** A row where the unloaded stretch is, and a fresh start for every run's timing after it. */
+  const markGap = (e: TaskTranscriptEvent) => {
+    const turn = turns[turns.length - 1];
+    if (!turn) return;
+    const group = lastGroup(turn) ?? forgeGroup(turn, e);
+    addRecord(group, {
+      id: `gap:${e.id}`, kind: 'event', title: 'Not loaded',
+      preview: 'Earlier events are not loaded here. Use "Load earlier events" above to read them.',
+      status: 'skipped', startedAt: null, endedAt: null, durationMs: null,
+      role: group.role, agentId: group.agentId, events: [],
+    });
+    const at = time(e);
+    for (const t of turns) {
+      for (const g of t.groups) {
+        openAnswer.delete(g);
+        writingBatch.delete(g);
+        if (at !== null) lastEnd.set(g, at);
+      }
+    }
+  };
+
   for (const e of events) {
+    if (windowStart !== null && !gapMarked) {
+      if (e.id < windowStart) {
+        sawPinned = true;
+      } else {
+        gapMarked = true;
+        if (sawPinned) markGap(e);
+      }
+    }
     const kind = normalizeKind(e.kind);
     const p = payloadOf(e);
     const at = time(e);

@@ -21,6 +21,12 @@ interface Props {
   loadingOlder?: boolean;
   onLoadOlder?: () => void;
   totalCount?: number;
+  /**
+   * Oldest event id of the loaded contiguous window. Events before it in
+   * `events` are pinned ones (prompts, iteration markers); the ledger marks
+   * the unloaded stretch after them instead of folding it into the next row.
+   */
+  windowStartId?: number | null;
 }
 
 const KINDS: Array<{ kind: TrajKind; label: string }> = [
@@ -116,8 +122,11 @@ function useTimeline(workItemId: string, events: readonly TaskTranscriptEvent[])
   return timeline;
 }
 
-export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onLoadOlder, totalCount }: Props): JSX.Element {
-  const traj = useMemo(() => buildTrajectory(events), [events]);
+export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onLoadOlder, totalCount, windowStartId }: Props): JSX.Element {
+  const traj = useMemo(
+    () => buildTrajectory(events, { windowStartId: hasOlder ? windowStartId ?? null : null }),
+    [events, windowStartId, hasOlder],
+  );
   const timeline = useTimeline(workItemId, events);
   // The swimlanes draw the whole run: the server's thinned timeline merged
   // with the events loaded here. The ledger shows only the loaded events.
@@ -318,7 +327,7 @@ export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onL
           {hasOlder && onLoadOlder && (
             <div className="traj-older">
               <button type="button" className="traj-btn" disabled={loadingOlder} onClick={onLoadOlder}>
-                {loadingOlder ? 'Loading…' : `↑ Load earlier events (${events.length.toLocaleString()} of ${(totalCount ?? 0).toLocaleString()} loaded)`}
+                {loadingOlder ? 'Loading…' : `↑ Load earlier events (${(totalCount ?? 0).toLocaleString()} recorded in all)`}
               </button>
             </div>
           )}

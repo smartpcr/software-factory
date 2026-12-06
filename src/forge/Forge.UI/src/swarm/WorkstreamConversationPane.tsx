@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { forgeApi } from '@/api/forgeApi';
-import { useTaskLive, useTaskLiveStore, type TaskTranscriptEvent } from '@/realtime/useTaskLiveStore';
+import { transcriptHasOlder, useTaskLive, useTaskLiveStore, type TaskTranscriptEvent } from '@/realtime/useTaskLiveStore';
 import { useToastStore } from '@/state/useToastStore';
 import { useConfirmStore } from '@/state/useConfirmStore';
 import { useChromeCollapseStore } from '@/state/useChromeCollapseStore';
@@ -55,7 +55,7 @@ export function WorkstreamConversationPane({ workstreamId, wsStatus }: Props) {
   const transcript = live?.transcript ?? [];
   const transcriptTotalCount = live?.transcriptTotalCount ?? 0;
   const loadingOlder = live?.loadingOlder ?? false;
-  const hasOlderEvents = transcript.length < transcriptTotalCount;
+  const hasOlderEvents = transcriptHasOlder(live);
   // Vertical-space saver: lets the operator collapse the KPI strip +
   // context-usage bar (the tallest band in the conversation pane) so
   // more transcript fits in the viewport. Persisted in localStorage.
@@ -633,6 +633,7 @@ export function WorkstreamConversationPane({ workstreamId, wsStatus }: Props) {
             events={transcript}
             workItemId={workstreamId}
             hasOlder={hasOlderEvents}
+            windowStartId={live?.windowStartId ?? null}
             loadingOlder={loadingOlder}
             totalCount={transcriptTotalCount}
             onLoadOlder={() => void useTaskLiveStore.getState().loadOlderEvents(workstreamId)}

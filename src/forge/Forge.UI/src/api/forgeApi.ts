@@ -3379,7 +3379,7 @@ export const forgeApi = {
     return fetchJson(`/api/work-items/${encodeURIComponent(workItemId)}/execution`);
   },
 
-  async getWorkItemTranscript(workItemId: string, opts?: { from?: number; before?: number; limit?: number; order?: string }): Promise<{ events: unknown[]; totalCount: number }> {
+  async getWorkItemTranscript(workItemId: string, opts?: { from?: number; before?: number; limit?: number; order?: string }): Promise<{ events: unknown[]; totalCount: number; windowStartId?: number | null; firstId?: number | null }> {
     const params = new URLSearchParams();
     if (opts?.from != null) params.set('from', String(opts.from));
     if (opts?.before != null) params.set('before', String(opts.before));

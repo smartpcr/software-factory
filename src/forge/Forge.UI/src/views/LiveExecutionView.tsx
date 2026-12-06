@@ -6,7 +6,7 @@
 // for live updates via useTaskLive (Phase 16.13).
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
-import { contextGrewPastThreshold, useTaskLive, useTaskLiveStore, type TaskTranscriptEvent, type WorktreeSnapshot, type DeliverableShape } from '@/realtime/useTaskLiveStore';
+import { transcriptHasOlder, contextGrewPastThreshold, useTaskLive, useTaskLiveStore, type TaskTranscriptEvent, type WorktreeSnapshot, type DeliverableShape } from '@/realtime/useTaskLiveStore';
 import { forgeApi } from '@/api/forgeApi';
 import { useToastStore } from '@/state/useToastStore';
 import { BuildPane } from '@/swarm/BuildPane';
@@ -134,7 +134,7 @@ export function LiveExecutionView(): JSX.Element {
   const reversedEvents = useMemo(() => [...visibleEvents].reverse(), [visibleEvents]);
   const transcriptTotalCount = entry?.transcriptTotalCount ?? 0;
   const loadingOlder = entry?.loadingOlder ?? false;
-  const hasOlderEvents = transcript.length < transcriptTotalCount;
+  const hasOlderEvents = transcriptHasOlder(entry);
 
   // Derive the per-role model from the latest task.prompt event when the
   // snapshot doesn't carry it yet (older API build, or task hasn't been
@@ -687,6 +687,7 @@ export function LiveExecutionView(): JSX.Element {
                 events={transcript}
                 workItemId={workItemId}
                 hasOlder={hasOlderEvents}
+                windowStartId={entry?.windowStartId ?? null}
                 loadingOlder={loadingOlder}
                 totalCount={transcriptTotalCount}
                 onLoadOlder={() => void useTaskLiveStore.getState().loadOlderEvents(workItemId)}

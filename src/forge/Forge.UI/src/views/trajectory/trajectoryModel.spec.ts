@@ -299,3 +299,72 @@ describe('the time the model spends writing tool calls', () => {
     expect(nested.writingFrom).toBeUndefined();
   });
 });
+describe('buildTrajectory with an unloaded stretch', () => {
+  // The 9.2-e2e view: the iteration's prompt is pinned, the loaded window
+  // starts six minutes later, and everything between is not loaded.
+  const window = (): TaskTranscriptEvent[] => {
+    id = 1000;
+    const pinned = [
+      ev('task.iteration.started', 0, { iter: 1 }),
+      ev('task.prompt', 1, { agentId: 'DC', role: 'generator', model: 'claude-opus-5.5', userPrompt: 'Build 9.2 e2e.', iter: 1 }),
+    ];
+    id = 5000;
+    const loaded = [
+      ev('task.reasoning', 351, gen({ text: "I'm checking the fields" })),
+      ev('task.reasoning', 352, gen({ text: ' of the Asset struct.' })),
+      ev('task.toolcall', 352, gen({ toolName: 'view', toolCallId: 'v1', toolPayload: '{"path":"publish/asset.go"}' })),
+      ev('task.toolresult', 352, gen({ toolCallId: 'v1', toolPayload: '{"content":"type Asset struct"}' })),
+    ];
+    return [...pinned, ...loaded];
+  };
+
+  it('marks the stretch as not loaded and times the first loaded answer from its own output', () => {
+    const traj = buildTrajectory(window(), { windowStartId: 5000 });
+    const gap = traj.records.find((r) => r.id.startsWith('gap:'));
+    expect(gap).toMatchObject({ kind: 'event', title: 'Not loaded', status: 'skipped' });
+    const answer = traj.records.find((r) => r.kind === 'assistant')!;
+    expect(answer.thinking).toBe("I'm checking the fields of the Asset struct.");
+    // Not 5m 50s from the pinned prompt: the wait before it is not loaded.
+    expect(answer.startedAt).toBe(T0 + 351_000);
+    expect(answer.durationMs).toBe(1_000);
+    // The gap sits before the answer in the same run.
+    expect(traj.records.indexOf(gap!)).toBeLessThan(traj.records.indexOf(answer));
+  });
+
+  it('adds no gap when the window reaches back to the pinned events', () => {
+    const traj = buildTrajectory(window(), { windowStartId: 1000 });
+    expect(traj.records.some((r) => r.id.startsWith('gap:'))).toBe(false);
+    expect(buildTrajectory(window()).records.some((r) => r.id.startsWith('gap:'))).toBe(false);
+  });
+
+  it('builds the same answers from server-merged fragment runs as from the raw fragments', () => {
+    // The server keeps a run's first fragment, carrying the text of all but
+    // the last, and the last fragment; the closing whole reply stays alone.
+    id = 2000;
+    const head = [ev('task.iteration.started', 0, { iter: 1 }), ev('task.started', 1, gen())];
+    const r = [
+      ev('task.reasoning', 5, gen({ text: 'I need ' })),
+      ev('task.reasoning', 6, gen({ text: 'the record ' })),
+      ev('task.reasoning', 7, gen({ text: 'format.' })),
+    ];
+    const t = [
+      ev('task.token', 8, gen({ text: 'Writ' })),
+      ev('task.token', 8, gen({ text: 'ing the ' })),
+      ev('task.token', 9, gen({ text: 'file.' })),
+      ev('task.token', 9, gen({ text: 'Writing the file.' })),
+    ];
+    const tail = [ev('task.toolcall', 10, gen({ toolName: 'view', toolCallId: 'v', toolPayload: '{}' }))];
+    const raw = [...head, ...r, ...t, ...tail];
+    const merged = [
+      ...head,
+      { ...r[0], payload: { ...(r[0].payload as object), text: 'I need the record ' } }, r[2],
+      { ...t[0], payload: { ...(t[0].payload as object), text: 'Writing the ' } }, t[2], t[3],
+      ...tail,
+    ];
+    const shape = (events: TaskTranscriptEvent[]) => buildTrajectory(events).records
+      .filter((x) => x.kind === 'assistant')
+      .map((x) => [x.thinking, x.output, x.startedAt, x.firstOutputAt, x.replyAt, x.endedAt]);
+    expect(shape(merged)).toEqual(shape(raw));
+    expect(shape(raw)[0].slice(0, 2)).toEqual(['I need the record format.', 'Writing the file.']);
+  });
+});

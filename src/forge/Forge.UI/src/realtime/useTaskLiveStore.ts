@@ -199,6 +199,10 @@ export interface TaskExecutionSnapshot {
   maxIterations?: number;
   budgetSeconds?: number;
   transcriptTotalCount?: number;
+  /** Oldest event id of `recentTranscript`'s contiguous window (pinned prompts are older); page back from it. */
+  transcriptWindowStartId?: number | null;
+  /** The work item's first event id; older events exist while the window starts after it. */
+  transcriptFirstId?: number | null;
   /** Phase 52 — current pair attempt (1 = original pair, 2 = first
    *  reassignment, 3 = second). UI badges the doc/workstream when > 1. */
   pairAttemptCount?: number;
@@ -268,6 +272,30 @@ interface TaskLiveEntry {
   refCount: number;
   transcriptTotalCount: number;
   loadingOlder: boolean;
+  /**
+   * Oldest event id of the loaded contiguous window. The transcript also holds
+   * pinned events older than it (prompts, iteration markers), so paging back
+   * from the oldest loaded id would skip everything between them and the window.
+   */
+  windowStartId?: number | null;
+  /** The work item's first event id, when the server reported it. */
+  firstEventId?: number | null;
+}
+
+/**
+ * Whether events older than the loaded window exist. The server merges each
+ * run of streamed fragments into two events, so the loaded count no longer
+ * compares with the raw total; the window's start and the first id do.
+ */
+export function transcriptHasOlder(entry: {
+  transcript: readonly TaskTranscriptEvent[];
+  transcriptTotalCount: number;
+  windowStartId?: number | null;
+  firstEventId?: number | null;
+} | null | undefined): boolean {
+  if (!entry) return false;
+  if (entry.windowStartId != null && entry.firstEventId != null) return entry.windowStartId > entry.firstEventId;
+  return entry.transcript.length < entry.transcriptTotalCount;
 }
 
 interface TaskLiveStore {
@@ -426,6 +454,8 @@ export const useTaskLiveStore = create<TaskLiveStore>((set, get) => ({
             refCount: get().entries[workItemId]?.refCount ?? 0,
             transcriptTotalCount: (snap.transcriptTotalCount ?? fetched.length) + arrivedDuringFetch.length,
             loadingOlder: false,
+            windowStartId: snap.transcriptWindowStartId ?? null,
+            firstEventId: snap.transcriptFirstId ?? null,
           },
         },
       });
@@ -673,21 +703,27 @@ export const useTaskLiveStore = create<TaskLiveStore>((set, get) => ({
   loadOlderEvents: async (workItemId) => {
     const cur = get().entries[workItemId];
     if (!cur || cur.loadingOlder) return;
-    // Find the oldest event id in the current transcript.
+    // Page back from the start of the loaded window. The oldest loaded id is
+    // only a fallback: pinned prompts older than the window would make the
+    // page skip everything between them and the window.
     const oldestId = cur.transcript.reduce((min, e) => (typeof e.id === 'number' && e.id < min ? e.id : min), Infinity);
-    if (!isFinite(oldestId)) return;
+    const before = cur.windowStartId ?? (isFinite(oldestId) ? oldestId : null);
+    if (before === null) return;
     set({ entries: { ...get().entries, [workItemId]: { ...cur, loadingOlder: true } } });
     try {
-      const result = await forgeApi.getWorkItemTranscript(workItemId, { before: oldestId, limit: 500, order: 'desc' });
+      const result = await forgeApi.getWorkItemTranscript(workItemId, { before, limit: 500, order: 'desc' });
       const events = (result.events ?? []) as TaskTranscriptEvent[];
       if (events.length === 0) {
-        set({ entries: { ...get().entries, [workItemId]: { ...get().entries[workItemId]!, loadingOlder: false } } });
+        // Nothing before the window: it starts at the first event.
+        const at = get().entries[workItemId]!;
+        set({ entries: { ...get().entries, [workItemId]: { ...at, loadingOlder: false, windowStartId: result.firstId ?? at.firstEventId ?? at.windowStartId, firstEventId: result.firstId ?? at.firstEventId } } });
         return;
       }
       const existing = get().entries[workItemId]!;
       const existingIds = new Set(existing.transcript.map((e) => e.id));
       const newEvents = events.filter((e) => !existingIds.has(e.id));
-      const merged = [...newEvents, ...existing.transcript];
+      // In id order: the page lands between the pinned events and the window.
+      const merged = [...newEvents, ...existing.transcript].sort((a, b) => a.id - b.id);
       set({
         entries: {
           ...get().entries,
@@ -696,6 +732,8 @@ export const useTaskLiveStore = create<TaskLiveStore>((set, get) => ({
             transcript: merged,
             loadingOlder: false,
             transcriptTotalCount: result.totalCount ?? existing.transcriptTotalCount,
+            windowStartId: result.windowStartId ?? events.reduce((min, e) => (e.id < min ? e.id : min), Infinity),
+            firstEventId: result.firstId ?? existing.firstEventId,
           },
         },
       });

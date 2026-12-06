@@ -789,15 +789,17 @@ public static class TaskExecutionEndpoints
             .Where(e => e.WorkItemId == id)
             .CountAsync(ct);
 
-        // Recent transcript (last 500 events, oldest→newest for natural rendering).
+        // Recent transcript (the newest 500 events after each run of streamed
+        // fragments is merged, oldest→newest for natural rendering).
         // Always include prompt + iteration boundary events so the UI can
         // show the prompt section and iteration pager even when the window
-        // has scrolled past them.
-        var transcriptRows = await db.TaskTranscriptEvents.AsNoTracking()
+        // has scrolled past them. Those pinned events are older than the
+        // window, so the window's own start is returned for paging.
+        var (transcriptRows, transcriptWindowStartId) = await TranscriptTimeline.LoadNewestMergedAsync(db, id, beforeId: null, size: 500, ct);
+        var transcriptFirstId = await db.TaskTranscriptEvents.AsNoTracking()
             .Where(e => e.WorkItemId == id)
-            .OrderByDescending(e => e.Id)
-            .Take(500)
-            .ToListAsync(ct);
+            .Select(e => (long?)e.Id)
+            .MinAsync(ct);
         // Single source of truth for the sparse, high-value kinds we always
         // want present: shared with TaskChannel's cap-eviction guard so the
         // set the endpoint pins here == the set the cap never deletes. (Prompt
@@ -1011,6 +1013,8 @@ public static class TaskExecutionEndpoints
             // The runtime PATCH override on the queue row still wins.
             MaxIterations: latestQueue?.MaxIterOverride ?? ScoringConstants.MaxIterationsForPoints(wi?.Points ?? 0),
             TranscriptTotalCount: transcriptTotalCount,
+            TranscriptWindowStartId: transcriptWindowStartId,
+            TranscriptFirstId: transcriptFirstId,
             BudgetSeconds: budgetSeconds,
             PairAttemptCount: wi?.PairAttemptCount ?? 1,
             MaxPairAttempts: ScoringConstants.MaxPairAttempts,
@@ -1110,10 +1114,17 @@ public static class TaskExecutionEndpoints
         var desc = string.Equals(order, "desc", StringComparison.OrdinalIgnoreCase);
         if (desc)
         {
-            if (before is long cur) query = query.Where(e => e.Id < cur);
-            var rows = await query.OrderByDescending(e => e.Id).Take(size).ToListAsync(ct);
-            rows.Reverse();
-            return Results.Ok(new { events = rows.Select(MapTranscript).ToList(), totalCount });
+            // Paging back through the step list: each run of streamed
+            // fragments is merged and `size` counts merged events, so a page
+            // reaches past the fragments to the tool calls between them.
+            // windowStartId is the next page's `before`; firstId tells the
+            // client when it has reached the start.
+            var (rows, windowStartId) = await TranscriptTimeline.LoadNewestMergedAsync(db, id, before, size, ct);
+            var firstId = await db.TaskTranscriptEvents.AsNoTracking()
+                .Where(e => e.WorkItemId == id)
+                .Select(e => (long?)e.Id)
+                .MinAsync(ct);
+            return Results.Ok(new { events = rows.Select(MapTranscript).ToList(), totalCount, windowStartId, firstId });
         }
         else
         {

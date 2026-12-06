@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { forgeApi } from '@/api/forgeApi';
-import { useTaskLive, useTaskLiveStore, type TaskTranscriptEvent, type DeliverableShape } from '@/realtime/useTaskLiveStore';
+import { transcriptHasOlder, useTaskLive, useTaskLiveStore, type TaskTranscriptEvent, type DeliverableShape } from '@/realtime/useTaskLiveStore';
 import { useToastStore } from '@/state/useToastStore';
 import { useConfirmStore } from '@/state/useConfirmStore';
 import { useChromeCollapseStore } from '@/state/useChromeCollapseStore';
@@ -291,7 +291,7 @@ export function DocConversationPane({ storyId, docId }: Props) {
   const transcript = liveEntry?.transcript ?? [];
   const transcriptTotalCount = liveEntry?.transcriptTotalCount ?? 0;
   const loadingOlder = liveEntry?.loadingOlder ?? false;
-  const hasOlderEvents = transcript.length < transcriptTotalCount;
+  const hasOlderEvents = transcriptHasOlder(liveEntry);
 
   // Insight I.2 — per-iter working-notes archive
   // (`.forge/notes/iter-{N}.md`). Refetched when the iter count changes
@@ -648,6 +648,7 @@ export function DocConversationPane({ storyId, docId }: Props) {
               events={transcript}
               workItemId={workItemId}
               hasOlder={hasOlderEvents}
+              windowStartId={liveEntry?.windowStartId ?? null}
               loadingOlder={loadingOlder}
               totalCount={transcriptTotalCount}
               onLoadOlder={() => void useTaskLiveStore.getState().loadOlderEvents(workItemId)}

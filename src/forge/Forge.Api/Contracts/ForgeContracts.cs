@@ -1373,7 +1373,16 @@ public sealed record TaskExecutionSnapshot(
     /// Surfaced so the UI can colour-code amber deltas without its own
     /// constant.
     /// </summary>
-    long PromptBloatGrowthThreshold = 200_000);
+    long PromptBloatGrowthThreshold = 200_000,
+    /// <summary>
+    /// The oldest event id of <see cref="RecentTranscript"/>'s contiguous window,
+    /// not counting the older pinned events (prompts, iteration markers). The
+    /// client pages back from it; paging from the oldest pinned event skipped
+    /// everything between that event and the window.
+    /// </summary>
+    long? TranscriptWindowStartId = null,
+    /// <summary>The work item's first event id: older events exist while the window starts after it.</summary>
+    long? TranscriptFirstId = null);
 
 /// <summary>
 /// Phase 54 — one entry per iteration in

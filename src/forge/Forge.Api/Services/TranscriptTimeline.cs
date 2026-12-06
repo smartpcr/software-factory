@@ -37,6 +37,12 @@ public static class TranscriptTimeline
 
     private const int IdChunk = 500;
 
+    /// <summary>Raw rows read per query by <see cref="LoadNewestMergedAsync"/>.</summary>
+    private const int RawChunk = 1000;
+
+    /// <summary>The most raw rows one page of the step list reads.</summary>
+    private const int MaxRawRowsPerPage = 20_000;
+
     /// <summary>
     /// Reads the work item's timeline after event <paramref name="afterId"/>: the
     /// kept events in id order, and how many events there were before thinning.
@@ -124,6 +130,202 @@ public static class TranscriptTimeline
         }
 
         return ids;
+    }
+
+    /// <summary>
+    /// Reads the newest events of a work item before <paramref name="beforeId"/>
+    /// (all of them when null) for the step list, with each run of streamed
+    /// fragments merged (<see cref="MergeFragmentRuns"/>), until there are at
+    /// least <paramref name="size"/> merged events or the work item's start.
+    /// Counting merged events matters because fragments are about nine in ten of
+    /// the rows: a page of 500 raw rows covered only the last minutes of a turn
+    /// and hid every tool call before them (DSH-M4 Stage 9.2 e2e, 2026-12-05).
+    /// <c>WindowStartId</c> is the oldest raw id read, the cursor for the next
+    /// older page; null when there are no events.
+    /// </summary>
+    public static async Task<(List<TaskTranscriptEventRow> Rows, long? WindowStartId)> LoadNewestMergedAsync(
+        ProductDbContext db,
+        string workItemId,
+        long? beforeId,
+        int size,
+        CancellationToken ct)
+    {
+        var raw = new List<TaskTranscriptEventRow>();
+        var cursor = beforeId;
+        var merged = new List<TaskTranscriptEventRow>();
+        while (raw.Count < MaxRawRowsPerPage)
+        {
+            var query = db.TaskTranscriptEvents.AsNoTracking().Where(e => e.WorkItemId == workItemId);
+            if (cursor is long c)
+            {
+                query = query.Where(e => e.Id < c);
+            }
+
+            var chunk = await query.OrderByDescending(e => e.Id).Take(RawChunk).ToListAsync(ct);
+            if (chunk.Count == 0)
+            {
+                break;
+            }
+
+            raw.AddRange(chunk);
+            cursor = chunk[^1].Id;
+            merged = MergeFragmentRuns(raw.OrderBy(e => e.Id).ToList());
+            if (merged.Count >= size || chunk.Count < RawChunk)
+            {
+                break;
+            }
+        }
+
+        return (merged, raw.Count == 0 ? null : raw[^1].Id);
+    }
+
+    /// <summary>
+    /// Merges each run of streamed fragments (<see cref="IsFragment"/>) of one
+    /// agent into two events: the run's first fragment, carrying the text of
+    /// every fragment but the last, and its last fragment unchanged. The two keep
+    /// the run's start and end times, so the step list times answers as before
+    /// and joins the same text. A run is broken the way <see cref="KeepIds"/>
+    /// breaks it (another kind, or any other event of the same agent) and also
+    /// at a reply fragment that repeats the whole reply so far (the closing
+    /// event the step list uses to replace the fragments), which stays on its
+    /// own. Other events are returned unchanged, in id order.
+    /// </summary>
+    /// <param name="rows">Events in id order.</param>
+    public static List<TaskTranscriptEventRow> MergeFragmentRuns(IReadOnlyList<TaskTranscriptEventRow> rows)
+    {
+        // Each row's run: index of the run's first row, or -1 for a row in no run.
+        var runOf = new int[rows.Count];
+        var openRun = new Dictionary<string, (int First, int Last, string Kind, System.Text.StringBuilder Text)>();
+        for (var i = 0; i < rows.Count; i++)
+        {
+            var row = rows[i];
+            var key = row.AgentId ?? string.Empty;
+            runOf[i] = -1;
+            if (!IsFragment(row.Kind))
+            {
+                openRun.Remove(key);
+                continue;
+            }
+
+            var text = FragmentText(row.PayloadJson);
+            if (openRun.TryGetValue(key, out var run) && run.Kind == row.Kind)
+            {
+                var soFar = run.Text.ToString();
+                var repeatsWhole = IsReply(row.Kind) && soFar.Length > 0
+                    && text.Length >= soFar.Length && text.StartsWith(soFar, StringComparison.Ordinal);
+                if (!repeatsWhole)
+                {
+                    run.Text.Append(text);
+                    openRun[key] = (run.First, i, run.Kind, run.Text);
+                    runOf[i] = run.First;
+                    continue;
+                }
+
+                // The closing event is a run of its own; fragments after it start another.
+                openRun.Remove(key);
+                continue;
+            }
+
+            openRun[key] = (i, i, row.Kind, new System.Text.StringBuilder(text));
+            runOf[i] = i;
+        }
+
+        // The last row of each run, by its first row.
+        var lastOf = new Dictionary<int, int>();
+        for (var i = 0; i < rows.Count; i++)
+        {
+            if (runOf[i] >= 0)
+            {
+                lastOf[runOf[i]] = i;
+            }
+        }
+
+        var result = new List<TaskTranscriptEventRow>(rows.Count);
+        for (var i = 0; i < rows.Count; i++)
+        {
+            var first = runOf[i];
+            if (first < 0 || (first == i && lastOf[i] == i))
+            {
+                result.Add(rows[i]);
+                continue;
+            }
+
+            var last = lastOf[first];
+            if (i == last)
+            {
+                result.Add(rows[i]);
+            }
+            else if (i == first)
+            {
+                var text = new System.Text.StringBuilder();
+                for (var j = first; j < last; j++)
+                {
+                    if (runOf[j] == first)
+                    {
+                        text.Append(FragmentText(rows[j].PayloadJson));
+                    }
+                }
+
+                result.Add(WithText(rows[i], text.ToString()));
+            }
+
+            // A fragment inside the run is carried by the run's first row.
+        }
+
+        return result;
+    }
+
+    /// <summary>The streamed reply kinds, whose closing event repeats the whole reply.</summary>
+    private static bool IsReply(string kind) => kind is "task.token" or "story.agent-token";
+
+    private static string FragmentText(string payloadJson)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(string.IsNullOrEmpty(payloadJson) ? "{}" : payloadJson);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var name in new[] { "text", "delta" })
+                {
+                    if (doc.RootElement.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String)
+                    {
+                        return v.GetString() ?? string.Empty;
+                    }
+                }
+            }
+        }
+        catch (JsonException)
+        {
+        }
+
+        return string.Empty;
+    }
+
+    private static TaskTranscriptEventRow WithText(TaskTranscriptEventRow row, string text)
+    {
+        System.Text.Json.Nodes.JsonObject payload;
+        try
+        {
+            payload = System.Text.Json.Nodes.JsonNode.Parse(string.IsNullOrEmpty(row.PayloadJson) ? "{}" : row.PayloadJson) as System.Text.Json.Nodes.JsonObject
+                ?? new System.Text.Json.Nodes.JsonObject();
+        }
+        catch (JsonException)
+        {
+            payload = new System.Text.Json.Nodes.JsonObject();
+        }
+
+        payload.Remove("delta");
+        payload["text"] = text;
+        return new TaskTranscriptEventRow
+        {
+            Id = row.Id,
+            WorkItemId = row.WorkItemId,
+            Kind = row.Kind,
+            AgentId = row.AgentId,
+            CrewId = row.CrewId,
+            PayloadJson = payload.ToJsonString(),
+            At = row.At,
+        };
     }
 
     /// <summary>
