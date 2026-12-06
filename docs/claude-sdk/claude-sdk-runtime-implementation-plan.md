@@ -1,8 +1,11 @@
 # Claude SDK runtime on the official Anthropic C# SDK — implementation plan
 
-Status: **all four stages done** (2026-12-05). Stages 1–3 are built, tested
-and live-accepted. Stage 4 removed the old transport the same day, at the
-operator's request, instead of after one release. Design:
+Status: **all four stages done and deployed** (2026-12-05). Stages 1–3 are
+built, tested and live-accepted. Stage 4 removed the old transport the same
+day, at the operator's request, instead of after one release. The last
+commit, `498ccfbc`, is on `origin/main`, and Forge.Api runs it. The design's
+[Final state](claude-sdk-runtime-design.md#final-state-2026-12-05) section
+lists what the runtime does now and what is still open. Design:
 [claude-sdk-runtime-design.md](claude-sdk-runtime-design.md). Outcome (O),
 decision (D), deliverable (B), test (T) and live-check (E) IDs refer to the
 design.
@@ -12,17 +15,20 @@ design.
 ```
 Stage 1 (B1, B2, B3, local tests) ──► Stage 2 (B4 accounting) ──► Stage 3 (E1, E2 live)
                                                                      │
-                                              one release later ──► Stage 4 (B6 remove old path)
+                                    same day (operator's call) ──► Stage 4 (B6 remove old path)
 ```
 
 - **Build dependencies:** B2 needs B1; B3 and B4 need B2; B6 needs E2
-  accepted and one release in production.
-- **Runtime prerequisite:** an Anthropic API key in
-  `Forge:Agents:AnthropicApiKey`. Without it every Claude SDK turn fails, as
-  today.
-- **Enabling:** `ClaudeSdkTransport` defaults to `sdk` once Stage 3 passes.
-  Until then it defaults to `http`, so a merged Stage 1 changes nothing for a
-  running Forge.
+  accepted and one release in production. The operator waived the release
+  wait on 2026-12-05.
+- **Runtime prerequisites:** an Anthropic API key, now read at startup from
+  the file named by `Forge:Agents:AnthropicApiKeyFile` (or set directly in
+  `Forge:Agents:AnthropicApiKey`); and `claude` in
+  `Forge:BackendPolicy:AllowedBackends`, which ships as `copilot` only.
+  Without either, no Claude SDK turn runs.
+- **Enabling:** `ClaudeSdkTransport` defaulted to `http` until Stage 3
+  passed, so a merged Stage 1 changed nothing for a running Forge. It then
+  defaulted to `sdk` (`03152f4a`), and Stage 4 removed it (`498ccfbc`).
 - **Priority:** P0 = Stages 1 and 3, P1 = Stage 2, P2 = Stage 4. Priority
   sets order only; every stage keeps its completion criteria.
 
@@ -75,7 +81,7 @@ events, chosen by a setting that defaults to the old transport.
 runs a Claude SDK turn as before. "Built" here is not "done": the live checks
 are in Stage 3.
 
-*Recorded 2026-12-05 (Stage 1 build, uncommitted at the time of writing):*
+*Recorded 2026-12-05 (Stage 1 build, committed as `0b8195d1`):*
 - Package: `Anthropic` 13.17.0, the newest on nuget.org that day.
 - Step 9: `xhigh` is sendable. 13.17.0's `Effort` enum has `Xhigh`, and the
   field takes the raw string; T1 checks every level.
@@ -95,8 +101,8 @@ are in Stage 3.
   and `AgentRuntimeTests` (1) are in seeded-data and auth checks that never
   reach the Claude runtime; they match the failures already seen with the
   uncommitted test-factory changes in the working tree.
-- `manual` check: not done. It needs a Forge.Api restart (operator approval)
-  and a configured Anthropic key.
+- `manual` check: not done at build time (it needed a restart and a key);
+  passed in Stage 3, restart 1 (ledger row 22495).
 
 ## Stage 2 — token counts and cost (P1)
 
@@ -114,7 +120,8 @@ are in Stage 3.
 
 *Exit evidence:* T2 results; the fixture's usage and the computed cost.
 
-*Recorded 2026-12-05 (Stage 2 build):*
+*Recorded 2026-12-05 (Stage 2 build, `ce469e5b`; the endpoint change below
+in `eb30f4b7`):*
 - Prices: Anthropic's pricing page
   (https://platform.claude.com/docs/en/about-claude/pricing, read
   2026-12-05) lists Opus 4.7 at $5 input / $25 output, 5-minute cache writes
@@ -202,7 +209,8 @@ restarts; nothing run yet):*
 
 *Recorded 2026-12-05 (Stage 3 run, operator-approved):*
 - **Build.** Commit `f2e703d4`, plus the runner's per-turn log line (message ID
-  and usage, no text), uncommitted while running. `Anthropic` 13.17.0. Key
+  and usage, no text), uncommitted while running and committed in
+  `03152f4a`. `Anthropic` 13.17.0. Key
   loaded from the key file (Settings: `apiKeySource: file`).
 - **Policy, only during the checks.** Restarts 1 and 2 set
   `Forge__BackendPolicy__AllowedBackends__1=claude` in the server's
@@ -255,8 +263,9 @@ restarts; nothing run yet):*
   estimated 7 input / 1 output tokens ($0.000012), though Anthropic does not
   bill a 400. The dispatcher's failure fallback estimated from characters
   because the runner reported no usage. Now a request Anthropic refuses with
-  an API error before any reply starts records 0 tokens and $0 on both
-  transports (`ClaudeSdkRunner.RejectedFailure`). A dropped connection with
+  an API error before any reply starts records 0 tokens and $0
+  (`ClaudeSdkRunner.RejectedFailure`, `498ccfbc`; built for both transports,
+  only the SDK one remains). A dropped connection with
   no answer keeps the estimate, because whether Anthropic processed it is
   unknown. A reply that fails part-way keeps the usage Anthropic reported.
   Tests: the T2 API-error cases, the HTTP-transport refusal, and the
@@ -265,14 +274,14 @@ restarts; nothing run yet):*
   - Local sign-in returned a transient 403 once; a retry succeeded.
   - At phone width the whole app shell, not this card, is wider than the
     screen.
-- **Step 7.** `ClaudeSdkTransport` now defaults to `sdk` (built and tested,
-  awaiting commit). It takes effect at the next Forge.Api restart. Claude
-  turns still need `claude` in `Forge:BackendPolicy:AllowedBackends`.
+- **Step 7.** `ClaudeSdkTransport` defaulted to `sdk` in `03152f4a`, which
+  was pushed and deployed by the next restart. Claude turns still need
+  `claude` in `Forge:BackendPolicy:AllowedBackends`.
 
 ## Stage 4 — remove the old transport (P2)
 
 *Result:* one transport left. *Entry:* Stage 3 accepted and one release in
-production without a switch back.
+production without a switch back (the release wait was waived; see below).
 
 1. Delete `RunClaudeSdk`'s hand-written body and `WithClaudeEffort`'s JSON
    path; keep the dispatcher case pointing at `ClaudeSdkRunner`.
@@ -281,7 +290,7 @@ production without a switch back.
 
 *Exit evidence:* build commit and test results.
 
-*Recorded 2026-12-05 (Stage 4 build):*
+*Recorded 2026-12-05 (Stage 4 build, `498ccfbc`):*
 - **Timing.** The operator asked for Stage 4 the same day instead of after
   one release. The switch-back setting is gone, so returning to the old
   transport now means reverting the commit.
@@ -320,12 +329,33 @@ production without a switch back.
   `AgentRuntimeTests`. The one failure, `PauseAgent_Without_PO_Returns_403`,
   fails the same way without this change: it comes from the uncommitted
   test-factory edits in the working tree.
+- **Deployed.** Pushed to `origin/main` and Forge.Api restarted on it at
+  20:14 on 2026-12-05, with the operator's approval; the build had no
+  errors. Checked on the running server afterwards:
+  - the backend policy reads `copilot` only;
+  - all eight crews are Copilot · SDK;
+  - Settings → Agent providers → Claude reports the key from the file and
+    the Claude CLI signed in, and no longer reports a transport.
+- **Not run live.** No Claude turn ran on `498ccfbc`: the shipped policy
+  blocks Claude and no spend was approved. The SDK path itself is unchanged
+  from the live-accepted build. The $0 refused-request rule is proven by the
+  T2 API-error tests only.
 
 ## Status
 
-| Stage | Design | Built | Local tests | Live acceptance |
-|---|---|---|---|---|
-| 1 | done | built | T1, T3, T4 pass | `manual` check passed 2026-12-05 |
-| 2 | done | built | T1–T4 pass | E1 usage and cost passed 2026-12-05 |
-| 3 | done | default switched to `sdk` | T1–T4 pass | E1, E2 passed 2026-12-05 |
-| 4 | done | built (old transport removed) | T1–T4 and defaults tests pass | not needed: no new runtime behaviour |
+| Stage | Commit | Design | Built | Local tests | Live acceptance | Deployed |
+|---|---|---|---|---|---|---|
+| 1 | `0b8195d1` | done | built | T1, T3, T4 pass | `manual` check passed 2026-12-05 | yes |
+| 2 | `ce469e5b`, `eb30f4b7` | done | built | T1–T4 pass | E1 usage and cost passed 2026-12-05 | yes |
+| 3 | `f2e703d4`, `03152f4a` | done | default switched to `sdk` | T1–T4 pass | E1, E2 passed 2026-12-05 | yes |
+| 4 | `498ccfbc` | done | built (old transport removed) | T1–T4 and defaults tests pass | none required; deployed config checked; no Claude turn run on this build | yes, 2026-12-05 20:14 |
+
+### Follow-ups (outside this plan)
+
+- Optional live recheck of the $0 refused-request rule: one Haiku 4.5 call
+  with effort `low`. Needs `claude` allowed in the policy, a restart and the
+  operator's approval to spend.
+- At phone width the whole app shell is wider than the screen (predates this
+  work).
+- Thinking (design D9), tools (Phase 13.4a) and adding newer models to the
+  catalog each need their own design.

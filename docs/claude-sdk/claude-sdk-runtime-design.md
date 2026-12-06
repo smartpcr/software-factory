@@ -1,10 +1,12 @@
 # Claude SDK runtime on the official Anthropic C# SDK — design
 
-Status: **done 2026-12-05.** The SDK transport, token counts and cost are
-built, tested and live-accepted (E1, E2). The old hand-written transport and
-its setting were removed the same day at the operator's request (B6), so the
-Claude SDK runtime has one transport. Copilot remains every agent's default
-runtime. Companion plan:
+Status: **done and deployed 2026-12-05.** The SDK transport, token counts
+and cost are built, tested and live-accepted (E1, E2). The old hand-written
+transport and its setting were removed the same day at the operator's request
+(B6), so the Claude SDK runtime has one transport. The last commit,
+`498ccfbc`, is on `origin/main` and running in Forge.Api. Copilot remains
+every agent's default runtime. See [Final state](#final-state-2026-12-05).
+Companion plan:
 [claude-sdk-runtime-implementation-plan.md](claude-sdk-runtime-implementation-plan.md).
 
 ## Summary
@@ -38,12 +40,59 @@ reports, and it records what stays out of scope, chiefly tools.
 - **Prompt cache** — Anthropic keeps a prefix of the request for five minutes.
   A later request with the same prefix costs about a tenth for that part. The
   runtime marks the agent's instructions and its previous turns as cacheable.
-- **API version** — the `anthropic-version` header. The runtime sends
-  `2023-06-01` today; the SDK's 13.x releases send `2026-10-21`.
+- **API version** — the `anthropic-version` header. The runtime sent
+  `2023-06-01` before this change; it now sends `2026-10-21`, the version the
+  SDK's 13.x releases send.
 
-## Where things stand (verified 2026-12-05)
+## Final state (2026-12-05)
 
-| Area | Today | Source |
+What the Claude SDK runtime does now, on commit `498ccfbc`:
+
+| Area | Now | Where |
+|---|---|---|
+| Transport | Anthropic's C# SDK (`Anthropic` 13.17.0, pinned); one client per turn on the HTTP client factory's pooled connection. The hand-written transport is gone. | `Agents/ClaudeSdkRunner.cs`, `AgentRunnerDispatcher.RunClaudeSdk` |
+| API version and key | `anthropic-version: 2026-10-21`; key sent as `Authorization: Bearer`; no beta header | the SDK (T4) |
+| Key source | Read at startup from the file named by `Forge:Agents:AnthropicApiKeyFile` (`%USERPROFILE%\.secrets\agent_subscription`); an explicit `AnthropicApiKey` wins. Settings shows where the key came from, never the key. | `AnthropicApiKeyFile.cs`, `Program.cs`, `appsettings.json` |
+| Retries | The SDK's, honouring `retry-after`; attempt count from `MaxRetries` | D4 |
+| Prompt cache | Agent instructions and the last earlier turn marked `ephemeral`, as before | D6 |
+| Effort | `OutputConfig.Effort`, every level including `xhigh`; a level a model rejects fails the turn with Anthropic's reason | D7 |
+| Tokens and cost | Input and cache tokens from the start event, output from the delta; priced at the catalog rates with cache writes at 1.25× and reads at 0.1× input; Opus 4.7 at $5 / $25 | D8 |
+| Refused request | An API error before any reply records 0 tokens and $0 | `ClaudeSdkRunner.RejectedFailure` |
+| Direct invocation | `POST /api/agents/{agentId}/invocations` runs the agent's runtime (agent override, then crew, then Copilot · SDK), accepts `reasoningEffort`, and records the runner's cost and cache tokens | `AgentsEndpoints.ResolveRuntime`, `LedgerCost` |
+| Settings | The Claude card shows a CLI panel (sign-in from `claude auth status`) and an SDK panel (key source) | `AgentProvidersPanel.tsx` |
+| Defaults | Every crew and new agent runs Copilot · SDK. The shipped backend policy allows only `copilot`, so no Claude turn runs until an operator adds `claude` to `Forge:BackendPolicy:AllowedBackends`. | `appsettings.json`, `AgentRuntimeDefaultsTests` |
+| Claude CLI runtime | Unchanged: `claude --print` with model, effort and the prompt on stdin | `AgentRuntimeDefaultsTests` |
+| Undo | No setting any more; reverting `498ccfbc` brings back the hand-written transport | B6 |
+
+**Delivery record.** All on `main`, pushed to `origin/main`:
+
+| Commit | What it delivered |
+|---|---|
+| `0b8195d1` | Stage 1: SDK transport behind a setting (B1, B2, B3; T1, T3, T4) |
+| `ce469e5b` | Stage 2: cache tokens and their cost, Opus 4.7 price (B4; T2) |
+| `eb30f4b7` | Direct invocations record the runner's cost and cache tokens (D8) |
+| `f2e703d4` | Direct invocations run the agent's runtime; key file; Claude sign-in in Settings |
+| `03152f4a` | Stage 3: live evidence recorded, SDK made the default transport |
+| `498ccfbc` | Stage 4: old transport removed (B6); refused requests at $0; defaults pinned by tests |
+
+**Deployed.** Forge.Api was restarted on `498ccfbc` at 20:14 on 2026-12-05
+with the operator's approval. After the restart: the backend policy reads
+`copilot` only, all eight crews are Copilot · SDK, Settings reports the key
+from the file and the Claude CLI signed in, and the transport field is gone.
+No Claude turn ran on this build: the shipped policy blocks Claude, and no
+spend was approved for it.
+
+**Still open** (none blocks this design):
+- The $0 refused-request rule is proven by local tests only; a one-call
+  live recheck (Haiku 4.5 with effort `low`) would need `claude` allowed, a
+  restart and a little spend.
+- At phone width the whole app shell, not the Claude card, is wider than the
+  screen. It predates this work.
+- Thinking (D9), tools (Phase 13.4a) and the newer models stay out of scope.
+
+## Where things stood before this change (verified 2026-12-05)
+
+| Area | Before | Source |
 |---|---|---|
 | Transport | Raw `HttpClient`, `POST /v1/messages`, `stream: true`, line-by-line SSE parse | `AgentRunnerDispatcher.RunClaudeSdk` |
 | Reply | Only `content_block_delta` text becomes `Token` events | same |
@@ -59,8 +108,7 @@ reports, and it records what stays out of scope, chiefly tools.
 | Tests | No test exercises the runtime end to end | `Forge.Api.Tests` |
 | Use | All four crews run Copilot SDK; the workstream override switches Claude to the CLI, not the SDK | Crews view, `WorkstreamAgentOverrides.Apply` |
 
-The last row matters for priority: today almost nothing runs on this
-runtime, so the change is low risk, and its value is in making the runtime
+The last row mattered for priority: almost nothing ran on this runtime, so the change is low risk, and its value is in making the runtime
 correct and maintainable before anything depends on it.
 
 ## A. What we want to achieve
@@ -86,7 +134,7 @@ engineers who maintain `AgentRunnerDispatcher`.
 | O2 | The chosen effort reaches Anthropic through the SDK's typed request, including `xhigh` | The request carries the effort; a level a model rejects fails the turn with Anthropic's reason |
 | O3 | The runtime sends a current API version on purpose | Requests carry `anthropic-version: 2026-10-21`, and nothing in the request breaks under it |
 | O4 | Token counts and cost are right | Input, output and cache tokens match Anthropic's usage; Opus 4.7 is priced at $5 / $25 |
-| O5 | The change can be undone without a deploy | A setting switches back to the hand-written transport for one release |
+| O5 | The change can be undone without a deploy | A setting switches back to the hand-written transport for one release. *Held through E2, then retired at Stage 4 by the operator; undo is now a revert of `498ccfbc`.* |
 
 ### Non-goals
 
@@ -130,6 +178,9 @@ differently against the live API.
 *Tradeoff:* two code paths for one release; the old one is deleted in the
 release after acceptance (P6 in the plan).
 *Supports:* O5. *Verified by:* T3, E2.
+*Outcome:* E2 passed and the setting defaulted to `sdk` after Stage 3. The
+operator then asked for Stage 4 the same day, so the release-long fallback
+was dropped and the setting removed (`498ccfbc`).
 
 **D4 — Let the SDK retry; map its errors to `Failed`.**
 *Choice:* set the client's `MaxRetries` from `AgentRunnerOptions.MaxRetries`
@@ -204,10 +255,10 @@ It gets its own design when wanted.
 |---|---|---|---|---|---|---|
 | B1 | Forge can call Anthropic through the SDK | Add the pinned package; build an `AnthropicClient` per turn from `AnthropicApiKey`, `AnthropicBaseUrl`, `MaxRetries` and `WallClockBudget`, on the HTTP client factory's pooled connection, so a changed setting applies on the next turn without a restart | `Directory.Packages.props`, `Forge.Api.csproj`, `Agents/ClaudeSdkRunner.cs` | — | P0 | Builds; a captured request carries the configured key and endpoint (T4) |
 | B2 | Claude SDK turns run on the SDK with today's events | `ClaudeSdkRunner`: build `MessageCreateParams` (model, max tokens, cached instructions, replayed turns with the cache mark, effort); stream with `CreateStreaming`; text deltas become `Token`; usage becomes `Finished`; SDK errors become `Failed` | `Agents/ClaudeSdkRunner.cs` (new), `AgentRunnerDispatcher.cs` | B1 | P0 | T1, T2 pass |
-| B3 | Switch back without a deploy | `ClaudeSdkTransport` setting; dispatcher picks `ClaudeSdkRunner` or the old method | `AgentRunnerOptions.cs`, `AgentRunnerDispatcher.cs` | B2 | P0 | T3 passes |
+| B3 | Switch back without a deploy | `ClaudeSdkTransport` setting; dispatcher picks `ClaudeSdkRunner` or the old method | `AgentRunnerOptions.cs`, `AgentRunnerDispatcher.cs` | B2 | P0 | T3 passes. *Done, then removed by B6.* |
 | B4 | Correct tokens and cost | Usage from `message_start` + `message_delta`, cache tokens included; Opus 4.7 price fixed | `ClaudeSdkRunner.cs`, `models.json` | B2 | P1 | T2 passes; E1 matches Anthropic's usage |
 | B5 | Proof | Unit, fixture and live checks below | `Forge.Api.Tests` | B2–B4 | P0 | Section C passes |
-| B6 | One transport left | Delete the hand-written method and the setting | `AgentRunnerDispatcher.cs`, `AgentRunnerOptions.cs` | E2 accepted, one release later | P2 | Build and T1–T4 pass without it |
+| B6 | One transport left | Delete the hand-written method and the setting | `AgentRunnerDispatcher.cs`, `AgentRunnerOptions.cs` | E2 accepted, one release later (wait waived by the operator 2026-12-05) | P2 | Build and T1–T4 pass without it. *Done in `498ccfbc`.* |
 
 ## C. How we prove it
 
@@ -217,8 +268,8 @@ It gets its own design when wanted.
 |---|---|---|---|
 | T1 | The request is built as today, plus effort | B2, D6, D7 | Model, max tokens, instructions with the cache mark, replayed turns with the mark on the last one, `OutputConfig.Effort` for each level, `xhigh` included or refused with a clear reason, no effort when none is chosen |
 | T2 | Stream and errors map to the same events | B2, B4, D4 | Against a recorded SSE fixture played back by an in-process HTTP handler (no network): the text becomes the same `Token` sequence as the old parser produced; `Finished` carries input, output and cache tokens and the cost; 429, 529, 400 and a dropped connection become `Failed` with the status and message |
-| T3 | The setting chooses the transport | B3 | `sdk` runs `ClaudeSdkRunner`; `http` runs the old method; both give the same events for the same fixture |
-| T4 | Client and version | B1, D5 | A captured request goes to the configured base URL with `Authorization: Bearer <configured key>`, `anthropic-version: 2026-10-21` and no beta header; the `http` transport still sends its own version and beta header |
+| T3 | The setting chooses the transport | B3 | `sdk` runs `ClaudeSdkRunner`; `http` runs the old method; both give the same events for the same fixture. *Since Stage 4, only the SDK half remains.* |
+| T4 | Client and version | B1, D5 | A captured request goes to the configured base URL with `Authorization: Bearer <configured key>`, `anthropic-version: 2026-10-21` and no beta header; the `http` transport still sends its own version and beta header. *Since Stage 4, only the SDK half remains.* |
 
 ### Live checks against Anthropic (E)
 
@@ -244,6 +295,8 @@ only with the operator's approval.
 - *When:* set `ClaudeSdkTransport = http`, restart, repeat one E1 call.
 - *Then:* the turn succeeds through the old transport with the same events.
 - *Cleanup:* set it back to `sdk` and restart.
+- *Result:* passed 2026-12-05 (plan Stage 3, restart 1). The setting was
+  removed at Stage 4, so E2 can no longer be run.
 
 ### Evidence to record
 
