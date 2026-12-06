@@ -190,6 +190,11 @@ public sealed class BuildSyncJob : BackgroundService
         return (lastBuildSyncByPr, intervals);
     }
 
+    /// <summary>True when a save failed on a unique index (SQLite error 19, constraint).</summary>
+    internal static bool IsUniqueViolation(DbUpdateException ex) =>
+        ex.InnerException is Microsoft.Data.Sqlite.SqliteException { SqliteErrorCode: 19 } sqlite
+        && sqlite.Message.Contains("UNIQUE", StringComparison.Ordinal);
+
     /// <summary>Run a single-PR sweep on demand (operator override + tests).</summary>
     public async Task RunSweepForAsync(string prId, CancellationToken ct)
     {
@@ -283,14 +288,28 @@ public sealed class BuildSyncJob : BackgroundService
                         IsActive = isActive,
                     };
                     db.Builds.Add(existing);
-                    if (canonState == "failed" || canonState == "partially-succeeded")
+                    try
                     {
-                        transitionedToFailed.Add(0); // resolved after SaveChanges below.
+                        await db.SaveChangesAsync(ct);
                     }
-                    await db.SaveChangesAsync(ct);
+                    catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+                    {
+                        // A parallel sweep inserted this build first: two
+                        // active PRs on one branch, or two products whose
+                        // sweeps share one database (a product without its
+                        // own file uses the control DB). That sweep owns the
+                        // new row and any failure handling for it; the next
+                        // sweep updates it as an existing build.
+                        db.Entry(existing).State = EntityState.Detached;
+                        this.logger.LogDebug(
+                            "Build {Provider}/{BuildId} for PR {PrId} was inserted by a parallel sweep; skipped.",
+                            s.Provider, s.ProviderBuildId, c.PrId);
+                        continue;
+                    }
+
                     if (canonState == "failed" || canonState == "partially-succeeded")
                     {
-                        transitionedToFailed[^1] = existing.Id;
+                        transitionedToFailed.Add(existing.Id);
                     }
                 }
                 else

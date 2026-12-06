@@ -28,16 +28,9 @@ public sealed class BuildSyncScheduleQueryTests
     [Fact]
     public async Task Loads_each_PRs_last_build_sync_and_each_repos_interval()
     {
-        await using var conn = new SqliteConnection("Data Source=:memory:");
-        await conn.OpenAsync();
-        await using var db = new ProductDbContext(new DbContextOptionsBuilder<ProductDbContext>().UseSqlite(conn).Options);
-        foreach (var stmt in db.Database.GenerateCreateScript().Split(';', StringSplitOptions.RemoveEmptyEntries))
-        {
-            if (stmt.Trim().Length > 0)
-            {
-                await db.Database.ExecuteSqlRawAsync(stmt.Trim());
-            }
-        }
+        var (conn, db) = await NewProductDbAsync();
+        await using var _ = conn;
+        await using var __ = db;
 
         db.Repos.Add(new RepoRow { Id = "r1", ProductId = "p", Kind = "github", RemoteUrl = "u1", DisplayName = "r1", CloneRoot = "c1", BuildSyncIntervalSeconds = 120 });
         db.Repos.Add(new RepoRow { Id = "r2", ProductId = "p", Kind = "github", RemoteUrl = "u2", DisplayName = "r2", CloneRoot = "c2" });
@@ -58,4 +51,50 @@ public sealed class BuildSyncScheduleQueryTests
         Assert.Equal(120, intervals["r1"]);
         Assert.Null(intervals["r2"]);
     }
-}
+
+    /// <summary>
+    /// A parallel sweep that inserted the same build first (two active PRs on
+    /// one branch; two products sharing the control DB) is recognised and
+    /// skipped; any other constraint failure is not.
+    /// </summary>
+    [Fact]
+    public async Task Recognises_a_duplicate_build_insert_and_nothing_else()
+    {
+        var (conn, db) = await NewProductDbAsync();
+        await using var _ = conn;
+        await using var __ = db;
+
+        // Production's unique index comes from Phase31Migration, not the EF model.
+        await db.Database.ExecuteSqlRawAsync(
+            "CREATE UNIQUE INDEX IF NOT EXISTS UX_builds_Provider_ProviderBuildId ON builds (Provider, ProviderBuildId)");
+        db.Builds.Add(new BuildRow { Provider = "github", ProviderBuildId = "run-1", PrId = "pr38", RepoId = "r1" });
+        await db.SaveChangesAsync();
+
+        var duplicate = new BuildRow { Provider = "github", ProviderBuildId = "run-1", PrId = "pr39", RepoId = "r1" };
+        db.Builds.Add(duplicate);
+        var unique = await Assert.ThrowsAsync<DbUpdateException>(() => db.SaveChangesAsync());
+        Assert.True(BuildSyncJob.IsUniqueViolation(unique));
+        db.Entry(duplicate).State = EntityState.Detached;
+
+        var missingState = new BuildRow { Provider = "github", ProviderBuildId = "run-2", PrId = "pr39", RepoId = "r1", State = null! };
+        db.Builds.Add(missingState);
+        var notNull = await Assert.ThrowsAsync<DbUpdateException>(() => db.SaveChangesAsync());
+        Assert.False(BuildSyncJob.IsUniqueViolation(notNull));
+    }
+
+    private static async Task<(SqliteConnection Conn, ProductDbContext Db)> NewProductDbAsync()
+    {
+        var conn = new SqliteConnection("Data Source=:memory:");
+        await conn.OpenAsync();
+        var db = new ProductDbContext(new DbContextOptionsBuilder<ProductDbContext>().UseSqlite(conn).Options);
+        foreach (var stmt in db.Database.GenerateCreateScript().Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (stmt.Trim().Length > 0)
+            {
+                await db.Database.ExecuteSqlRawAsync(stmt.Trim());
+            }
+        }
+
+        return (conn, db);
+    }
+}
