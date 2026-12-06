@@ -70,9 +70,9 @@ public sealed class ClaudeSdkRunner
     }
 
     /// <summary>
-    /// True when the setting selects this runner. Anything other than
-    /// <c>sdk</c> (including an unset or misspelt value) keeps the
-    /// hand-written transport.
+    /// True when the setting selects this runner (the default). Anything
+    /// other than <c>sdk</c> (<c>http</c>, an empty or misspelt value) uses
+    /// the hand-written transport.
     /// </summary>
     public static bool IsSelected(AgentRunnerOptions options)
         => string.Equals(options.ClaudeSdkTransport?.Trim(), TransportSdk, StringComparison.OrdinalIgnoreCase);
@@ -182,6 +182,7 @@ public sealed class ClaudeSdkRunner
 
         using var client = this.CreateClient(apiKey, settings);
         var usage = new ClaudeUsage(0, 0, 0, 0);
+        string? messageId = null;
         var outputChars = 0;
         string? failReason = null;
 
@@ -216,6 +217,7 @@ public sealed class ClaudeSdkRunner
                 }
                 else if (streamEvent.TryPickStart(out var start))
                 {
+                    messageId = start.Message.ID;
                     var startUsage = start.Message.Usage;
                     usage = new ClaudeUsage(
                         startUsage.InputTokens,
@@ -240,6 +242,22 @@ public sealed class ClaudeSdkRunner
         }
 
         var cost = ComputeCost(model, usage);
+
+        // Anthropic's id for the reply plus its usage, so a turn can be
+        // matched to Anthropic's records (and checked against agent_usage).
+        // No prompt or reply text is logged.
+        this.log.LogInformation(
+            "Claude SDK turn {MessageId} on {Model} (effort {Effort}): input {InputTokens}, cache write {CacheWriteTokens}, cache read {CacheReadTokens}, output {OutputTokens}, cost {CostUsd} USD{Failure}",
+            messageId ?? "(none)",
+            model.Id,
+            string.IsNullOrWhiteSpace(context.ReasoningEffort) ? "default" : context.ReasoningEffort,
+            usage.InputTokens,
+            usage.CacheWriteTokens,
+            usage.CacheReadTokens,
+            usage.OutputTokens,
+            cost,
+            failReason is null ? string.Empty : $"; failed: {failReason}");
+
         var cacheRead = usage.CacheReadTokens > 0 ? usage.CacheReadTokens : (long?)null;
         var cacheWrite = usage.CacheWriteTokens > 0 ? usage.CacheWriteTokens : (long?)null;
 

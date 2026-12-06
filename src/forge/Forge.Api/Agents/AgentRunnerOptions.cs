@@ -32,14 +32,15 @@ public sealed class AgentRunnerOptions
 
     /// <summary>
     /// Which transport the Claude · SDK runtime uses. <c>sdk</c> runs
-    /// <see cref="ClaudeSdkRunner"/> on Anthropic's official C# SDK; <c>http</c>
-    /// (the default until the live checks pass) keeps the hand-written
-    /// <c>/v1/messages</c> client. Both give the same agent events, so an
-    /// operator can switch back without a deploy. <see cref="AnthropicApiVersion"/>
-    /// applies to <c>http</c> only; the SDK sends its own version (2026-10-21).
-    /// Bind via <c>Forge:Agents:ClaudeSdkTransport</c>.
+    /// <see cref="ClaudeSdkRunner"/> on Anthropic's official C# SDK (the
+    /// default since the live checks passed on 2026-12-05); <c>http</c> keeps
+    /// the hand-written <c>/v1/messages</c> client for one release. Both give
+    /// the same agent events, so an operator can switch back without a deploy.
+    /// <see cref="AnthropicApiVersion"/> applies to <c>http</c> only; the SDK
+    /// sends its own version (2026-10-21). Bind via
+    /// <c>Forge:Agents:ClaudeSdkTransport</c>.
     /// </summary>
-    public string ClaudeSdkTransport { get; set; } = ClaudeSdkRunner.TransportHttp;
+    public string ClaudeSdkTransport { get; set; } = ClaudeSdkRunner.TransportSdk;
 
     /// <summary>Default per-invocation wall-clock budget.</summary>
     public TimeSpan WallClockBudget { get; set; } = TimeSpan.FromMinutes(10);

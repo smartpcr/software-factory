@@ -1,8 +1,8 @@
 # Claude SDK runtime on the official Anthropic C# SDK — implementation plan
 
-Status: **Stages 1 and 2 built and locally tested**, including the
-direct-invocation ledger change; Stage 1's `manual` check and Stages 3–4
-open. Design:
+Status: **Stages 1–3 done**: built, locally tested, and live-accepted on
+2026-12-05 (E1, E2 and Stage 1's `manual` check pass). Stage 4 (remove the
+old transport) waits one release. Design:
 [claude-sdk-runtime-design.md](claude-sdk-runtime-design.md). Outcome (O),
 decision (D), deliverable (B), test (T) and live-check (E) IDs refer to the
 design.
@@ -200,6 +200,69 @@ restarts; nothing run yet):*
 - **Agents mid-turn.** At the first planned restart, Q2 and DC (crew-qa) were
   mid-turn; the operator chose to restart later.
 
+*Recorded 2026-12-05 (Stage 3 run, operator-approved):*
+- **Build.** Commit `f2e703d4`, plus the runner's per-turn log line (message ID
+  and usage, no text), uncommitted while running. `Anthropic` 13.17.0. Key
+  loaded from the key file (Settings: `apiKeySource: file`).
+- **Policy, only during the checks.** Restarts 1 and 2 set
+  `Forge__BackendPolicy__AllowedBackends__1=claude` in the server's
+  environment (`AllowedBackends` = `copilot, claude`). `appsettings.json`
+  was not edited. Restart 3 dropped it, and the policy reads `copilot` again.
+- **Fixture.** A scratch crew, `livecheck-claude-sdk`, with no effort, no
+  assigned work, a $5 daily budget and a concurrency of 1. A scratch agent,
+  `LC-SDK`, with a `claude`/`sdk` override. The system prompt was about 5,000
+  tokens of fixed filler, so every model can cache it (minimums: Opus 4.7
+  2,048, Sonnet 4.6 1,024, Haiku 4.5 4,096). The user turn was
+  "Reply with exactly the word: ok". Calls went through
+  `POST /api/agents/LC-SDK/invocations`.
+- **Restart 1 (`http`): Stage 1's manual check and E2.** Ledger row 22495:
+  `finished`, provider `claude`, 51 input and 6 output tokens, $0.000405,
+  which is 51 × $5 + 6 × $25 per million, the corrected Opus price.
+  Anthropic's `count_tokens` for the same request gave 51
+  (`req_011Chjm62MLiBykhM6HggKrC`). E2 ran here, before E1 rather than after.
+  It is the same `http` code path that switching back selects.
+- **Restart 2 (`sdk`): E1.** All rows `finished` unless noted.
+
+  | Row | Model | Effort | Anthropic message | Input | Cache write | Cache read | Output | Cost (USD) |
+  |---|---|---|---|---|---|---|---|---|
+  | 22497 | Opus 4.7 | none | `msg_011ChjmDZBwAGMyUwGWVv5QB` | 22 | 12,274 | 0 | 6 | 0.076972 |
+  | 22498 | Opus 4.7 | none, repeat | `msg_011ChjmDhQ3J3UvMY7KWZ9Xp` | 22 | 0 | 12,274 | 6 | 0.006397 |
+  | 22499 | Opus 4.7 | low | `msg_011ChjmDrCsUeQgbs7cYcPog` | 22 | 12,274 | 0 | 6 | 0.076972 |
+  | 22500 | Sonnet 4.6 | none | `msg_011ChjmDzyxmdVvabdztrWbe` | 13 | 8,877 | 0 | 4 | 0.033388 |
+  | 22501 | Sonnet 4.6 | none, repeat | `msg_011ChjmE9ipyBtWgu1PHfjZE` | 13 | 0 | 8,877 | 4 | 0.002762 |
+  | 22502 | Sonnet 4.6 | low | `msg_011ChjmEJQxjBtEYsQA82eNx` | 13 | 8,877 | 0 | 4 | 0.033388 |
+  | 22503 | Haiku 4.5 | none | `msg_011ChjmET9KeCnnmisoJfd8Y` | 13 | 8,876 | 0 | 4 | 0.011128 |
+  | 22504 | Haiku 4.5 | none, repeat | `msg_011ChjmEbqx4CvbagBqjUaw1` | 13 | 0 | 8,876 | 4 | 0.000921 |
+  | 22505 | Haiku 4.5 | low | failed: `Anthropic 400: This model does not support the effort parameter. (request req_011ChjmEkaZuUKoqrL2xpXQ7)` | | | | | |
+
+  - **Usage.** Each `agent_usage` row equals the runner's log line for that
+    turn. Anthropic's `count_tokens` for the same request equals input plus
+    cache tokens: Opus 12,296, Sonnet 8,890, Haiku 8,889.
+  - **Cost.** Every cost checks by hand against the pricing page. For
+    example, Opus: 22 × $5 + 12,274 × $6.25 + 6 × $25 per million =
+    $0.076972.
+  - **Cache.** Every repeat within five minutes read the whole prompt from
+    the cache. The `low` turns wrote it again: changing the effort starts a
+    new cache entry, as Anthropic documents.
+  - **Rejected effort.** Haiku 4.5 rejected `low` as the design expected,
+    and the turn failed with Anthropic's reason and request ID.
+- **Cleanup.** `LC-SDK` and `livecheck-claude-sdk` deleted (agent lookup
+  returns 404). Ledger rows 22495–22505 kept as the record. Restart 3 back to
+  normal config: policy `copilot`, transport `http` until the default change
+  below is deployed.
+- **Spend.** About $0.24 across the ten ledger rows. `count_tokens` is free.
+- **Found, not fixed:**
+  - The failed Haiku call recorded an estimated 7 input / 1 output tokens
+    ($0.000012), though Anthropic does not bill a 400. The dispatcher's
+    failure fallback estimates from characters when the runner reports no
+    usage.
+  - Local sign-in returned a transient 403 once; a retry succeeded.
+  - At phone width the whole app shell, not this card, is wider than the
+    screen.
+- **Step 7.** `ClaudeSdkTransport` now defaults to `sdk` (built and tested,
+  awaiting commit). It takes effect at the next Forge.Api restart. Claude
+  turns still need `claude` in `Forge:BackendPolicy:AllowedBackends`.
+
 ## Stage 4 — remove the old transport (P2)
 
 *Result:* one transport left. *Entry:* Stage 3 accepted and one release in
@@ -216,7 +279,7 @@ production without a switch back.
 
 | Stage | Design | Built | Local tests | Live acceptance |
 |---|---|---|---|---|
-| 1 | done | built; `manual` check open | T1, T3, T4 pass | — |
-| 2 | done | built | T1–T4 pass | — |
-| 3 | done | — | — | not started |
+| 1 | done | built | T1, T3, T4 pass | `manual` check passed 2026-12-05 |
+| 2 | done | built | T1–T4 pass | E1 usage and cost passed 2026-12-05 |
+| 3 | done | default switched to `sdk` | T1–T4 pass | E1, E2 passed 2026-12-05 |
 | 4 | done | not started | — | — |

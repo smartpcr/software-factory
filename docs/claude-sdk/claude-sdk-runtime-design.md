@@ -1,8 +1,9 @@
 # Claude SDK runtime on the official Anthropic C# SDK — design
 
-Status: **Stages 1 and 2 built** (SDK transport behind a setting that
-defaults to the old transport; token counts and cost; local tests pass);
-live checks not run. Companion plan:
+Status: **live-accepted 2026-12-05.** The SDK transport, token counts and
+cost are built and tested. E1 and E2 passed against the live API, and the
+SDK transport is now the default. Removing the old transport (B6) waits one
+release. Companion plan:
 [claude-sdk-runtime-implementation-plan.md](claude-sdk-runtime-implementation-plan.md).
 
 ## Summary

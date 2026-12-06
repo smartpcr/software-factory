@@ -117,10 +117,10 @@ public sealed class ClaudeSdkRunnerTests
     [InlineData("http", false)]
     [InlineData("", false)]
     [InlineData("sdkk", false)]
-    public void Transport_IsChosenBySetting_AndDefaultsToTheHandWrittenOne(string setting, bool selected)
+    public void Transport_IsChosenBySetting_AndDefaultsToTheSdk(string setting, bool selected)
     {
         Assert.Equal(selected, ClaudeSdkRunner.IsSelected(new AgentRunnerOptions { ClaudeSdkTransport = setting }));
-        Assert.False(ClaudeSdkRunner.IsSelected(new AgentRunnerOptions()));
+        Assert.True(ClaudeSdkRunner.IsSelected(new AgentRunnerOptions()));
     }
 
     // ── T3: both transports give the same events ──────────────────────────
