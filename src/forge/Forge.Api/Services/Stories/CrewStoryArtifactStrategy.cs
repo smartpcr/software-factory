@@ -1149,6 +1149,56 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     }
 
     /// <summary>
+    /// The generator prompt's "Running tests" section: how long the turn
+    /// may run, which tests to run inside it, and which runs Forge does
+    /// after the turn. Without it generators ran a repository's whole test
+    /// suite inside their turn and waited on it until the wall-clock budget
+    /// ended the turn mid-command (observed on harness DSH-M4 9.2 and 10.2,
+    /// 2026-12-06: about 27 of a 39-minute turn spent waiting on
+    /// <c>go -C tools/harness-gate test ./...</c>, whose last run never
+    /// returned before the turn was cut off).
+    /// </summary>
+    internal static string BuildTestScopeSection(TimeSpan budget, string? buildCommand, string? testCommand)
+    {
+        var minutes = Math.Max(1, (int)Math.Round(budget.TotalMinutes));
+        var perCommand = Math.Clamp(minutes / 8, 2, 5);
+        var gates = new List<string>();
+        if (!string.IsNullOrWhiteSpace(buildCommand))
+        {
+            gates.Add($"`{buildCommand.Trim()}` (build gate)");
+        }
+
+        if (!string.IsNullOrWhiteSpace(testCommand))
+        {
+            gates.Add($"`{testCommand.Trim()}` (test gate)");
+        }
+
+        var afterTurn = gates.Count == 0
+            ? "After your turn the evaluator reviews the change, and the pull request's CI runs the repository's full suite."
+            : $"After your turn Forge runs {string.Join(" and ", gates)} itself and reports the result to the evaluator, so you do not need to run them.";
+        return $"""
+            ## Running tests -- what you changed, not the whole repository
+            This turn has a {minutes}-minute wall-clock budget. When it runs out
+            Forge ends the turn in the middle of whatever command is running,
+            and a test run you were waiting on is lost with it.
+              - Run the tests of the projects / packages you changed, e.g.
+                `go test ./internal/ui/menu/...` or
+                `dotnet test src/Foo.UnitTests/Foo.UnitTests.csproj`. To rerun
+                one failing test, filter to it (`go test -run TestName`,
+                `dotnet test --filter Name~TestName`).
+              - DO NOT run the repository's whole test suite or its full gate
+                runner: `go test ./...` from the root, a repo gate tool's
+                `test ./...`, `dotnet test` on the solution, `make test`,
+                `npm test` for a monorepo. On a large repository that takes
+                longer than your budget.
+              - Expect each command to finish within about {perCommand} minutes.
+                If a run is still going after that, stop it and narrow it to
+                fewer packages or tests; do not keep waiting on it.
+            {afterTurn}
+            """;
+    }
+
+    /// <summary>
     /// Phase 49 follow-up -- resolve the test command for the post-pass
     /// test gate. Same precedence as <see cref="ResolveBuildCommand"/>:
     /// operator override on the repo row wins; else
@@ -4349,6 +4399,19 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             ? "_No specific targets identified -- locate the relevant files via `grep`/`ls` against the workstream summary above before editing._"
             : string.Join("\n", targets.Select(t => $"- `{t}`"));
 
+        // Phase 38 (Layer B.3) -- read per-workstream points from the real
+        // WorkItemRow inserted by DriveDecomposeAsync. Falls back to the
+        // story-level points when the row is missing (legacy spawns). Use
+        // the same wsPoints for BOTH iter cap and wall-clock budget so a
+        // points bump on the workstream's WI propagates to the agent's hard
+        // timeout, not just the iter cap. Read before the prompt so the
+        // prompt can state the budget the turn will run under.
+        var wsPoints = await this.LookupWorkItemPointsAsync(
+            workstream.Id, fallback: Math.Max(1, spawn.StoryPoints), ct);
+        var implBudget = BudgetForPhase(wsPoints, "impl");
+        var testScopeSection = BuildTestScopeSection(
+            implBudget, ResolveBuildCommand(repo, workspace), ResolveTestCommand(repo, workspace));
+
         var generatorPrompt = $$"""
             You are the Engineer agent implementing workstream `{{workstream.Id}}`
             for story `{{spawn.StoryId}}`.
@@ -4391,9 +4454,11 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 this is far faster than walking the tree with `ls`.
               - Add new files only when the implementation genuinely needs
                 a new file (e.g. a new test class, a new helper).
-              - Run real builds (`dotnet build {project}.csproj`) and tests
-                (`dotnet test {testproj}.csproj`) against the actual project
-                files via your shell to verify your changes.
+              - Run real builds (`dotnet build {project}.csproj`) and the
+                tests that cover what you changed (`dotnet test
+                {testproj}.csproj`, `go test ./path/to/pkg/...`) via your
+                shell to verify your changes. Keep each run short -- see
+                "Running tests" below.
 
             DO NOT scaffold a sandbox copy under `src/.story-artifacts/` --
             the previous version of this prompt did that and the changes
@@ -4469,6 +4534,8 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             FIX it before responding -- do not claim DONE on broken code.
             The Forge build gate will reject and block the workstream
             otherwise.
+
+            {{testScopeSection}}
 
             ## Don't run git yourself
             DO NOT run `git add`, `git commit`, `git push`, `git stash`,
@@ -4627,12 +4694,14 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                    in a string literal, a YAML config still pointing at
                    the old key) -- only an exhaustive `grep -F` catches those.
 
-            3. **Verify the whole test suite passes, not just the file
-               you edited.** Run the workstream's project tests
-               (`dotnet test {project}.csproj`) before DONE. A change
+            3. **Verify the tests around your change pass, not just the
+               file you edited.** Before DONE, run the tests of every
+               project / package you changed (`dotnet test
+               {project}.csproj`, `go test ./that/pkg/...`). A change
                that fixes the immediate ask but breaks a sibling test
                regresses the workstream's score (and trips the
-               build/test gate).
+               build/test gate). Do NOT run the repository's whole suite
+               for this -- Forge's gates do that after your turn.
 
             4. **If a checkbox you marked `[x] FIXED` in iter N re-appears
                as `- [ ]` in iter N+1's evaluator feedback**, your prior
@@ -4883,15 +4952,6 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             < 70 = reject.
             """;
 
-        // Phase 38 (Layer B.3) -- read per-workstream points from the real
-        // WorkItemRow inserted by DriveDecomposeAsync. Falls back to the
-        // story-level points when the row is missing (legacy spawns). Use
-        // the same wsPoints for BOTH iter cap and wall-clock budget so a
-        // points bump on the workstream's WI propagates to the agent's hard
-        // timeout, not just the iter cap.
-        var wsPoints = await this.LookupWorkItemPointsAsync(
-            workstream.Id, fallback: Math.Max(1, spawn.StoryPoints), ct);
-
         // Phase 49 follow-up -- read the agent pair the orchestrator picked
         // at claim time (StorySpawnOrchestrator.ResolveImplPairAsync ran
         // PairDiversityResolver against the live busy set). The legacy
@@ -4918,7 +4978,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             generatorPrompt: generatorPrompt,
             evaluatorPrompt: evaluatorPrompt,
             workspace: workspace,
-            budget: BudgetForPhase(wsPoints, "impl"),
+            budget: implBudget,
             storyPoints: wsPoints,
             generatorAgentOverride: assignedGen,
             evaluatorAgentOverride: assignedEval,

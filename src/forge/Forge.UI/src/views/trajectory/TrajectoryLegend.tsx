@@ -40,6 +40,9 @@ const SECTIONS: Array<{ title: string; note?: string; items: Item[] }> = [
       { swatch: bar('traj-bar--tool traj-tool--other'), label: 'Other tools', detail: 'Subagents, web fetches, MCP tools.' },
       { swatch: bar('traj-seg traj-seg--writing traj-seg--writing-edit'), label: 'Writing a call', detail: 'The model writing a call\'s arguments (a whole file for create). Nothing streams until the call is complete, so this would otherwise be blank. Hatched in the call\'s colour.' },
       { swatch: bar('traj-bar traj-bar--tool traj-tool--shell is-error'), label: 'Failed call', detail: 'A red outline over the call\'s own colour; the ledger marks it "failed".' },
+      { swatch: <Swatch><rect className="traj-bar traj-bar--tool traj-tool--shell is-error is-cutoff" x={1} y={1} width={SW - 4} height={SH - 2} /><line className="traj-cutoff-mark" x1={SW - 2} x2={SW - 2} y1={0} y2={SH} /></Swatch>, label: 'Cut off', detail: 'The call never returned: its run ended first (the time limit, a failure or a cancel). Dashed red outline, a red line where the run ended, and "cut off" in the ledger.' },
+      { swatch: bar('traj-bar traj-bar--tool traj-tool--shell is-running'), label: 'Still running', detail: 'No result yet; drawn up to the latest event.' },
+      { swatch: <Swatch><rect className="traj-bar traj-bar--tool traj-tool--shell" x={1} y={1} width={SW - 2} height={SH - 2} /></Swatch>, label: 'Labelled bar', detail: 'Test and build runs, gates, and any call of a minute or more carry a label: "tests · 7m 36s · cut off". The ledger tags them TEST or BUILD and underlines durations of a minute or more. A read_powershell that waits on an earlier command\'s shell takes that command\'s tag.' },
     ],
   },
   {

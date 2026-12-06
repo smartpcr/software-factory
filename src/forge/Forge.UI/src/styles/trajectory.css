@@ -181,6 +181,33 @@ rect.traj-bar--tool.traj-tool--other { fill: var(--c-other); }
 /* A failed call keeps its family colour: status red sits too close to
    shell orange to carry the failure by hue, so it is an outline instead. */
 rect.traj-bar--tool.is-error { stroke: var(--c-critical); stroke-width: 2.5; vector-effect: non-scaling-stroke; }
+/* A call its run's end cut off (the time limit): dashed red outline, and a
+   red stop line where the run ended. */
+rect.traj-bar--tool.is-cutoff { stroke-dasharray: 5 3; }
+.traj-cutoff-mark { stroke: var(--c-critical); stroke-width: 3; vector-effect: non-scaling-stroke; pointer-events: none; }
+/* A call still running: outlined in the text colour until its result arrives. */
+rect.traj-bar--tool.is-running { stroke: var(--traj-text); stroke-width: 1; stroke-dasharray: 2 2; vector-effect: non-scaling-stroke; }
+/* Words on long calls, test/build runs and gates. A solid chip in the
+   lane's surface with full-strength text, so it reads on any bar colour. */
+.traj-overview__labels { position: absolute; top: 0; left: 0; right: 0; pointer-events: none; overflow: hidden; }
+.traj-bar-label {
+  position: absolute;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  padding: 0 4px;
+  margin-left: 2px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--traj-text);
+  background: var(--traj-bg);
+  border-radius: 2px;
+}
+.traj-bar-label.is-cutoff { box-shadow: inset 3px 0 0 var(--c-critical); padding-left: 6px; }
 /* Gates are status: green passed, red failed, neutral skipped or running. */
 rect.traj-bar--gate { fill: var(--c-tick); }
 rect.traj-bar--gate.is-ok { fill: var(--c-good); }
@@ -298,6 +325,20 @@ rect.traj-bar--event.is-error { fill: var(--c-critical); }
 .traj-kind--verdict { border-left-color: var(--k-verdict); }
 .traj-kind--event { border-left-color: var(--k-event); }
 .traj-kind--worktree { border-left-color: var(--k-worktree); }
+/* TEST / BUILD next to a call's or gate's kind tag. */
+.traj-activity {
+  flex: none;
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 0 5px;
+  border: 1px solid var(--traj-text);
+  border-radius: 2px;
+  color: var(--traj-text);
+  white-space: nowrap;
+}
+.traj-row__dur.is-long { font-weight: 700; text-decoration: underline; text-underline-offset: 2px; }
 .traj-status { font-size: 10.5px; padding: 0 5px; border: 1px solid var(--traj-border); border-radius: 2px; }
 .traj-status--running { border-color: var(--k-assistant); }
 .traj-status--error { border-color: var(--k-error); }

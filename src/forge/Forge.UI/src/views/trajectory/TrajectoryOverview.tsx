@@ -8,7 +8,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { TrajectoryLegend } from './TrajectoryLegend';
 import {
-  batchFamily, formatDuration, toolFamily, toolTally, type ToolFamily, type TrajGroup, type Trajectory, type TrajRecord,
+  barLabel, batchFamily, formatDuration, toolFamily, toolTally, type ToolFamily, type TrajGroup, type Trajectory, type TrajRecord,
 } from './trajectoryModel';
 
 /** One agent run drawn as a band across its lane, under its records. */
@@ -60,11 +60,13 @@ type Range = { from: number; to: number };
 // reasoning, reply) above the main one for tool calls and Forge's steps.
 // Splitting them means a model colour never has to be told apart from a
 // tool colour by hue alone.
-const LANE_H = 22;
+const LANE_H = 26;
 const MODEL_Y = 2;
 const MODEL_H = 5;
 const MAIN_Y = 9;
-const MAIN_H = 11;
+const MAIN_H = 15;
+/** A bar narrower than this share of the strip is too narrow to carry its label. */
+const LABEL_MIN_FRACTION = 0.035;
 const W = 1000;
 const FAMILIES: ToolFamily[] = ['shell', 'read', 'edit', 'other'];
 const MIN_BAR = 1.2;
@@ -79,6 +81,9 @@ function barTitle(r: TrajRecord): string {
   if (r.kind === 'assistant' && r.startedAt !== null && r.firstOutputAt != null) {
     parts.push(`waited ${formatDuration(r.firstOutputAt - r.startedAt)} for the model`);
   }
+  if (r.activity) parts.push(r.kind === 'gate' ? `${r.activity} gate` : `${r.activity} run`);
+  if (r.status === 'running') parts.push('still running, no result yet');
+  if (r.cutOff) parts.push(`cut off, never returned: ${r.cutOff}`);
   if (r.preview) parts.push(r.preview.slice(0, 120));
   return parts.filter(Boolean).join(' · ');
 }
@@ -163,6 +168,11 @@ export function TrajectoryOverview({ traj, lanes, focus, selectedId, onFocus, on
 
   const runs: JSX.Element[] = [];
   const bars: JSX.Element[] = [];
+  // Words on long calls, test and build runs and gates. HTML over the plot:
+  // the SVG stretches to the strip's width, which would distort SVG text.
+  const labels: Array<{ id: string; left: number; width: number; top: number; text: string; cls: string }> = [];
+  // A call with no result yet is drawn up to the latest event, not as a tick.
+  const now = traj.endedAt;
   // The selected record's span, highlighted across every lane so it is easy to find.
   const sel: { mark: { from: number; to: number; lane: number } | null } = { mark: null };
   lanes.forEach((lane, li) => {
@@ -180,7 +190,7 @@ export function TrajectoryOverview({ traj, lanes, focus, selectedId, onFocus, on
     for (const r of lane.records) {
       const start = r.startedAt ?? r.endedAt;
       if (start === null) continue;
-      const end = r.endedAt ?? start;
+      const end = r.endedAt ?? (r.kind === 'tool' && r.status === 'running' && now !== null ? Math.max(now, start) : start);
       const selected = r.id === selectedId;
       if (selected) sel.mark = { from: r.writingBatch ? r.writingFrom! : start, to: end, lane: li };
       if (r.writingBatch && r.writingFrom != null && r.writingBatch.to >= dom.from && r.writingFrom <= dom.to) {
@@ -198,7 +208,7 @@ export function TrajectoryOverview({ traj, lanes, focus, selectedId, onFocus, on
       if (end < dom.from || start > dom.to) continue;
       const family = r.kind === 'tool' ? ` traj-tool--${toolFamily(r.toolName)}` : '';
       const common = {
-        className: `traj-bar traj-bar--${r.kind}${family}${r.status ? ` is-${r.status}` : ''}${selected ? ' is-selected' : ''}`,
+        className: `traj-bar traj-bar--${r.kind}${family}${r.status ? ` is-${r.status}` : ''}${r.cutOff ? ' is-cutoff' : ''}${selected ? ' is-selected' : ''}`,
         onClick: (ev: React.MouseEvent) => { ev.stopPropagation(); onSelect(r.id); },
       };
       if (r.kind === 'assistant') {
@@ -224,6 +234,19 @@ export function TrajectoryOverview({ traj, lanes, focus, selectedId, onFocus, on
           <title>{barTitle(r)}</title>
         </rect>,
       );
+      // Where the run ended under a call that never returned: a red stop line across the lane.
+      if (r.cutOff) {
+        bars.push(<line key={`${r.id}:cut`} className="traj-cutoff-mark" x1={x(end)} x2={x(end)} y1={li * LANE_H + 1} y2={li * LANE_H + LANE_H - 1} />);
+      }
+      const text = barLabel(r, now);
+      const left = Math.max(x(start), 0);
+      const right = Math.min(x(end), W);
+      if (text && right - left >= W * LABEL_MIN_FRACTION) {
+        labels.push({
+          id: r.id, left: left / W, width: (right - left) / W, top: y, text,
+          cls: `${r.cutOff ? ' is-cutoff' : ''}${r.status === 'running' ? ' is-running' : ''}`,
+        });
+      }
     }
   });
 
@@ -303,6 +326,14 @@ export function TrajectoryOverview({ traj, lanes, focus, selectedId, onFocus, on
           {bars}
           {band &&<rect className="traj-focus-band" x={band.a} y={0} width={Math.max(band.b - band.a, MIN_BAR)} height={height} />}
         </svg>
+        <div className="traj-overview__labels" style={{ height }} aria-hidden="true">
+          {labels.map((l) => (
+            <span key={l.id} className={`traj-bar-label${l.cls}`}
+              style={{ left: `${l.left * 100}%`, maxWidth: `${l.width * 100}%`, top: l.top, height: MAIN_H }}>
+              {l.text}
+            </span>
+          ))}
+        </div>
         <div className="traj-overview__axis" aria-hidden="true">
           <span>{clock(dom.from)}</span>
           {/* A turn label near either end would sit on the clock labels there. */}

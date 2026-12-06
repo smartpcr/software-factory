@@ -98,7 +98,7 @@ export function TrajectoryInspector(props: { record: TrajRecord; workItemId: str
       <div className="traj-inspector__head">
         <span className={`traj-kind traj-kind--${record.kind}${record.kind === 'tool' ? ` traj-tool--${toolFamily(record.toolName)}` : ''}`}>{KIND_LABEL[record.kind]}</span>
         <span className="traj-inspector__title">#{record.index} {record.title}</span>
-        {record.status && <span className={`traj-status traj-status--${record.status}`}>{record.status}</span>}
+        {record.status && <span className={`traj-status traj-status--${record.status}`} title={record.cutOff ? `Never returned: ${record.cutOff}` : undefined}>{record.cutOff ? 'cut off' : record.status}</span>}
         <span className="traj-inspector__dur">{formatDuration(record.durationMs)}</span>
         <button type="button" className="traj-btn" onClick={onClose} aria-label="Close the inspector">✕</button>
       </div>

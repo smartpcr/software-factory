@@ -5,7 +5,7 @@
 import { describe, expect, it } from 'vitest';
 import type { TaskTranscriptEvent } from '@/realtime/useTaskLiveStore';
 import {
-  batchFamily, buildTrajectory, mergeEvents, normalizeKind, recordMatches, recordOverlaps, toolCallSummary, toolFamily, toolTally,
+  barLabel, batchFamily, buildTrajectory, commandActivity, mergeEvents, normalizeKind, recordMatches, recordOverlaps, toolCallSummary, toolFamily, toolTally,
 } from './trajectoryModel';
 
 let id = 100;
@@ -366,5 +366,66 @@ describe('buildTrajectory with an unloaded stretch', () => {
       .map((x) => [x.thinking, x.output, x.startedAt, x.firstOutputAt, x.replyAt, x.endedAt]);
     expect(shape(merged)).toEqual(shape(raw));
     expect(shape(raw)[0].slice(0, 2)).toEqual(['I need the record format.', 'Writing the file.']);
+  });
+
+  it('tags test and build commands, and Forge gates by their stage', () => {
+    expect(commandActivity("$env:GOWORK='off'; go -C tools/harness-gate test ./... 2>&1 | Select-Object -Last 30")).toBe('test');
+    expect(commandActivity('dotnet test src/Foo.UnitTests/Foo.UnitTests.csproj --filter Name~Bar')).toBe('test');
+    expect(commandActivity('npm run build && npx vitest run')).toBe('test');
+    expect(commandActivity('go vet ./... && go build ./cmd/x')).toBe('build');
+    expect(commandActivity('dotnet build Workflow.sln')).toBe('build');
+    expect(commandActivity('git --no-pager log --oneline -5')).toBeNull();
+    expect(commandActivity('Get-Content latest.txt')).toBeNull();
+    const traj = buildTrajectory([
+      ev('task.build-gate.passed', 300, { gateStage: 'build', stage: 'per-iter', durationSec: 242.1, buildCommand: 'go vet' }),
+      ev('task.test-gate.skipped', 300, { gateStage: 'test', stage: 'per-iter', reason: 'no test command resolved' }),
+    ]);
+    expect(traj.records.map((r) => [r.kind, r.activity])).toEqual([['gate', 'build'], ['gate', 'test']]);
+    expect(barLabel(traj.records[0])).toBe('build gate · 4m 2s');
+  });
+
+  it('cuts off a call its run ended under, and ties shell waits to the command they wait on', () => {
+    // harness DSH-M4 10.2 iteration 1: a test run outlived initial_wait, two
+    // read_powershell waits on its shell, then a second run the 39-minute
+    // limit ended before it returned.
+    const traj = buildTrajectory([
+      ev('task.started', 0, gen()),
+      ev('task.toolcall', 10, gen({ toolName: 'powershell', toolCallId: 't1', toolPayload: '{"command":"go -C tools/harness-gate test ./...","initial_wait":600}' })),
+      ev('task.toolresult', 610, gen({ toolCallId: 't1', toolPayload: '{"content":"<command with shellId: 1172 is still running after 600 seconds.>"}', durationMs: 600000 })),
+      ev('task.toolcall', 620, gen({ toolName: 'read_powershell', toolCallId: 'r1', toolPayload: '{"delay":300,"shellId":"1172"}' })),
+      ev('task.toolresult', 920, gen({ toolCallId: 'r1', toolPayload: '{"content":"FAIL ...\n<shellId: 1172 completed with exit code 1>"}', durationMs: 300000 })),
+      ev('task.toolcall', 930, gen({ toolName: 'view', toolCallId: 'v1', toolPayload: '{"path":"go.mod"}' })),
+      ev('task.toolresult', 931, gen({ toolCallId: 'v1', toolPayload: '{"content":"module x"}', durationMs: 20 })),
+      ev('task.toolcall', 940, gen({ toolName: 'powershell', toolCallId: 't2', toolPayload: '{"command":"go -C tools/harness-gate test ./... | Select-String FAIL","initial_wait":600}' })),
+      ev('task.failed', 1396, gen({ error: 'Copilot SDK hard timeout: exceeded 39m budget' })),
+      ev('task.generator.ended-at-budget', 1396, { iter: 1, invocationId: 'inv-gen', reason: 'Copilot SDK hard timeout: exceeded 39m budget' }),
+    ]);
+    const byCall = new Map(traj.records.filter((r) => r.kind === 'tool').map((r) => [r.toolCallId, r]));
+    const t1 = byCall.get('t1')!;
+    const r1 = byCall.get('r1')!;
+    const t2 = byCall.get('t2')!;
+    expect([t1.activity, r1.activity, r1.waitsOn, byCall.get('v1')!.activity ?? null]).toEqual(['test', 'test', t1.id, null]);
+    expect(r1.preview).toBe(`waiting on #${t1.index}: go -C tools/harness-gate test ./...`);
+    expect([t2.status, t2.cutOff, t2.durationMs]).toEqual(['error', 'Copilot SDK hard timeout: exceeded 39m budget', 456000]);
+    expect(t2.output).toContain('before this call returned');
+    expect(barLabel(t1)).toBe('tests · 10m 0s');
+    expect(barLabel(r1)).toBe('tests (waiting) · 5m 0s');
+    expect(barLabel(t2)).toBe('tests · 7m 36s · cut off');
+    expect(barLabel(byCall.get('v1')!)).toBeNull();
+    // The failure still has its own Forge row.
+    expect(traj.records.some((r) => r.kind === 'event' && r.title === 'failed' && r.status === 'error')).toBe(true);
+  });
+
+  it('labels a long call that is neither a test nor a build, and a call still running', () => {
+    const traj = buildTrajectory([
+      ev('task.started', 0, gen()),
+      ev('task.toolcall', 1, gen({ toolName: 'web_fetch', toolCallId: 'w', toolPayload: '{"url":"https://example.test"}' })),
+      ev('task.toolresult', 95, gen({ toolCallId: 'w', toolPayload: '{"content":"ok"}', durationMs: 94000 })),
+      ev('task.toolcall', 100, gen({ toolName: 'powershell', toolCallId: 'b', toolPayload: '{"command":"dotnet build"}' })),
+    ]);
+    const [w, b] = traj.records.filter((r) => r.kind === 'tool');
+    expect(barLabel(w)).toBe('web_fetch · 1m 34s');
+    expect(barLabel(b, T0 + 160_000)).toBe('build · 1m 0s · running');
+    expect(b.cutOff).toBeUndefined();
   });
 });

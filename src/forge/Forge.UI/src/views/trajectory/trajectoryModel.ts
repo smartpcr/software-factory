@@ -57,6 +57,16 @@ export interface TrajRecord {
   output?: string;
   thinking?: string;
   logUrl?: string;
+  /** Tool calls and gates: a test or build run, from the command or the gate's stage. */
+  activity?: ToolActivity | null;
+  /**
+   * Tool calls only: why the call never returned. Its run ended (the time
+   * limit, a failure, a cancel) while the call was still running, so it was
+   * closed at the run's end instead of being left open forever.
+   */
+  cutOff?: string;
+  /** A shell read/stop call: the id of the call whose shell it waits on. */
+  waitsOn?: string;
   /** Nested tool calls (a call whose parentToolCallId is this call). */
   children: TrajRecord[];
   /** Source events, oldest first, for the inspector's Raw tab. */
@@ -150,6 +160,8 @@ function roleOf(p: Record<string, unknown>): string | null {
 }
 
 const RUN_META_KINDS = new Set(['task.started', 'task.sessioninfo', 'task.finished']);
+/** A run's end that is not task.finished: a failure, the time limit, a cancel. */
+const RUN_END_KINDS = new Set(['task.failed', 'task.generator.ended-at-budget', 'task.cancelled', 'task.aborted']);
 
 /** A task.turn-summary payload as TrajTiming; null when it has no duration. */
 export function timingOf(p: Record<string, unknown>): TrajTiming | null {
@@ -284,6 +296,58 @@ export function toolFamily(name: string | null | undefined): ToolFamily {
   return 'other';
 }
 
+/** What a shell command or gate runs, when it is a test or build run. */
+export type ToolActivity = 'test' | 'build';
+
+const TEST_CMD = /\b(go(\s+-C\s+\S+)?\s+test|dotnet\s+test|vstest\.console|cargo\s+(test|nextest)|pytest|py\.test|jest|vitest|mocha|playwright\s+test|ctest|invoke-pester|(npm|pnpm|yarn)\s+(run\s+)?test|mvn\b[^|;&\n]*\b(test|verify)|gradlew?\s+test)\b/i;
+const BUILD_CMD = /\b(go(\s+-C\s+\S+)?\s+(build|vet|install)|dotnet\s+build|msbuild|cargo\s+(build|check|clippy)|(npm|pnpm|yarn)\s+(run\s+)?build|tsc|mvn\b[^|;&\n]*\b(compile|package|install)|gradlew?\s+(build|assemble)|cmake\s+--build|make|staticcheck|golangci-lint)\b/i;
+
+/** Test when the command runs tests (even alongside a build), build when it only builds. */
+export function commandActivity(command: string | null | undefined): ToolActivity | null {
+  if (!command) return null;
+  if (TEST_CMD.test(command)) return 'test';
+  if (BUILD_CMD.test(command)) return 'build';
+  return null;
+}
+
+/** A shell call's command text, from its arguments. */
+function shellCommand(args: string | null): string | null {
+  const v = tryJson(args) as Record<string, unknown> | null;
+  if (v && typeof v === 'object' && !Array.isArray(v)) return str(v.command) ?? str(v.cmd) ?? str(v.script);
+  return null;
+}
+
+/** The shell a read/stop/write call addresses (Copilot's read_powershell {shellId}). */
+function shellIdArg(args: string | null): string | null {
+  const v = tryJson(args) as Record<string, unknown> | null;
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const id = v.shellId ?? v.shell_id;
+  return typeof id === 'number' ? String(id) : str(id);
+}
+
+/** The shell a result reports on ("<command with shellId: 1172 is still running…>"). */
+const SHELL_ID_IN_RESULT = /shellId:\s*([^\s>]+)/;
+
+/** A call at least this long is labelled on the timeline even when it is not a test or build run. */
+export const LONG_CALL_MS = 60_000;
+
+/**
+ * The words drawn on a call's or gate's bar: what ran, for how long, and
+ * whether it was cut off. Null for short calls that are neither a test nor a
+ * build run, which stay unlabelled.
+ */
+export function barLabel(r: TrajRecord, now?: number | null): string | null {
+  if (r.kind !== 'tool' && r.kind !== 'gate') return null;
+  const ms = r.durationMs ?? (r.status === 'running' && r.startedAt !== null && now != null ? now - r.startedAt : null);
+  if (!r.activity && !r.cutOff && (ms === null || ms < LONG_CALL_MS)) return null;
+  const what = r.kind === 'gate'
+    ? `${r.activity ?? 'build'} gate`
+    : r.activity === 'test' ? 'tests' : r.activity === 'build' ? 'build' : r.toolName ?? r.title;
+  const waits = r.waitsOn ? ' (waiting)' : '';
+  const state = r.cutOff ? ' · cut off' : r.status === 'running' ? ' · running' : r.status === 'error' ? ' · failed' : '';
+  return `${what}${waits}${ms !== null ? ` · ${formatDuration(ms)}` : ''}${state}`;
+}
+
 /** The family most of a batch's calls belong to (the first call's on a tie). */
 export function batchFamily(tools: readonly string[]): ToolFamily {
   const counts = new Map<ToolFamily, number>();
@@ -325,7 +389,28 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[], options?
   const pendingCalls = new Map<TrajGroup, TrajRecord[]>();
   // The first call of the batch the model is writing; any other event of the run ends the batch.
   const writingBatch = new Map<TrajGroup, TrajRecord>();
+  // The call that started each shell, by run and shell id, so a later
+  // read_powershell on that shell is known to be waiting on the same run.
+  const shells = new Map<string, TrajRecord>();
   let verdictRecord: TrajRecord | null = null;
+
+  /** Close every call of a run still open when the run ended: it never returned. */
+  const cutOffCalls = (group: TrajGroup, at: number | null, reason: string) => {
+    if (at === null) return;
+    const visit = (rs: TrajRecord[]) => {
+      for (const r of rs) {
+        if (r.kind === 'tool' && r.status === 'running' && r.startedAt !== null && r.startedAt <= at) {
+          r.status = 'error';
+          r.cutOff = reason;
+          r.endedAt = at;
+          r.durationMs = at - r.startedAt;
+          r.output = `Cut off: the run ended (${reason}) before this call returned a result.`;
+        }
+        visit(r.children);
+      }
+    };
+    for (const s of group.steps) visit(s.records);
+  };
 
   const newTurn = (iter: number | null, at: number | null, firstId: number): TrajTurn => {
     const t: TrajTurn = {
@@ -499,6 +584,16 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[], options?
           durationMs: null, role: group.role, agentId: group.agentId, toolName: name, toolCallId: callId ?? undefined,
           input: args ?? undefined, children: [], events: [],
         };
+        if (toolFamily(name) === 'shell') {
+          created.activity = commandActivity(shellCommand(args));
+          const shellId = shellIdArg(args);
+          const target = shellId ? shells.get(`${group.id}:${shellId}`) : undefined;
+          if (target && !shellCommand(args)) {
+            created.waitsOn = target.id;
+            created.activity = target.activity ?? null;
+            created.preview = oneLine(`waiting on #${target.index}: ${target.preview}`);
+          }
+        }
         records.push(created);
         const parent = str(p.parentToolCallId);
         const parentRec = parent ? tools.get(parent) : undefined;
@@ -543,6 +638,8 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[], options?
       rec.durationMs = dur ?? (rec.startedAt !== null && at !== null ? at - rec.startedAt : null);
       if (rec.startedAt === null && at !== null && dur !== null) rec.startedAt = at - dur;
       if (!rec.preview) rec.preview = oneLine(out);
+      const shellId = !rec.waitsOn ? SHELL_ID_IN_RESULT.exec(out)?.[1] : undefined;
+      if (shellId && !shells.has(`${group.id}:${shellId}`)) shells.set(`${group.id}:${shellId}`, rec);
       if (at !== null) lastEnd.set(group, at);
       touch(turn, group, at);
       continue;
@@ -569,6 +666,7 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[], options?
         if (at !== null) lastEnd.set(group, at);
       }
       if (kind === 'task.finished') {
+        cutOffCalls(group, at, 'the run finished');
         group.finished = true;
         group.usage = {
           input: num(p.inputTokens), output: num(p.outputTokens), cacheRead: num(p.cacheReadTokens),
@@ -632,6 +730,20 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[], options?
       continue;
     }
 
+    // ── a run that failed or was ended (the time limit): its open calls
+    //    never returned. The event itself still gets its Forge row below. ─
+    if (RUN_END_KINDS.has(kind)) {
+      const inv = str(p.invocationId);
+      const agent = agentOf(e);
+      const run = (inv ? groupByInvocation.get(inv) : undefined)
+        ?? [...turn.groups].reverse().find((g) => g.kind === 'agent' && !g.finished && (!agent || g.agentId === agent));
+      if (run) {
+        cutOffCalls(run, at, str(p.error) ?? str(p.reason) ?? kind.replace(/^task\./, ''));
+        openAnswer.delete(run);
+        writingBatch.delete(run);
+      }
+    }
+
     // ── Forge's own events: verdicts, gates, everything else ────────────
     const group = forgeGroup(turn, e);
     if (VERDICT_KINDS.has(kind)) {
@@ -673,6 +785,7 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[], options?
         preview: oneLine([stage, cmd, str(p.reason)].filter(Boolean).join(' · ')),
         status: gateStatus(kind), startedAt: at !== null && durMs !== null ? at - durMs : at, endedAt: at,
         durationMs: durMs, role: null, agentId: null, input: cmd ?? undefined,
+        activity: /test/.test(`${stage ?? ''} ${kind}`) ? 'test' : 'build',
         output: str(p.stderr) ?? str(p.attempt1ErrorSummary) ?? str(p.reason) ?? undefined, logUrl: str(p.logUrl) ?? undefined, events: [e],
       });
       touch(turn, group, at);

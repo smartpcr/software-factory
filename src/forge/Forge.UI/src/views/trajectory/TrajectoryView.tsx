@@ -8,7 +8,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { forgeApi } from '@/api/forgeApi';
 import type { TaskTranscriptEvent } from '@/realtime/useTaskLiveStore';
 import {
-  buildTrajectory, formatDuration, formatTokens, mergeEvents, recordMatches, recordOverlaps, toolFamily,
+  LONG_CALL_MS, buildTrajectory, formatDuration, formatTokens, mergeEvents, recordMatches, recordOverlaps, toolFamily,
   type TrajGroup, type TrajKind, type TrajRecord, type TrajStep, type TrajTurn,
 } from './trajectoryModel';
 import { TrajectoryOverview, runTitle, type OverviewLane, type OverviewRun } from './TrajectoryOverview';
@@ -241,12 +241,17 @@ export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onL
         <span className="traj-row__idx">#{r.index}</span>
         <span className={`traj-kind traj-kind--${r.kind}${r.kind === 'tool' ? ` traj-tool--${toolFamily(r.toolName)}` : ''}`}>{depth > 0 ? 'SUBCALL' : KIND_TAG[r.kind]}</span>
         <span className="traj-row__text">
+          {r.activity && <span className="traj-activity">{r.activity.toUpperCase()}</span>}
           <span className="traj-row__title">{r.title}</span>
           {r.preview && <span className="traj-row__preview">{r.preview}</span>}
         </span>
-        <span className="traj-row__status">{r.status === 'running' ? 'running' : r.status === 'error' ? 'failed' : r.status === 'skipped' ? 'skipped' : ''}</span>
+        <span className="traj-row__status" title={r.cutOff ? `Never returned: ${r.cutOff}` : undefined}>
+          {r.cutOff ? 'cut off' : r.status === 'running' ? 'running' : r.status === 'error' ? 'failed' : r.status === 'skipped' ? 'skipped' : ''}
+        </span>
         <span className="traj-row__time">{r.startedAt !== null ? new Date(r.startedAt).toLocaleTimeString() : ''}</span>
-        <span className="traj-row__dur">{r.durationMs !== null ? formatDuration(r.durationMs) : ''}</span>
+        <span className={`traj-row__dur${r.durationMs !== null && r.durationMs >= LONG_CALL_MS && (r.kind === 'tool' || r.kind === 'gate') ? ' is-long' : ''}`}>
+          {r.durationMs !== null ? formatDuration(r.durationMs) : ''}
+        </span>
       </button>
       {r.children.filter(visible).map((c) => renderRecord(c, depth + 1))}
     </div>
