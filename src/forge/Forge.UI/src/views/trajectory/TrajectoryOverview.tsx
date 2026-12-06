@@ -2,9 +2,9 @@
 // real start and duration on one time axis, one lane per agent role. An
 // answer is split into the wait for the model, its reasoning and its reply
 // (DeepSeek's TTFT / decoding split). As in DeepSeek Harness: drag across the
-// strip to focus the ledger on what was active in that interval, right-click
-// to clear the focus, wheel to zoom around the pointer; Shift+wheel pans and
-// Fit shows the whole run again.
+// strip to focus the ledger on what was active in that interval (the strip
+// zooms onto it too), right-click to clear the focus and zoom back out, wheel
+// to zoom around the pointer; Shift+wheel pans and Fit shows the whole run again.
 import { useEffect, useRef, useState } from 'react';
 import { TrajectoryLegend } from './TrajectoryLegend';
 import {
@@ -108,6 +108,22 @@ export function zoomRange(view: Range, full: Range, fx: number, factor: number):
   return panRange({ from: anchor - fx * next, to: anchor - fx * next + next }, full, 0);
 }
 
+/** Share of the focused span shown on each side of it, so the band's edges stay in view. */
+const FOCUS_MARGIN = 0.05;
+
+/**
+ * The visible range that zooms onto a focused interval: the interval plus a
+ * small margin each side, at least one second, kept inside the full range.
+ * Null when that would show the whole run anyway.
+ */
+export function focusView(focus: Range, full: Range): Range | null {
+  const width = focus.to - focus.from;
+  const next = Math.max(width + 2 * width * FOCUS_MARGIN, MIN_SPAN);
+  if (next >= full.to - full.from) return null;
+  const mid = (focus.from + focus.to) / 2;
+  return panRange({ from: mid - next / 2, to: mid + next / 2 }, full, 0);
+}
+
 /** Shift the visible range by `shift` ms, kept inside the full range. */
 export function panRange(view: Range, full: Range, shift: number): Range {
   const span = view.to - view.from;
@@ -150,6 +166,15 @@ export function TrajectoryOverview({ traj, lanes, focus, selectedId, onFocus, on
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
   }, [hasData]);
+
+  // A focus zooms the strip onto its interval; clearing it (right-click or the
+  // focus chip) shows the whole run again. Wheel and pan still work after.
+  const hadFocus = useRef(focus !== null);
+  useEffect(() => {
+    if (focus) setView(focusView(focus, fullRef.current));
+    else if (hadFocus.current) setView(null);
+    hadFocus.current = focus !== null;
+  }, [focus?.from, focus?.to]);
 
   if (!hasData) {
     return <div className="traj-overview traj-overview--empty">No timing data yet.</div>;

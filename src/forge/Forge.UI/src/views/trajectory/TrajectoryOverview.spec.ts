@@ -1,7 +1,7 @@
 // Wheel zoom and Shift+wheel pan on the trajectory's timing overview.
 
 import { describe, expect, it } from 'vitest';
-import { panRange, zoomRange } from './TrajectoryOverview';
+import { focusView, panRange, zoomRange } from './TrajectoryOverview';
 
 const full = { from: 0, to: 600_000 };
 
@@ -16,6 +16,13 @@ describe('overview zoom and pan', () => {
     expect(zoomRange({ from: 100_000, to: 580_000 }, full, 0.5, 1.25)).toBeNull();
     const tight = zoomRange({ from: 10_000, to: 11_100 }, full, 0.5, 0.8)!;
     expect(tight.to - tight.from).toBe(1000);
+  });
+
+  it('zooms onto a focused interval with a margin each side, inside the run', () => {
+    expect(focusView({ from: 100_000, to: 200_000 }, full)).toEqual({ from: 95_000, to: 205_000 });
+    expect(focusView({ from: 0, to: 100_000 }, full)).toEqual({ from: 0, to: 110_000 });
+    expect(focusView({ from: 50_000, to: 50_200 }, full)).toEqual({ from: 49_600, to: 50_600 });
+    expect(focusView({ from: 0, to: 590_000 }, full)).toBeNull();
   });
 
   it('pans without leaving the run', () => {
