@@ -149,21 +149,135 @@ public sealed class ClaudeSdkRunnerTests
         Assert.Equal(httpDone.CostUsd, sdkDone.CostUsd);
     }
 
+    // ── T2: usage, cost and errors ────────────────────────────────────────
+
     [Fact]
-    public async Task T3_AnEffortTheModelRejects_FailsTheTurnWithAnthropicsStatusMessageAndRequestId()
+    public async Task T2_Cost_PricesInputCacheWritesCacheReadsAndOutputAtTheirOwnRates()
     {
-        const string Error = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"This model does not support the effort parameter.\"},\"request_id\":\"req_fixture400\"}";
         var run = await RunAsync(
             ClaudeSdkRunner.TransportSdk,
-            _ => Json(HttpStatusCode.BadRequest, Error, "req_fixture400"),
+            StreamResponder(sse => sse.Replace(
+                "\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0",
+                "\"cache_creation_input_tokens\":1000,\"cache_read_input_tokens\":4000")));
+
+        var done = run.Events.Last();
+        Assert.Equal(AgentEventKind.Finished, done.Kind);
+        Assert.Equal(25, done.InputTokens);
+        Assert.Equal(1000, done.CacheWriteTokens);
+        Assert.Equal(4000, done.CacheReadTokens);
+        Assert.Equal(15, done.OutputTokens);
+
+        // Opus 4.7 at $5 in / $25 out: 25 x $5 + 1000 x $6.25 (write, 1.25x)
+        // + 4000 x $0.50 (read, 0.1x) + 15 x $25 = $8,750 per million tokens.
+        Assert.Equal(0.00875m, done.CostUsd);
+    }
+
+    [Fact]
+    public async Task T2_Usage_WithoutCacheTokens_LeavesTheCacheCountsEmpty()
+    {
+        var done = (await RunAsync(ClaudeSdkRunner.TransportSdk, StreamResponder())).Events.Last();
+
+        Assert.Null(done.CacheReadTokens);
+        Assert.Null(done.CacheWriteTokens);
+        Assert.Equal((25 * 5m + 15 * 25m) / 1_000_000m, done.CostUsd);
+    }
+
+    [Fact]
+    public async Task T2_InputReportedOnlyAtTheStartOfTheStream_IsStillCounted()
+    {
+        Func<string, string> startOnly = sse => sse.Replace(
+            "\"usage\":{\"input_tokens\":25,\"output_tokens\":15}",
+            "\"usage\":{\"output_tokens\":15}");
+
+        var sdk = await RunAsync(ClaudeSdkRunner.TransportSdk, StreamResponder(startOnly));
+        var http = await RunAsync(ClaudeSdkRunner.TransportHttp, StreamResponder(startOnly));
+
+        Assert.Equal(25, sdk.Events.Last().InputTokens);
+
+        // The hand-written transport reads usage only from the delta event,
+        // so it counts no input here: the gap D8 closes.
+        Assert.Equal(0, http.Events.Last().InputTokens);
+    }
+
+    [Theory]
+    [InlineData(400, "invalid_request_error", "This model does not support the effort parameter.")]
+    [InlineData(429, "rate_limit_error", "Number of request tokens has exceeded your per-minute rate limit.")]
+    [InlineData(529, "overloaded_error", "Overloaded")]
+    public async Task T2_AnApiErrorLeftAfterRetries_FailsTheTurnWithStatusMessageAndRequestId(int status, string type, string message)
+    {
+        var requestId = $"req_fixture{status}";
+        var body = $"{{\"type\":\"error\",\"error\":{{\"type\":\"{type}\",\"message\":\"{message}\"}},\"request_id\":\"{requestId}\"}}";
+
+        var run = await RunAsync(
+            ClaudeSdkRunner.TransportSdk,
+            _ => Json((HttpStatusCode)status, body, requestId),
             Context with { ReasoningEffort = "low" });
 
         Assert.Equal(new[] { AgentEventKind.Started, AgentEventKind.Failed }, run.Events.Select(e => e.Kind));
         var failed = run.Events.Last();
-        Assert.StartsWith("Anthropic 400: ", failed.Error);
-        Assert.Contains("does not support the effort parameter", failed.Error);
-        Assert.Contains("req_fixture400", failed.Error);
+        Assert.StartsWith($"Anthropic {status}: ", failed.Error);
+        Assert.Contains(message, failed.Error);
+        Assert.Contains(requestId, failed.Error);
         Assert.Single(run.Requests);
+    }
+
+    [Fact]
+    public async Task T2_ARateLimitThatClears_IsRetriedByTheSdk_AndTheTurnFinishes()
+    {
+        const string Body = "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"},\"request_id\":\"req_retry\"}";
+        var stream = StreamResponder();
+        var calls = 0;
+
+        var run = await RunAsync(
+            ClaudeSdkRunner.TransportSdk,
+            request =>
+            {
+                if (Interlocked.Increment(ref calls) > 1)
+                {
+                    return stream(request);
+                }
+
+                var limited = Json(HttpStatusCode.TooManyRequests, Body, "req_retry");
+                limited.Headers.Add("retry-after", "0");
+                return limited;
+            },
+            maxRetries: 1);
+
+        Assert.Equal(2, run.Requests.Count);
+        Assert.Equal(AgentEventKind.Finished, run.Events.Last().Kind);
+    }
+
+    [Fact]
+    public async Task T2_ADroppedConnection_FailsTheTurnAsAConnectionFailure()
+    {
+        var run = await RunAsync(
+            ClaudeSdkRunner.TransportSdk,
+            _ => throw new HttpRequestException("The response ended prematurely."));
+
+        Assert.Equal(new[] { AgentEventKind.Started, AgentEventKind.Failed }, run.Events.Select(e => e.Kind));
+        Assert.StartsWith("Anthropic connection failed: ", run.Events.Last().Error);
+    }
+
+    [Fact]
+    public async Task T2_AnErrorEventMidStream_FailsTheTurn_AndKeepsTheTextAndTokensSoFar()
+    {
+        const string Sse =
+            "event: message_start\n"
+            + "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_fixture02\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-opus-4-7\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}\n\n"
+            + "event: content_block_start\n"
+            + "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+            + "event: content_block_delta\n"
+            + "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n"
+            + "event: error\n"
+            + "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded mid-stream\"}}\n\n";
+
+        var run = await RunAsync(ClaudeSdkRunner.TransportSdk, SseResponder(Sse));
+
+        Assert.Equal(new[] { AgentEventKind.Started, AgentEventKind.Token, AgentEventKind.Failed }, run.Events.Select(e => e.Kind));
+        Assert.Equal("Hello", run.Events[1].Text);
+        var failed = run.Events.Last();
+        Assert.Contains("Overloaded mid-stream", failed.Error);
+        Assert.Equal(25, failed.InputTokens);
     }
 
     // ── T4: what goes on the wire ─────────────────────────────────────────
@@ -202,9 +316,14 @@ public sealed class ClaudeSdkRunnerTests
     private static JsonElement Body(Anthropic.Models.Messages.MessageCreateParams parameters)
         => JsonDocument.Parse(JsonSerializer.Serialize(parameters.RawBodyData)).RootElement;
 
-    private static Func<HttpRequestMessage, HttpResponseMessage> StreamResponder()
+    private static Func<HttpRequestMessage, HttpResponseMessage> StreamResponder(Func<string, string>? edit = null)
     {
         var sse = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "claude-messages-stream.sse"));
+        return SseResponder(edit is null ? sse : edit(sse));
+    }
+
+    private static Func<HttpRequestMessage, HttpResponseMessage> SseResponder(string sse)
+    {
         return _ =>
         {
             var response = new HttpResponseMessage(HttpStatusCode.OK)
@@ -226,7 +345,8 @@ public sealed class ClaudeSdkRunnerTests
     private static async Task<Run> RunAsync(
         string transport,
         Func<HttpRequestMessage, HttpResponseMessage> respond,
-        AgentContext? context = null)
+        AgentContext? context = null,
+        int maxRetries = 0)
     {
         var handler = new RecordingHandler(respond);
         var options = Options.Create(new AgentRunnerOptions
@@ -234,7 +354,7 @@ public sealed class ClaudeSdkRunnerTests
             AnthropicApiKey = ApiKey,
             AnthropicBaseUrl = BaseUrl,
             ClaudeSdkTransport = transport,
-            MaxRetries = 0,
+            MaxRetries = maxRetries,
         });
         var dispatcher = new AgentRunnerDispatcher(
             new HandlerHttpFactory(handler),

@@ -1,7 +1,8 @@
 # Claude SDK runtime on the official Anthropic C# SDK — design
 
-Status: **Stage 1 built** (SDK transport behind a setting that defaults to
-the old transport; local tests pass); live checks not run. Companion plan:
+Status: **Stages 1 and 2 built** (SDK transport behind a setting that
+defaults to the old transport; token counts and cost; local tests pass);
+live checks not run. Companion plan:
 [claude-sdk-runtime-implementation-plan.md](claude-sdk-runtime-implementation-plan.md).
 
 ## Summary
@@ -171,7 +172,15 @@ Anthropic's reason.
 **D8 — Count tokens from the whole stream and fix the Opus 4.7 price.**
 *Choice:* read input and cache tokens from `message_start` and output tokens
 from `message_delta`; correct `claude-opus-4-7` in `models.json` to
-$5 / $25.
+$5 / $25. Price each count at its own rate. Anthropic's `input_tokens`
+leaves out the cached part of the prompt, so cache writes are added at 1.25×
+input (5-minute lifetime) and cache reads at 0.1× input. Those are the rates
+for the three catalog models on Anthropic's pricing page, read 2026-12-05.
+The cache counts go on the end event's existing `CacheWriteTokens` and
+`CacheReadTokens` fields, which crew runs already store in `agent_usage`.
+*Limit found while building:* the direct-invocation endpoint ignores the
+runner's cost and prices turns at the crew's stored price (Q3); see the plan's
+Stage 2 record.
 *Why:* today's parser reads input tokens only from `message_delta`; if
 Anthropic reports them only at the start, input is counted as zero. The
 recorded capture in E1 settles which.

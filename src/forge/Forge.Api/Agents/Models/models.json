@@ -5,8 +5,8 @@
     "family": "claude-4",
     "displayName": "Claude Opus",
     "contextWindow": 1000000,
-    "inputPricePerMTok": 15.0,
-    "outputPricePerMTok": 75.0,
+    "inputPricePerMTok": 5.0,
+    "outputPricePerMTok": 25.0,
     "supportsTools": true,
     "supportsStreaming": true,
     "status": "live"

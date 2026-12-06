@@ -42,6 +42,22 @@ public sealed class ClaudeSdkRunner
     /// <summary>Setting value that selects the hand-written transport.</summary>
     public const string TransportHttp = "http";
 
+    /// <summary>
+    /// Price of a 5-minute prompt-cache write relative to the model's input
+    /// price. The runner's cache marks use the default 5-minute lifetime.
+    /// Source: https://platform.claude.com/docs/en/about-claude/pricing
+    /// (read 2026-12-05).
+    /// </summary>
+    internal const decimal CacheWriteMultiplier = 1.25m;
+
+    /// <summary>
+    /// Price of a prompt-cache read relative to the model's input price:
+    /// 0.1 for the catalog's Claude models (Opus 4.7, Sonnet 4.6, Haiku 4.5).
+    /// Some newer models read cheaper (Opus 5.5 at 0.05); they are not in the
+    /// Claude SDK catalog. Same source as <see cref="CacheWriteMultiplier"/>.
+    /// </summary>
+    internal const decimal CacheReadMultiplier = 0.1m;
+
     private readonly IHttpClientFactory http;
     private readonly IOptions<AgentRunnerOptions> options;
     private readonly ILogger log;
@@ -124,26 +140,48 @@ public sealed class ClaudeSdkRunner
     };
 
     /// <summary>
+    /// Cost of one turn from Anthropic's four token counts. Anthropic's
+    /// <c>input_tokens</c> leaves out the cached part of the prompt, so the
+    /// cache writes and reads are priced on top of it at their own rates.
+    /// </summary>
+    internal static decimal ComputeCost(ModelInfo model, ClaudeUsage usage)
+    {
+        var perInputToken = model.InputPricePerMTok / 1_000_000m;
+        var cost = (usage.InputTokens * perInputToken)
+            + (usage.CacheWriteTokens * perInputToken * CacheWriteMultiplier)
+            + (usage.CacheReadTokens * perInputToken * CacheReadMultiplier)
+            + (usage.OutputTokens * model.OutputPricePerMTok / 1_000_000m);
+        return Math.Round(cost, 6);
+    }
+
+    /// <summary>
     /// Streams one turn. The caller has already checked the key and the
     /// model and emitted <see cref="AgentEventKind.Started"/>; this yields
     /// the text, then <see cref="AgentEventKind.Finished"/> or the event
-    /// <paramref name="failed"/> builds from the reason, the tokens counted
-    /// so far and the characters streamed so far.
+    /// <paramref name="failed"/> builds from the reason, the input and output
+    /// tokens counted so far, the characters streamed so far and the cost
+    /// so far. Both end events carry the cache tokens.
+    /// <para>
+    /// Usage: the stream's start event carries the input, cache-write and
+    /// cache-read counts; its delta event carries the output count and may
+    /// repeat the others, in which case the later value wins. The
+    /// hand-written transport reads only the delta event, so it counts no
+    /// input when Anthropic reports it only at the start.
+    /// </para>
     /// </summary>
     internal async IAsyncEnumerable<AgentEvent> StreamAsync(
         string apiKey,
         string prompt,
         AgentContext context,
         ModelInfo model,
-        Func<string, long, long, int, AgentEvent> failed,
+        Func<string, long, long, int, decimal?, AgentEvent> failed,
         [EnumeratorCancellation] CancellationToken ct)
     {
         var settings = this.options.Value;
         var parameters = BuildParams(context, prompt, model, settings.ClaudeMaxOutputTokens);
 
         using var client = this.CreateClient(apiKey, settings);
-        long inputTokens = 0;
-        long outputTokens = 0;
+        var usage = new ClaudeUsage(0, 0, 0, 0);
         var outputChars = 0;
         string? failReason = null;
 
@@ -178,16 +216,21 @@ public sealed class ClaudeSdkRunner
                 }
                 else if (streamEvent.TryPickStart(out var start))
                 {
-                    inputTokens = start.Message.Usage.InputTokens;
+                    var startUsage = start.Message.Usage;
+                    usage = new ClaudeUsage(
+                        startUsage.InputTokens,
+                        startUsage.CacheCreationInputTokens ?? 0,
+                        startUsage.CacheReadInputTokens ?? 0,
+                        startUsage.OutputTokens);
                 }
                 else if (streamEvent.TryPickDelta(out var messageDelta))
                 {
-                    if (messageDelta.Usage.InputTokens is long input)
-                    {
-                        inputTokens = input;
-                    }
-
-                    outputTokens = messageDelta.Usage.OutputTokens;
+                    var deltaUsage = messageDelta.Usage;
+                    usage = new ClaudeUsage(
+                        deltaUsage.InputTokens ?? usage.InputTokens,
+                        deltaUsage.CacheCreationInputTokens ?? usage.CacheWriteTokens,
+                        deltaUsage.CacheReadInputTokens ?? usage.CacheReadTokens,
+                        deltaUsage.OutputTokens);
                 }
             }
         }
@@ -196,18 +239,25 @@ public sealed class ClaudeSdkRunner
             await stream.DisposeAsync();
         }
 
+        var cost = ComputeCost(model, usage);
+        var cacheRead = usage.CacheReadTokens > 0 ? usage.CacheReadTokens : (long?)null;
+        var cacheWrite = usage.CacheWriteTokens > 0 ? usage.CacheWriteTokens : (long?)null;
+
         if (failReason is not null)
         {
-            yield return failed(failReason, inputTokens, outputTokens, outputChars);
+            yield return failed(failReason, usage.InputTokens, usage.OutputTokens, outputChars, cost > 0m ? cost : null)
+                with { CacheReadTokens = cacheRead, CacheWriteTokens = cacheWrite };
             yield break;
         }
 
         yield return new AgentEvent(
             AgentEventKind.Finished,
             DateTimeOffset.UtcNow,
-            InputTokens: inputTokens,
-            OutputTokens: outputTokens,
-            CostUsd: AgentRunnerDispatcher.ComputeCost(model, inputTokens, outputTokens));
+            InputTokens: usage.InputTokens,
+            OutputTokens: usage.OutputTokens,
+            CostUsd: cost,
+            CacheReadTokens: cacheRead,
+            CacheWriteTokens: cacheWrite);
     }
 
     /// <summary>
@@ -244,3 +294,11 @@ public sealed class ClaudeSdkRunner
             : new UserMessageParam { Content = blocks };
     }
 }
+
+/// <summary>
+/// Anthropic's token counts for one turn. <paramref name="InputTokens"/>
+/// excludes the cached part of the prompt, which is counted in
+/// <paramref name="CacheWriteTokens"/> (written to the cache this turn) and
+/// <paramref name="CacheReadTokens"/> (read from it).
+/// </summary>
+internal sealed record ClaudeUsage(long InputTokens, long CacheWriteTokens, long CacheReadTokens, long OutputTokens);

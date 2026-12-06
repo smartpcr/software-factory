@@ -535,8 +535,8 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
                 prompt ?? string.Empty,
                 context,
                 modelInfo,
-                (reason, inTok, outTok, outChars) => this.BuildFailedWithUsage(
-                    reason, inTok, outTok, accumulatedCostUsd: null, promptChars, outChars, context.Model),
+                (reason, inTok, outTok, outChars, costSoFar) => this.BuildFailedWithUsage(
+                    reason, inTok, outTok, accumulatedCostUsd: costSoFar, promptChars, outChars, context.Model),
                 ct))
             {
                 yield return e;
@@ -2355,7 +2355,7 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
     private static int BackoffMs(int attempt)
         => Math.Min(2000 * (int)Math.Pow(2, attempt - 1), 30000);
 
-    internal static decimal ComputeCost(Forge.Api.Contracts.ModelInfo? model, long inputTokens, long outputTokens)
+    private static decimal ComputeCost(Forge.Api.Contracts.ModelInfo? model, long inputTokens, long outputTokens)
     {
         if (model is null) return 0m;
         var input = model.InputPricePerMTok * inputTokens / 1_000_000m;

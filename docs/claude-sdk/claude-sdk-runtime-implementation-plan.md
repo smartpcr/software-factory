@@ -1,7 +1,7 @@
 # Claude SDK runtime on the official Anthropic C# SDK — implementation plan
 
-Status: **Stage 1 built and locally tested**; its `manual` check and
-Stages 2–4 open. Design:
+Status: **Stages 1 and 2 built and locally tested**; Stage 1's `manual`
+check, the ledger decision before Stage 3, and Stages 3–4 open. Design:
 [claude-sdk-runtime-design.md](claude-sdk-runtime-design.md). Outcome (O),
 decision (D), deliverable (B), test (T) and live-check (E) IDs refer to the
 design.
@@ -113,6 +113,42 @@ are in Stage 3.
 
 *Exit evidence:* T2 results; the fixture's usage and the computed cost.
 
+*Recorded 2026-12-05 (Stage 2 build):*
+- Prices: Anthropic's pricing page
+  (https://platform.claude.com/docs/en/about-claude/pricing, read
+  2026-12-05) lists Opus 4.7 at $5 input / $25 output, 5-minute cache writes
+  $6.25 and cache reads $0.50. That is 1.25× and 0.1× input, and Sonnet 4.6
+  and Haiku 4.5 follow the same pattern. `models.json` now has Opus 4.7 at
+  $5 / $25; Sonnet 4.6 ($3 / $15) and Haiku 4.5 ($1 / $5) were already right.
+- Usage: the start event gives input, cache-write and cache-read tokens; the
+  delta event gives output and overrides the others when it repeats them.
+  Both end events carry the cache tokens, and a failed turn carries the cost
+  so far.
+- Tests: `ClaudeSdkRunnerTests` 26/26 pass. The new T2 cases check
+  - the cost at each rate (fixture: $0.00875 for 25 input, 1,000 cache-write,
+    4,000 cache-read and 15 output tokens);
+  - that the cache counts stay empty when there are no cache tokens;
+  - that input reported only at the start is counted, where the old
+    transport counts 0;
+  - that 400, 429 and 529 fail with status, message and request ID;
+  - that a 429 that clears is retried by the SDK and the turn finishes;
+  - that a dropped connection fails as a connection failure;
+  - that an error event mid-stream fails the turn and keeps the text and
+    tokens so far.
+- Rerun after the change: `WorkstreamAgentOverrideTests`,
+  `Phase74ConcurrentDispatchGuardTests`, `Phase58GeneratorCapTests`,
+  `CopilotMemoryStoreTests` and `ModelCatalogEnrichmentTests` pass, 114/114.
+- **Open for Stage 3, a decision:** crew runs (the queue worker and the story
+  gen-eval loop) record the runner's cost and cache tokens in `agent_usage`.
+  The direct-invocation endpoint, `POST /api/agents/{agentId}/invocations`,
+  does not. It prices every turn at the crew's stored price (the "crew
+  salary" rule, Q3 in `docs/forge_implementation.md`) times input and
+  output only, and drops the cache tokens. Crews keep the price they were
+  created with: new crews default to $15 / $75, and the catalog fix does not
+  change an existing crew's price. So an E1 run through that endpoint would
+  not show the corrected cost. Either the endpoint takes the runner's cost
+  and cache tokens when it reports them, or E1 checks cost on a crew run.
+
 ## Stage 3 — live acceptance (P0)
 
 *Result:* the SDK transport is proven against the live Anthropic API through
@@ -150,6 +186,6 @@ production without a switch back.
 | Stage | Design | Built | Local tests | Live acceptance |
 |---|---|---|---|---|
 | 1 | done | built; `manual` check open | T1, T3, T4 pass | — |
-| 2 | done | not started | — | — |
+| 2 | done | built | T1–T4 pass | — |
 | 3 | done | — | — | not started |
 | 4 | done | not started | — | — |
