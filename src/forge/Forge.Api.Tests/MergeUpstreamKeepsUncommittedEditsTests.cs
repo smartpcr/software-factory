@@ -136,6 +136,34 @@ public class MergeUpstreamKeepsUncommittedEditsTests : IAsyncLifetime
         Assert.Empty((await CaptureAsync(workspace, "git", "stash", "list")).Stdout.Trim());
     }
 
+    /// <summary>
+    /// harness:DSH-M4 stage 9.2-e2e stalled on 2026-12-05: its repo ignores .forge/,
+    /// and stashing with a pathspec naming the ignored path exited 128 after saving
+    /// the stash, so the merge threw and the workstream was marked stalled.
+    /// </summary>
+    [Fact]
+    public async Task KeepsEdits_WhenTheRepoIgnoresForgeScratch()
+    {
+        if (!GitAvailable())
+        {
+            return;
+        }
+
+        var branch = "ws/keep/ignored-forge";
+        var workspace = await this.PublishedWorkstreamAsync(branch, ".gitignore", ".forge/\n");
+        await this.AdvanceBaseAsync("ignored", "sibling.go", "package sibling\n");
+        Directory.CreateDirectory(Path.Combine(workspace, ".forge"));
+        await File.WriteAllTextAsync(Path.Combine(workspace, ".forge", "state.json"), "{}\n");
+        await File.WriteAllTextAsync(Path.Combine(workspace, "new_test.go"), "package e2e // new\n");
+
+        var merged = await this.git.MergeUpstreamIntoBranchAsync(this.repo, branch, "main");
+
+        Assert.True(merged);
+        Assert.True(File.Exists(Path.Combine(workspace, "sibling.go")), "the base's new file must be merged in");
+        Assert.Equal("package e2e // new\n", await File.ReadAllTextAsync(Path.Combine(workspace, "new_test.go")));
+        Assert.Empty((await CaptureAsync(workspace, "git", "stash", "list")).Stdout.Trim());
+    }
+
     private static async Task<string> HeadAsync(string cwd, string rev)
         => (await CaptureAsync(cwd, "git", "rev-parse", rev)).Stdout.Trim();
 
