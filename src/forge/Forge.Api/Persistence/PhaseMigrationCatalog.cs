@@ -392,6 +392,11 @@ public static class PhaseMigrationCatalog
         new PhaseMigrationSpec(112, PhaseMigrationKind.Product,
             ControlTables: Array.Empty<string>(),
             ProductTables: new[] { "workstream_agent_overrides" }),
+        // Phase 113 — crews.GeneratorEffort / EvaluatorEffort. Control-only,
+        // two additive columns; runs first (see PhaseMigrationRunner).
+        new PhaseMigrationSpec(113, PhaseMigrationKind.Control,
+            ControlTables: new[] { "crews" },
+            ProductTables: Array.Empty<string>()),
     };
 
     /// <summary>Lookup table keyed by phase number.</summary>

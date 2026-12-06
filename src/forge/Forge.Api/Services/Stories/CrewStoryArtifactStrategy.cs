@@ -10770,7 +10770,10 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             Backend: backend,
             InvokeMode: invokeMode,
             WallClockBudget: budget,
-            MaxTurns: maxTurns);
+            MaxTurns: maxTurns,
+            // Phase 113 — the crew's effort for this half of the pair; a
+            // workstream override (Phase 112) is applied on top per turn.
+            ReasoningEffort: NonEmptyOrNull(useEvaluatorRole ? crew.EvaluatorEffort : crew.GeneratorEffort));
 
         return (agentId, context, backendStr, invokeStr);
     }
@@ -10960,7 +10963,9 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             // the workstream stalls with "Max turns (60) reached". Callers now
             // pass points*30 so review/qa get the same headroom as gen/eval.
             // Null preserves the prior global-default behaviour.
-            MaxTurns: maxTurns);
+            MaxTurns: maxTurns,
+            // Phase 113 — these runs use the generator model, so the crew's generator effort.
+            ReasoningEffort: string.IsNullOrWhiteSpace(configCrew.GeneratorEffort) ? null : configCrew.GeneratorEffort);
 
         await this.taskChannel.EmitAsync(workItemId, "story.agent-prompt", new
         {

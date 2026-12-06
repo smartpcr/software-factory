@@ -450,7 +450,10 @@ public sealed record Crew(
     string? PairedWithCrewId = null,
     // Phase 18 — schedule band. "day" = 09:00–21:00 local; "night" =
     // 21:00–09:00 next morning. Defaults to "day" for back-compat.
-    string Shift = "day");
+    string Shift = "day",
+    // Phase 113 — reasoning effort per half of the pair; null = model default.
+    string? GeneratorEffort = null,
+    string? EvaluatorEffort = null);
 
 /// <summary>
 /// Phase 13b — one row in a crew's roster. The lead is rendered separately

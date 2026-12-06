@@ -278,7 +278,7 @@ public static class WorkstreamAgentOverrides
                 .ToListAsync(ct);
             var now = DateTimeOffset.UtcNow;
 
-            void Upsert(string role, string agentId, string backend, string invokeMode, string model)
+            void Upsert(string role, string agentId, string backend, string invokeMode, string model, string? effort)
             {
                 var row = rows.FirstOrDefault(r => r.Role == role);
                 if (row is null)
@@ -291,10 +291,11 @@ public static class WorkstreamAgentOverrides
                 row.DefaultBackend = Normalize(backend);
                 row.DefaultInvokeMode = Normalize(invokeMode);
                 row.DefaultModel = model;
+                row.DefaultReasoningEffort = Normalize(effort);
                 row.DefaultsRecordedAt = now;
             }
 
-            Upsert(GeneratorRole, genAgentId, genBackendStr, genInvokeStr, genContext.Model);
+            Upsert(GeneratorRole, genAgentId, genBackendStr, genInvokeStr, genContext.Model, genContext.ReasoningEffort);
             if (evalContext is not null && !string.IsNullOrEmpty(evalAgentId))
             {
                 Upsert(
@@ -302,7 +303,8 @@ public static class WorkstreamAgentOverrides
                     evalAgentId!,
                     evalContext.Backend.ToString(),
                     evalContext.InvokeMode.ToString(),
-                    evalContext.Model);
+                    evalContext.Model,
+                    evalContext.ReasoningEffort);
             }
 
             await db.SaveChangesAsync(ct);

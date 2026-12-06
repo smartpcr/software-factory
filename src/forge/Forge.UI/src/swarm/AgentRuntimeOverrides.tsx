@@ -250,7 +250,7 @@ export function AgentRuntimeOverrides({ workItemId }: Props) {
                 style={selectStyle(v.draft.reasoningEffort !== null)}
                 aria-label={`${v.role} reasoning effort`}
               >
-                <option value="">{v.model?.defaultReasoningEffort ?? 'auto'} · default</option>
+                <option value="">{v.row?.defaultReasoningEffort ?? v.model?.defaultReasoningEffort ?? 'auto'} · default</option>
                 {EFFORTS.map((x) => <option key={x} value={x}>{x}</option>)}
               </select>
               <button

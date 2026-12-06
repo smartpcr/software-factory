@@ -1499,7 +1499,9 @@ public sealed class CrewQueueWorker : IHostedService, IDisposable
                 Backend: backend,
                 InvokeMode: invokeMode,
                 WallClockBudget: taskBudget,
-                MaxTurns: taskMaxTurns);
+                MaxTurns: taskMaxTurns,
+                // Phase 113 — the crew's generator effort; null = model default.
+                ReasoningEffort: string.IsNullOrWhiteSpace(crew.GeneratorEffort) ? null : crew.GeneratorEffort);
             var genMemoryEnabled = (agent?.AgentMemoryOverride ?? crew.EnableAgentMemory)
                 && (backend == AgentBackend.Copilot || invokeMode == AgentInvokeMode.Cli);
 
@@ -2073,7 +2075,9 @@ public sealed class CrewQueueWorker : IHostedService, IDisposable
                     InvokeMode: AgentInvokeMode.Sdk,
                     WallClockBudget: taskBudget,
                     MaxTurns: taskMaxTurns,
-                    IsEvaluator: true);
+                    IsEvaluator: true,
+                    // Phase 113 — the evaluator crew's evaluator effort; null = model default.
+                    ReasoningEffort: string.IsNullOrWhiteSpace(evalCrew.EvaluatorEffort) ? null : evalCrew.EvaluatorEffort);
                 var evalMemoryEnabled = (evalAgent?.AgentMemoryOverride ?? evalCrew.EnableAgentMemory)
                     && evalBackend == AgentBackend.Copilot;
 

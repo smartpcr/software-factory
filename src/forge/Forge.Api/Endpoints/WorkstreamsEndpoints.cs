@@ -281,7 +281,8 @@ public static class WorkstreamsEndpoints
         string? DefaultAgentId,
         string? DefaultsRecordedAt,
         string? UpdatedAt,
-        string? UpdatedBy);
+        string? UpdatedBy,
+        string? DefaultReasoningEffort);
 
     /// <summary>Null or blank in a field means "use the default" for that setting.</summary>
     public sealed record SetAgentOverrideRequest(string? Backend, string? Model, string? ReasoningEffort);
@@ -297,7 +298,8 @@ public static class WorkstreamsEndpoints
         row?.DefaultAgentId,
         row?.DefaultsRecordedAt?.ToString("o"),
         row?.UpdatedAt?.ToString("o"),
-        row?.UpdatedBy);
+        row?.UpdatedBy,
+        row?.DefaultReasoningEffort);
 
     // GET /api/workstreams/{id}/agent-overrides — both roles, generator first.
     // A role with no row yet comes back with every field null.

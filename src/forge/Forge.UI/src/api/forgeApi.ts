@@ -118,6 +118,8 @@ export interface AgentOverride {
   defaultInvokeMode: string | null;
   defaultAgentId: string | null;
   defaultsRecordedAt: string | null;
+  /** The crew's effort for this role (Phase 113) at the last loop start; null = model default. */
+  defaultReasoningEffort?: string | null;
   updatedAt: string | null;
   updatedBy: string | null;
 }

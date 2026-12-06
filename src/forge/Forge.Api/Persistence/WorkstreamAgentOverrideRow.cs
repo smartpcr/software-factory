@@ -45,6 +45,12 @@ public class WorkstreamAgentOverrideRow
     /// <summary>Invoke mode (<c>sdk</c> or <c>cli</c>) the crew configuration resolved to.</summary>
     public string? DefaultInvokeMode { get; set; }
 
+    /// <summary>
+    /// Reasoning effort the crew configuration resolved to (the crew's
+    /// generator or evaluator effort, Phase 113); null = the model's default.
+    /// </summary>
+    public string? DefaultReasoningEffort { get; set; }
+
     /// <summary>Agent that ran the role at the last loop start.</summary>
     public string? DefaultAgentId { get; set; }
 

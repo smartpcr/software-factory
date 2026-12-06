@@ -53,6 +53,11 @@ public sealed class PhaseMigrationRunner
     /// </summary>
     public static readonly IReadOnlyList<int> ExecutionOrder = new[]
     {
+        // Phase 113 — crews.GeneratorEffort / EvaluatorEffort. Runs FIRST: the
+        // columns are in the CrewRow EF model and Phase 22 materializes
+        // CrewRow, so they must exist before it. Additive nullable columns,
+        // table-existence guarded, no ordering dependency.
+        113,
         // Phase 110 — agent_usage.Provider. Runs FIRST: the column is in the
         // AgentUsageRow EF model, so it must exist before any later migration
         // (or seed step) materializes that entity. Additive, table-existence

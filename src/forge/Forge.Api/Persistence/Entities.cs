@@ -760,6 +760,16 @@ public class CrewRow
     public string? EvaluatorModel { get; set; }
 
     /// <summary>
+    /// Phase 113 — reasoning effort (low, medium, high, xhigh, max) for the
+    /// crew's generator runs. Null = the model's own default. A workstream's
+    /// operator override (Phase 112) wins over it.
+    /// </summary>
+    public string? GeneratorEffort { get; set; }
+
+    /// <summary>Phase 113 — reasoning effort for the crew's evaluator runs; null = model default.</summary>
+    public string? EvaluatorEffort { get; set; }
+
+    /// <summary>
     /// Phase 14.1 — IANA timezone the crew works in (drives the 9-9-6
     /// schedule gate). Default <c>America/Los_Angeles</c>.
     /// </summary>

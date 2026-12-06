@@ -36,6 +36,7 @@ public static class Phase112Migration
             DefaultModel       TEXT NULL,
             DefaultInvokeMode  TEXT NULL,
             DefaultAgentId     TEXT NULL,
+            DefaultReasoningEffort TEXT NULL,
             DefaultsRecordedAt TEXT NULL,
             UpdatedAt          TEXT NULL,
             UpdatedBy          TEXT NULL
@@ -56,5 +57,17 @@ public static class Phase112Migration
             cmd.CommandText = sql;
             await cmd.ExecuteNonQueryAsync(ct);
         }
+
+        // DefaultReasoningEffort arrived with the crew-level effort (Phase 113),
+        // after this table was first created; add it to tables made before then.
+        await using (var probe = conn.CreateCommand())
+        {
+            probe.CommandText = "SELECT 1 FROM pragma_table_info('workstream_agent_overrides') WHERE name = 'DefaultReasoningEffort'";
+            if (await probe.ExecuteScalarAsync(ct) is not null) return;
+        }
+
+        await using var alter = conn.CreateCommand();
+        alter.CommandText = "ALTER TABLE workstream_agent_overrides ADD COLUMN DefaultReasoningEffort TEXT NULL";
+        await alter.ExecuteNonQueryAsync(ct);
     }
 }

@@ -718,25 +718,43 @@ function PairTab({ crew, allAgents, models, canEdit, onChange, onError, onEditAg
 
       <SectionHead label="Models" right="diff required" />
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-        <ModelPicker
-          label="Generator model"
-          value={generatorModel}
-          excludes={evaluatorModel || null}
-          options={eligibleModels}
-          canEdit={canEdit}
-          onChange={(v) => void patch({ model: v })}
-          hint={`Wire id sent to ${crew.backend ?? 'copilot'} runner.`}
-        />
-        <ModelPicker
-          label="Evaluator model"
-          value={evaluatorModel}
-          excludes={generatorModel || null}
-          options={eligibleModels}
-          canEdit={canEdit}
-          allowEmpty
-          onChange={(v) => void patch({ evaluatorModel: v })}
-          hint="Must differ from the generator. Empty = inherit generator (warns)."
-        />
+        <div style={{ display: 'grid', gap: 10, alignContent: 'start' }}>
+          <ModelPicker
+            label="Generator model"
+            value={generatorModel}
+            excludes={evaluatorModel || null}
+            options={eligibleModels}
+            canEdit={canEdit}
+            onChange={(v) => void patch({ model: v })}
+            hint={`Wire id sent to ${crew.backend ?? 'copilot'} runner.`}
+          />
+          <EffortPicker
+            label="Generator effort"
+            value={crew.generatorEffort ?? ''}
+            model={eligibleModels.find((m) => m.id === generatorModel)}
+            canEdit={canEdit}
+            onChange={(v) => void patch({ generatorEffort: v })}
+          />
+        </div>
+        <div style={{ display: 'grid', gap: 10, alignContent: 'start' }}>
+          <ModelPicker
+            label="Evaluator model"
+            value={evaluatorModel}
+            excludes={generatorModel || null}
+            options={eligibleModels}
+            canEdit={canEdit}
+            allowEmpty
+            onChange={(v) => void patch({ evaluatorModel: v })}
+            hint="Must differ from the generator. Empty = inherit generator (warns)."
+          />
+          <EffortPicker
+            label="Evaluator effort"
+            value={crew.evaluatorEffort ?? ''}
+            model={eligibleModels.find((m) => m.id === (evaluatorModel || generatorModel))}
+            canEdit={canEdit}
+            onChange={(v) => void patch({ evaluatorEffort: v })}
+          />
+        </div>
       </div>
       {sameModel && (
         <div style={warningBoxStyle}>
@@ -964,6 +982,44 @@ function ModelPicker({ label, value, excludes, options, canEdit, allowEmpty, onC
       )}
       {selected && <ModelSpecLine m={selected} />}
       <div style={hintStyle}>{hint}</div>
+    </div>
+  );
+}
+
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+
+/**
+ * Phase 113 — the reasoning effort one half of the pair runs with. Empty
+ * keeps the model's own default. A workstream's Overview → Runtime override
+ * still wins for that workstream.
+ */
+function EffortPicker({ label, value, model, canEdit, onChange }: {
+  label: string;
+  value: string;
+  model: ModelInfo | undefined;
+  canEdit: boolean;
+  onChange: (next: string) => void;
+}) {
+  const noReasoning = !!value && model?.supportsReasoning === false;
+  return (
+    <div>
+      <SectionHead label={label} />
+      <select
+        value={value}
+        disabled={!canEdit}
+        onChange={(e) => onChange(e.target.value)}
+        style={{ ...selectStyle, width: '100%', ...(noReasoning ? { borderColor: '#e5534b' } : {}) }}
+        aria-label={label}
+      >
+        <option value="">model default{model?.defaultReasoningEffort ? ` (${model.defaultReasoningEffort})` : ''}</option>
+        {EFFORTS.map((e) => <option key={e} value={e}>{e}</option>)}
+      </select>
+      {noReasoning && (
+        <div style={{ fontSize: 11, color: '#e5534b', marginTop: 4 }}>
+          {model!.id} does not report reasoning support; the runner may refuse this effort.
+        </div>
+      )}
+      <div style={hintStyle}>Applies to every run in this role. A workstream&apos;s Runtime override wins.</div>
     </div>
   );
 }

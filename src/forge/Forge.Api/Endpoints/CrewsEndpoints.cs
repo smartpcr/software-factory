@@ -395,7 +395,11 @@ public static class CrewsEndpoints
         // 'day' crew goes off-shift during UTC night (i.e. US afternoon/evening),
         // parking all members and leaving only the lead pickable. Set this to the
         // operator's zone (e.g. 'Pacific Standard Time') so shifts track local time.
-        string? Timezone = null);
+        string? Timezone = null,
+        // Phase 113 — reasoning effort per half of the pair (low, medium, high,
+        // xhigh, max). Empty string clears back to the model's default.
+        string? GeneratorEffort = null,
+        string? EvaluatorEffort = null);
 
     private static async Task<IResult> Patch(
         HttpContext ctx,
@@ -431,6 +435,38 @@ public static class CrewsEndpoints
                 title: "Evaluator model not assignable",
                 detail: evalErr,
                 statusCode: 400);
+        }
+
+        // Phase 113 — reasoning effort per half of the pair.
+        foreach (var (field, value) in new[] { ("generatorEffort", req.GeneratorEffort), ("evaluatorEffort", req.EvaluatorEffort) })
+        {
+            if (!string.IsNullOrWhiteSpace(value)
+                && !Forge.Api.Services.Stories.WorkstreamAgentOverrides.Efforts.Contains(value.Trim().ToLowerInvariant()))
+            {
+                return Results.Problem(
+                    type: "crew.effort_invalid",
+                    title: "Unknown reasoning effort",
+                    detail: $"{field}='{value}'. Use one of {string.Join(", ", Forge.Api.Services.Stories.WorkstreamAgentOverrides.Efforts)}, or an empty string for the model's default.",
+                    statusCode: 400);
+            }
+        }
+        if (req.GeneratorEffort is not null)
+        {
+            var next = string.IsNullOrWhiteSpace(req.GeneratorEffort) ? null : req.GeneratorEffort.Trim().ToLowerInvariant();
+            if (next != row.GeneratorEffort)
+            {
+                control.CrewHistory.Add(new CrewHistoryRow { CrewId = id, Kind = "generator-effort", FromValue = row.GeneratorEffort, ToValue = next, ByUserId = caller });
+                row.GeneratorEffort = next;
+            }
+        }
+        if (req.EvaluatorEffort is not null)
+        {
+            var next = string.IsNullOrWhiteSpace(req.EvaluatorEffort) ? null : req.EvaluatorEffort.Trim().ToLowerInvariant();
+            if (next != row.EvaluatorEffort)
+            {
+                control.CrewHistory.Add(new CrewHistoryRow { CrewId = id, Kind = "evaluator-effort", FromValue = row.EvaluatorEffort, ToValue = next, ByUserId = caller });
+                row.EvaluatorEffort = next;
+            }
         }
 
         if (req.Name is not null) row.Name = req.Name;
@@ -1664,7 +1700,7 @@ public static class CrewsEndpoints
             r.ParentCrewId, r.Depth, r.Backend, r.InvokeMode,
             roster, caps, r.MaxConcurrent, r.WeeklyCap,
             r.DefaultGeneratorAgentId, r.DefaultEvaluatorAgentId, r.EvaluatorModel,
-            r.PairRole, r.PairedWithCrewId, r.Shift);
+            r.PairRole, r.PairedWithCrewId, r.Shift, r.GeneratorEffort, r.EvaluatorEffort);
     }
 
     /// <summary>Synchronous mapper used by callers that already have the row in hand and don't need the roster inflated.</summary>
@@ -1676,7 +1712,7 @@ public static class CrewsEndpoints
         Roster: null, Capabilities: ParseCapsJson(r.CapabilitiesJson),
         r.MaxConcurrent, r.WeeklyCap,
         r.DefaultGeneratorAgentId, r.DefaultEvaluatorAgentId, r.EvaluatorModel,
-        r.PairRole, r.PairedWithCrewId, r.Shift);
+        r.PairRole, r.PairedWithCrewId, r.Shift, r.GeneratorEffort, r.EvaluatorEffort);
 
     private static string? NormaliseBackend(string? s) => s?.ToLowerInvariant() switch
     {

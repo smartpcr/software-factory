@@ -651,6 +651,10 @@ export interface Crew {
    * different models. Null = inherit `model` (warns).
    */
   evaluatorModel?: string | null;
+  /** Phase 113 — reasoning effort for the generator's runs; null/'' = model default. */
+  generatorEffort?: string | null;
+  /** Phase 113 — reasoning effort for the evaluator's runs; null/'' = model default. */
+  evaluatorEffort?: string | null;
   /**
    * Phase 16.2 — pair role: 'standalone' (default), 'generator', or 'evaluator'.
    */
