@@ -111,42 +111,20 @@ public sealed class ClaudeSdkRunnerTests
         Assert.False(body.TryGetProperty("system", out _));
     }
 
-    [Theory]
-    [InlineData("sdk", true)]
-    [InlineData(" SDK ", true)]
-    [InlineData("http", false)]
-    [InlineData("", false)]
-    [InlineData("sdkk", false)]
-    public void Transport_IsChosenBySetting_AndDefaultsToTheSdk(string setting, bool selected)
-    {
-        Assert.Equal(selected, ClaudeSdkRunner.IsSelected(new AgentRunnerOptions { ClaudeSdkTransport = setting }));
-        Assert.True(ClaudeSdkRunner.IsSelected(new AgentRunnerOptions()));
-    }
-
-    // ── T3: both transports give the same events ──────────────────────────
+    // ── T3: the reply stream becomes agent events ─────────────────────────
 
     [Fact]
-    public async Task T3_BothTransports_TurnTheRecordedStreamIntoTheSameEvents()
+    public async Task T3_TheRecordedStream_BecomesStartedTokensAndFinished()
     {
-        var sdk = await RunAsync(ClaudeSdkRunner.TransportSdk, StreamResponder());
-        var http = await RunAsync(ClaudeSdkRunner.TransportHttp, StreamResponder());
+        var run = await RunAsync(StreamResponder());
 
         Assert.Equal(
             new[] { AgentEventKind.Started, AgentEventKind.Token, AgentEventKind.Token, AgentEventKind.Token, AgentEventKind.Finished },
-            sdk.Events.Select(e => e.Kind));
-        Assert.Equal(http.Events.Select(e => e.Kind), sdk.Events.Select(e => e.Kind));
-        Assert.Equal(new[] { "Hello", ", world", "!" }, sdk.Events.Where(e => e.Kind == AgentEventKind.Token).Select(e => e.Text));
-        Assert.Equal(
-            http.Events.Where(e => e.Kind == AgentEventKind.Token).Select(e => e.Text),
-            sdk.Events.Where(e => e.Kind == AgentEventKind.Token).Select(e => e.Text));
-
-        var sdkDone = sdk.Events.Last();
-        var httpDone = http.Events.Last();
-        Assert.Equal(25, sdkDone.InputTokens);
-        Assert.Equal(15, sdkDone.OutputTokens);
-        Assert.Equal(httpDone.InputTokens, sdkDone.InputTokens);
-        Assert.Equal(httpDone.OutputTokens, sdkDone.OutputTokens);
-        Assert.Equal(httpDone.CostUsd, sdkDone.CostUsd);
+            run.Events.Select(e => e.Kind));
+        Assert.Equal(new[] { "Hello", ", world", "!" }, run.Events.Where(e => e.Kind == AgentEventKind.Token).Select(e => e.Text));
+        var done = run.Events.Last();
+        Assert.Equal(25, done.InputTokens);
+        Assert.Equal(15, done.OutputTokens);
     }
 
     // ── T2: usage, cost and errors ────────────────────────────────────────
@@ -155,7 +133,6 @@ public sealed class ClaudeSdkRunnerTests
     public async Task T2_Cost_PricesInputCacheWritesCacheReadsAndOutputAtTheirOwnRates()
     {
         var run = await RunAsync(
-            ClaudeSdkRunner.TransportSdk,
             StreamResponder(sse => sse.Replace(
                 "\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0",
                 "\"cache_creation_input_tokens\":1000,\"cache_read_input_tokens\":4000")));
@@ -175,7 +152,7 @@ public sealed class ClaudeSdkRunnerTests
     [Fact]
     public async Task T2_Usage_WithoutCacheTokens_LeavesTheCacheCountsEmpty()
     {
-        var done = (await RunAsync(ClaudeSdkRunner.TransportSdk, StreamResponder())).Events.Last();
+        var done = (await RunAsync(StreamResponder())).Events.Last();
 
         Assert.Null(done.CacheReadTokens);
         Assert.Null(done.CacheWriteTokens);
@@ -189,14 +166,9 @@ public sealed class ClaudeSdkRunnerTests
             "\"usage\":{\"input_tokens\":25,\"output_tokens\":15}",
             "\"usage\":{\"output_tokens\":15}");
 
-        var sdk = await RunAsync(ClaudeSdkRunner.TransportSdk, StreamResponder(startOnly));
-        var http = await RunAsync(ClaudeSdkRunner.TransportHttp, StreamResponder(startOnly));
+        var run = await RunAsync(StreamResponder(startOnly));
 
-        Assert.Equal(25, sdk.Events.Last().InputTokens);
-
-        // The hand-written transport reads usage only from the delta event,
-        // so it counts no input here: the gap D8 closes.
-        Assert.Equal(0, http.Events.Last().InputTokens);
+        Assert.Equal(25, run.Events.Last().InputTokens);
     }
 
     [Theory]
@@ -209,7 +181,6 @@ public sealed class ClaudeSdkRunnerTests
         var body = $"{{\"type\":\"error\",\"error\":{{\"type\":\"{type}\",\"message\":\"{message}\"}},\"request_id\":\"{requestId}\"}}";
 
         var run = await RunAsync(
-            ClaudeSdkRunner.TransportSdk,
             _ => Json((HttpStatusCode)status, body, requestId),
             Context with { ReasoningEffort = "low" });
 
@@ -219,6 +190,12 @@ public sealed class ClaudeSdkRunnerTests
         Assert.Contains(message, failed.Error);
         Assert.Contains(requestId, failed.Error);
         Assert.Single(run.Requests);
+
+        // A refused request is not billed, so the turn records exactly zero
+        // instead of a character-based estimate.
+        Assert.Equal(0, failed.InputTokens);
+        Assert.Equal(0, failed.OutputTokens);
+        Assert.Equal(0m, failed.CostUsd);
     }
 
     [Fact]
@@ -229,7 +206,6 @@ public sealed class ClaudeSdkRunnerTests
         var calls = 0;
 
         var run = await RunAsync(
-            ClaudeSdkRunner.TransportSdk,
             request =>
             {
                 if (Interlocked.Increment(ref calls) > 1)
@@ -251,11 +227,14 @@ public sealed class ClaudeSdkRunnerTests
     public async Task T2_ADroppedConnection_FailsTheTurnAsAConnectionFailure()
     {
         var run = await RunAsync(
-            ClaudeSdkRunner.TransportSdk,
             _ => throw new HttpRequestException("The response ended prematurely."));
 
         Assert.Equal(new[] { AgentEventKind.Started, AgentEventKind.Failed }, run.Events.Select(e => e.Kind));
         Assert.StartsWith("Anthropic connection failed: ", run.Events.Last().Error);
+
+        // No answer came back, so whether Anthropic processed the request is
+        // unknown: the dispatcher's estimate stands rather than a zero.
+        Assert.True(run.Events.Last().InputTokens > 0);
     }
 
     [Fact]
@@ -271,7 +250,7 @@ public sealed class ClaudeSdkRunnerTests
             + "event: error\n"
             + "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded mid-stream\"}}\n\n";
 
-        var run = await RunAsync(ClaudeSdkRunner.TransportSdk, SseResponder(Sse));
+        var run = await RunAsync(SseResponder(Sse));
 
         Assert.Equal(new[] { AgentEventKind.Started, AgentEventKind.Token, AgentEventKind.Failed }, run.Events.Select(e => e.Kind));
         Assert.Equal("Hello", run.Events[1].Text);
@@ -326,7 +305,7 @@ public sealed class ClaudeSdkRunnerTests
     [Fact]
     public async Task T4_SdkTransport_SendsTheConfiguredKeyToTheConfiguredEndpoint_WithApiVersion20261021AndNoBetaHeader()
     {
-        var run = await RunAsync(ClaudeSdkRunner.TransportSdk, StreamResponder(), Context with { ReasoningEffort = "xhigh" });
+        var run = await RunAsync(StreamResponder(), Context with { ReasoningEffort = "xhigh" });
 
         var request = Assert.Single(run.Requests);
         Assert.Equal(HttpMethod.Post, request.Method);
@@ -340,16 +319,6 @@ public sealed class ClaudeSdkRunnerTests
         using var body = JsonDocument.Parse(request.Body);
         Assert.True(body.RootElement.GetProperty("stream").GetBoolean());
         Assert.Equal("xhigh", body.RootElement.GetProperty("output_config").GetProperty("effort").GetString());
-    }
-
-    [Fact]
-    public async Task T4_HttpTransport_StillSendsItsOwnVersionAndBetaHeader()
-    {
-        var run = await RunAsync(ClaudeSdkRunner.TransportHttp, StreamResponder());
-
-        var request = Assert.Single(run.Requests);
-        Assert.Equal("2023-06-01", request.Header("anthropic-version"));
-        Assert.Equal("prompt-caching-2024-07-31", request.Header("anthropic-beta"));
     }
 
     // ── helpers ───────────────────────────────────────────────────────────
@@ -384,7 +353,6 @@ public sealed class ClaudeSdkRunnerTests
     }
 
     private static async Task<Run> RunAsync(
-        string transport,
         Func<HttpRequestMessage, HttpResponseMessage> respond,
         AgentContext? context = null,
         int maxRetries = 0)
@@ -394,7 +362,6 @@ public sealed class ClaudeSdkRunnerTests
         {
             AnthropicApiKey = ApiKey,
             AnthropicBaseUrl = BaseUrl,
-            ClaudeSdkTransport = transport,
             MaxRetries = maxRetries,
         });
         var dispatcher = new AgentRunnerDispatcher(

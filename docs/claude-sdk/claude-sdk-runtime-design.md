@@ -1,9 +1,10 @@
 # Claude SDK runtime on the official Anthropic C# SDK — design
 
-Status: **live-accepted 2026-12-05.** The SDK transport, token counts and
-cost are built and tested. E1 and E2 passed against the live API, and the
-SDK transport is now the default. Removing the old transport (B6) waits one
-release. Companion plan:
+Status: **done 2026-12-05.** The SDK transport, token counts and cost are
+built, tested and live-accepted (E1, E2). The old hand-written transport and
+its setting were removed the same day at the operator's request (B6), so the
+Claude SDK runtime has one transport. Copilot remains every agent's default
+runtime. Companion plan:
 [claude-sdk-runtime-implementation-plan.md](claude-sdk-runtime-implementation-plan.md).
 
 ## Summary

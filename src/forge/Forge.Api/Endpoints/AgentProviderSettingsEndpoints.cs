@@ -125,8 +125,6 @@ public static class AgentProviderSettingsEndpoints
                     : keyFile.Loaded && runner.Value.AnthropicApiKey == keyFile.Key ? "file" : "config",
                 apiKeyFile = keyFile.Path,
                 apiKeyFileError = keyFile.Error,
-                // Claude · SDK: which transport turns use (http | sdk).
-                sdkTransport = ClaudeSdkRunner.IsSelected(runner.Value) ? ClaudeSdkRunner.TransportSdk : ClaudeSdkRunner.TransportHttp,
                 // Claude · CLI: the account the CLI is signed in to as the
                 // Forge.Api process user, which CLI turns run (and bill) as.
                 cli = new

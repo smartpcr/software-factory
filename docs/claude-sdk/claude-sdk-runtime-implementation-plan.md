@@ -1,8 +1,8 @@
 # Claude SDK runtime on the official Anthropic C# SDK — implementation plan
 
-Status: **Stages 1–3 done**: built, locally tested, and live-accepted on
-2026-12-05 (E1, E2 and Stage 1's `manual` check pass). Stage 4 (remove the
-old transport) waits one release. Design:
+Status: **all four stages done** (2026-12-05). Stages 1–3 are built, tested
+and live-accepted. Stage 4 removed the old transport the same day, at the
+operator's request, instead of after one release. Design:
 [claude-sdk-runtime-design.md](claude-sdk-runtime-design.md). Outcome (O),
 decision (D), deliverable (B), test (T) and live-check (E) IDs refer to the
 design.
@@ -251,11 +251,17 @@ restarts; nothing run yet):*
   normal config: policy `copilot`, transport `http` until the default change
   below is deployed.
 - **Spend.** About $0.24 across the ten ledger rows. `count_tokens` is free.
+- **Found, fixed after the run:** the failed Haiku call recorded an
+  estimated 7 input / 1 output tokens ($0.000012), though Anthropic does not
+  bill a 400. The dispatcher's failure fallback estimated from characters
+  because the runner reported no usage. Now a request Anthropic refuses with
+  an API error before any reply starts records 0 tokens and $0 on both
+  transports (`ClaudeSdkRunner.RejectedFailure`). A dropped connection with
+  no answer keeps the estimate, because whether Anthropic processed it is
+  unknown. A reply that fails part-way keeps the usage Anthropic reported.
+  Tests: the T2 API-error cases, the HTTP-transport refusal, and the
+  dropped-connection estimate.
 - **Found, not fixed:**
-  - The failed Haiku call recorded an estimated 7 input / 1 output tokens
-    ($0.000012), though Anthropic does not bill a 400. The dispatcher's
-    failure fallback estimates from characters when the runner reports no
-    usage.
   - Local sign-in returned a transient 403 once; a retry succeeded.
   - At phone width the whole app shell, not this card, is wider than the
     screen.
@@ -275,6 +281,46 @@ production without a switch back.
 
 *Exit evidence:* build commit and test results.
 
+*Recorded 2026-12-05 (Stage 4 build):*
+- **Timing.** The operator asked for Stage 4 the same day instead of after
+  one release. The switch-back setting is gone, so returning to the old
+  transport now means reverting the commit.
+- **Removed.**
+  - `RunClaudeSdk`'s hand-written request and stream parser; the method now
+    checks the key and model, emits `Started` and streams through
+    `ClaudeSdkRunner`.
+  - The JSON-only helpers: `WithClaudeEffort`, `BackoffMs` and `JsonOpts`.
+  - The settings `ClaudeSdkTransport` and `AnthropicApiVersion`. A leftover
+    `Forge__Agents__ClaudeSdkTransport` value is ignored.
+  - `ClaudeSdkRunner.IsSelected` and its constants.
+  - The Settings card's Transport row.
+  - The HTTP halves of T3 and T4, the HTTP refusal test, and the
+    `WithClaudeEffort` test; T1 covers effort.
+- **Defaults unchanged, now pinned by `AgentRuntimeDefaultsTests`.**
+  - `AgentRunnerOptions` and a new `AgentContext` default to Copilot · SDK.
+  - A direct invocation with no agent or crew runtime resolves to Copilot ·
+    SDK.
+  - The shipped `appsettings.json` backend policy pins crews to `copilot`
+    and allows only `copilot`; with no policy configured, the fallback is
+    the same.
+- **Claude CLI still works.**
+  - `AgentRuntimeDefaultsTests` runs a Claude · CLI turn through the
+    dispatcher against a stand-in `claude` script. It checks the turn starts,
+    streams the script's answer and finishes. It also checks the arguments
+    (`--print`, `--model claude-opus-4-7`, `--effort high`) and that the
+    instructions and prompt arrive on stdin.
+  - The installed CLI (2.1.337) lists every flag Forge passes: `--print`,
+    `--model`, `--effort`, `--disallowedTools`, `--output-format`,
+    `--include-partial-messages` and `--resume`.
+- **Tests.** 128 of 129 pass across `AgentRuntimeDefaultsTests`,
+  `ClaudeSdkRunnerTests`, `WorkstreamAgentOverrideTests`,
+  `ClaudeCliAuthProbeTests`, `AnthropicApiKeyFileTests`,
+  `Phase74ConcurrentDispatchGuardTests`, `Phase58GeneratorCapTests`,
+  `CopilotMemoryStoreTests`, the backend-policy tests and
+  `AgentRuntimeTests`. The one failure, `PauseAgent_Without_PO_Returns_403`,
+  fails the same way without this change: it comes from the uncommitted
+  test-factory edits in the working tree.
+
 ## Status
 
 | Stage | Design | Built | Local tests | Live acceptance |
@@ -282,4 +328,4 @@ production without a switch back.
 | 1 | done | built | T1, T3, T4 pass | `manual` check passed 2026-12-05 |
 | 2 | done | built | T1–T4 pass | E1 usage and cost passed 2026-12-05 |
 | 3 | done | default switched to `sdk` | T1–T4 pass | E1, E2 passed 2026-12-05 |
-| 4 | done | not started | — | — |
+| 4 | done | built (old transport removed) | T1–T4 and defaults tests pass | not needed: no new runtime behaviour |

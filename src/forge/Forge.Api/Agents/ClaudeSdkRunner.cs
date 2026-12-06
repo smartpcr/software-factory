@@ -14,11 +14,11 @@ using Forge.Api.Contracts;
 using Microsoft.Extensions.Options;
 
 /// <summary>
-/// The Claude · SDK runtime's transport on Anthropic's official C# SDK
-/// (NuGet <c>Anthropic</c>). It sends the same request the hand-written
-/// <c>/v1/messages</c> transport sends (agent instructions and the last
-/// earlier turn marked for the prompt cache, earlier turns replayed, the
-/// chosen effort) and turns the reply stream into the same agent events:
+/// The Claude · SDK runtime, on Anthropic's official C# SDK (NuGet
+/// <c>Anthropic</c>, which sends <c>anthropic-version: 2026-10-21</c>). It
+/// sends the agent instructions and the last earlier turn marked for the
+/// prompt cache, replays earlier turns, passes the chosen effort, and turns
+/// the reply stream into agent events:
 /// one <see cref="AgentEventKind.Token"/> per text delta, then
 /// <see cref="AgentEventKind.Finished"/> or <see cref="AgentEventKind.Failed"/>.
 /// <para>
@@ -29,19 +29,12 @@ using Microsoft.Extensions.Options;
 /// message and the request id.
 /// </para>
 /// <para>
-/// Chosen by <see cref="AgentRunnerOptions.ClaudeSdkTransport"/> =
-/// <c>sdk</c>; <c>http</c> keeps the hand-written transport. See
-/// docs/claude-sdk/claude-sdk-runtime-design.md.
+/// It replaced a hand-written <c>/v1/messages</c> client, removed after the
+/// live checks of 2026-12-05. See docs/claude-sdk/claude-sdk-runtime-design.md.
 /// </para>
 /// </summary>
 public sealed class ClaudeSdkRunner
 {
-    /// <summary>Setting value that selects this runner.</summary>
-    public const string TransportSdk = "sdk";
-
-    /// <summary>Setting value that selects the hand-written transport.</summary>
-    public const string TransportHttp = "http";
-
     /// <summary>
     /// Price of a 5-minute prompt-cache write relative to the model's input
     /// price. The runner's cache marks use the default 5-minute lifetime.
@@ -68,14 +61,6 @@ public sealed class ClaudeSdkRunner
         this.options = options;
         this.log = log;
     }
-
-    /// <summary>
-    /// True when the setting selects this runner (the default). Anything
-    /// other than <c>sdk</c> (<c>http</c>, an empty or misspelt value) uses
-    /// the hand-written transport.
-    /// </summary>
-    public static bool IsSelected(AgentRunnerOptions options)
-        => string.Equals(options.ClaudeSdkTransport?.Trim(), TransportSdk, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Builds the Messages API request for one turn. Pure, so the request
@@ -155,6 +140,19 @@ public sealed class ClaudeSdkRunner
     }
 
     /// <summary>
+    /// The end event for a request Anthropic refused with an API error before
+    /// any reply started: zero tokens and zero cost, because Anthropic bills
+    /// nothing for it.
+    /// </summary>
+    internal static AgentEvent RejectedFailure(string reason) => new(
+        AgentEventKind.Failed,
+        DateTimeOffset.UtcNow,
+        Error: reason,
+        InputTokens: 0,
+        OutputTokens: 0,
+        CostUsd: 0m);
+
+    /// <summary>
     /// Streams one turn. The caller has already checked the key and the
     /// model and emitted <see cref="AgentEventKind.Started"/>; this yields
     /// the text, then <see cref="AgentEventKind.Finished"/> or the event
@@ -164,9 +162,7 @@ public sealed class ClaudeSdkRunner
     /// <para>
     /// Usage: the stream's start event carries the input, cache-write and
     /// cache-read counts; its delta event carries the output count and may
-    /// repeat the others, in which case the later value wins. The
-    /// hand-written transport reads only the delta event, so it counts no
-    /// input when Anthropic reports it only at the start.
+    /// repeat the others, in which case the later value wins.
     /// </para>
     /// </summary>
     internal async IAsyncEnumerable<AgentEvent> StreamAsync(
@@ -184,6 +180,11 @@ public sealed class ClaudeSdkRunner
         var usage = new ClaudeUsage(0, 0, 0, 0);
         string? messageId = null;
         var outputChars = 0;
+
+        // True when Anthropic answered with an API error (400, 429, 529, …)
+        // before any reply started: the request was refused, and Anthropic
+        // bills nothing for it.
+        var rejected = false;
         string? failReason = null;
 
         var stream = client.Messages.CreateStreaming(parameters, ct).GetAsyncEnumerator(ct);
@@ -204,6 +205,7 @@ public sealed class ClaudeSdkRunner
                 catch (Exception ex) when (ex is AnthropicException or HttpRequestException && !ct.IsCancellationRequested)
                 {
                     failReason = DescribeFailure(ex);
+                    rejected = ex is AnthropicApiException && messageId is null;
                     this.log.LogWarning(ex, "Claude SDK turn failed: {Reason}", failReason);
                     break;
                 }
@@ -260,6 +262,15 @@ public sealed class ClaudeSdkRunner
 
         var cacheRead = usage.CacheReadTokens > 0 ? usage.CacheReadTokens : (long?)null;
         var cacheWrite = usage.CacheWriteTokens > 0 ? usage.CacheWriteTokens : (long?)null;
+
+        if (failReason is not null && rejected)
+        {
+            // A refused request costs nothing, so record exactly that rather
+            // than the dispatcher's character-based estimate, which is meant
+            // for failures whose usage is unknown.
+            yield return RejectedFailure(failReason);
+            yield break;
+        }
 
         if (failReason is not null)
         {

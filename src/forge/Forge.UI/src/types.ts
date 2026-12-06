@@ -590,8 +590,6 @@ export interface AgentProviderSettings {
     /** Expanded Forge:Agents:AnthropicApiKeyFile path, when one is configured. */
     apiKeyFile?: string | null;
     apiKeyFileError?: string | null;
-    /** Claude · SDK transport: hand-written HTTP or Anthropic's C# SDK. */
-    sdkTransport: 'http' | 'sdk';
     /** Claude · CLI sign-in, from `claude auth status` run as the Forge host user. */
     cli: {
       resolvedPath: string;

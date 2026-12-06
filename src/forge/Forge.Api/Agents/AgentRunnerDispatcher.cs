@@ -8,11 +8,9 @@ namespace Forge.Api.Agents;
 
 using System.Collections.Concurrent;
 using System.Diagnostics;
-using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using Forge.Api.Auth;
 using Forge.Api.Services;
@@ -26,7 +24,7 @@ using Microsoft.Extensions.Options;
 ///   <list type="bullet">
 ///     <item><description>Copilot · SDK — in-process <see cref="CopilotClient"/> with streaming events (default).</description></item>
 ///     <item><description>Copilot · CLI — shells out to <c>copilot</c> with the prompt on stdin, captures stdout.</description></item>
-///     <item><description>Claude · SDK — POST <c>/v1/messages</c> with streaming SSE, hand-written or through <see cref="ClaudeSdkRunner"/> (<see cref="AgentRunnerOptions.ClaudeSdkTransport"/>).</description></item>
+///     <item><description>Claude · SDK — POST <c>/v1/messages</c> with streaming SSE, through Anthropic's official C# SDK (<see cref="ClaudeSdkRunner"/>).</description></item>
 ///     <item><description>Claude · CLI — shells out to <c>claude --print</c>, captures stdout.</description></item>
 ///   </list>
 ///
@@ -55,8 +53,6 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
 
     /// <summary>How often the watchdog checks the gap. Cheap, so 30 s is fine.</summary>
     private static readonly TimeSpan InactivitySdkPollInterval = TimeSpan.FromSeconds(30);
-
-    private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
 
     internal static string? ResolveCopilotMemoryStorePath(string? worktreePath)
     {
@@ -135,24 +131,6 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
     /// Passes the operator-chosen reasoning effort to the Claude CLI as
     /// <c>--effort</c>. Without a chosen effort the CLI keeps its default.
     /// </summary>
-    /// <summary>
-    /// Adds the chosen reasoning effort to a Claude · SDK <c>/v1/messages</c>
-    /// request body as <c>output_config.effort</c> (generally available, no
-    /// beta header). Without a chosen effort the field is left out, so the
-    /// model keeps its own default. Models that do not take an effort (e.g.
-    /// Haiku 4.5) or a level (e.g. <c>xhigh</c> on Sonnet 4.6) answer 400,
-    /// which the runner reports as the turn's failure.
-    /// </summary>
-    internal static JsonObject WithClaudeEffort(JsonObject body, AgentContext context)
-    {
-        if (!string.IsNullOrWhiteSpace(context.ReasoningEffort))
-        {
-            body["output_config"] = new JsonObject { ["effort"] = context.ReasoningEffort };
-        }
-
-        return body;
-    }
-
     internal static void AddClaudeCliEffort(ProcessStartInfo psi, AgentContext context)
     {
         if (string.IsNullOrWhiteSpace(context.ReasoningEffort)) return;
@@ -508,7 +486,7 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
             yield return new AgentEvent(
                 AgentEventKind.Failed,
                 DateTimeOffset.UtcNow,
-                Error: "No Anthropic API key configured. Set Forge:Agents:AnthropicApiKey.");
+                Error: "No Anthropic API key configured. Set Forge:Agents:AnthropicApiKeyFile (a key file) or Forge:Agents:AnthropicApiKey.");
             yield break;
         }
 
@@ -524,186 +502,21 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
 
         yield return new AgentEvent(AgentEventKind.Started, DateTimeOffset.UtcNow);
 
-        // Forge:Agents:ClaudeSdkTransport = sdk runs the turn on Anthropic's
-        // official C# SDK (same events); anything else keeps the hand-written
-        // transport below. See docs/claude-sdk/claude-sdk-runtime-design.md.
-        if (ClaudeSdkRunner.IsSelected(this.options.Value))
+        // The turn runs on Anthropic's official C# SDK (ClaudeSdkRunner). The
+        // hand-written /v1/messages client was removed after the live checks
+        // (docs/claude-sdk/claude-sdk-runtime-implementation-plan.md, Stage 4).
+        var promptChars = prompt?.Length ?? 0;
+        await foreach (var e in this.claudeSdk.StreamAsync(
+            apiKey,
+            prompt ?? string.Empty,
+            context,
+            modelInfo,
+            (reason, inTok, outTok, outChars, costSoFar) => this.BuildFailedWithUsage(
+                reason, inTok, outTok, accumulatedCostUsd: costSoFar, promptChars, outChars, context.Model),
+            ct))
         {
-            var promptChars = prompt?.Length ?? 0;
-            await foreach (var e in this.claudeSdk.StreamAsync(
-                apiKey,
-                prompt ?? string.Empty,
-                context,
-                modelInfo,
-                (reason, inTok, outTok, outChars, costSoFar) => this.BuildFailedWithUsage(
-                    reason, inTok, outTok, accumulatedCostUsd: costSoFar, promptChars, outChars, context.Model),
-                ct))
-            {
-                yield return e;
-            }
-
-            yield break;
+            yield return e;
         }
-
-        // Phase 55 / Phase D (docs/forge/sloppy_guard.md) -- when the
-        // caller attached an AgentMemoryHandle with PriorTurns, replay
-        // the full conversation by prepending those turns into the
-        // /v1/messages messages array, and pin a cache breakpoint at
-        // the second-to-last message so every prior turn benefits from
-        // Anthropic's prompt cache (the new user turn at the end is
-        // the cache miss). Without this lever each iter pays full
-        // input cost for the whole history.
-        var priorTurns = context.Memory?.PriorTurns
-            ?? (IReadOnlyList<ConversationTurn>)Array.Empty<ConversationTurn>();
-        var messagesList = new List<object>(priorTurns.Count + 1);
-        foreach (var turn in priorTurns)
-        {
-            messagesList.Add(new { role = turn.Role, content = turn.Content });
-        }
-        messagesList.Add(new { role = "user", content = prompt });
-
-        if (priorTurns.Count > 0 && messagesList.Count >= 2)
-        {
-            var lastPrior = priorTurns[priorTurns.Count - 1];
-            messagesList[messagesList.Count - 2] = new
-            {
-                role = lastPrior.Role,
-                content = new object[]
-                {
-                    new
-                    {
-                        type = "text",
-                        text = lastPrior.Content,
-                        cache_control = new { type = "ephemeral" },
-                    },
-                },
-            };
-        }
-
-        var body = new
-        {
-            model = modelInfo.Id,
-            // 2026-05-20 — was hard-coded 4096, which truncated any turn
-            // that emitted a large tool-call argument (e.g. a `create`
-            // whose `file_text` is a full source file), dropping the
-            // content and failing the write. Configurable; default 32000
-            // (safe for all registry models). See AgentRunnerOptions.
-            max_tokens = this.options.Value.ClaudeMaxOutputTokens,
-            stream = true,
-            // Phase 11.5 — prompt-cache the soul.md system block (5-min TTL).
-            system = new[]
-            {
-                new { type = "text", text = context.SoulMd, cache_control = new { type = "ephemeral" } },
-            },
-            messages = messagesList,
-        };
-        var payload = WithClaudeEffort(JsonSerializer.SerializeToNode(body, JsonOpts)!.AsObject(), context).ToJsonString();
-
-        long inputTokens = 0;
-        long outputTokens = 0;
-        string? failReason = null;
-
-        var attempt = 0;
-        while (true)
-        {
-            attempt++;
-            HttpResponseMessage? resp = null;
-            try
-            {
-                using var client = this.http.CreateClient(ClientName);
-                client.BaseAddress = new Uri(this.options.Value.AnthropicBaseUrl);
-                using var req = new HttpRequestMessage(HttpMethod.Post, "/v1/messages")
-                {
-                    Content = new StringContent(payload, Encoding.UTF8, "application/json"),
-                };
-                req.Headers.Add("x-api-key", apiKey);
-                req.Headers.Add("anthropic-version", this.options.Value.AnthropicApiVersion);
-                req.Headers.Add("anthropic-beta", "prompt-caching-2024-07-31");
-                req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
-
-                resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
-            }
-            catch (HttpRequestException ex) when (attempt <= this.options.Value.MaxRetries)
-            {
-                this.log.LogWarning(ex, "Claude HTTP failed (attempt {Attempt}); retrying", attempt);
-                await Task.Delay(BackoffMs(attempt), ct);
-                continue;
-            }
-
-            var status = (int)resp!.StatusCode;
-            if (status is 429 or 503 or 529 && attempt <= this.options.Value.MaxRetries)
-            {
-                resp.Dispose();
-                this.log.LogWarning("Claude returned {Status} (attempt {Attempt}); retrying", status, attempt);
-                await Task.Delay(BackoffMs(attempt), ct);
-                continue;
-            }
-
-            if (!resp.IsSuccessStatusCode)
-            {
-                var err = await resp.Content.ReadAsStringAsync(ct);
-                failReason = $"Anthropic {status}: {err}";
-                resp.Dispose();
-                break;
-            }
-
-            using (resp)
-            await using (var stream = await resp.Content.ReadAsStreamAsync(ct))
-            using (var reader = new StreamReader(stream))
-            {
-                string? line;
-                while ((line = await reader.ReadLineAsync(ct)) is not null)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
-                    var json = line.Substring(5).Trim();
-                    if (json.Length == 0 || json == "[DONE]") continue;
-
-                    using var doc = JsonDocument.Parse(json);
-                    var root = doc.RootElement;
-                    if (!root.TryGetProperty("type", out var typeEl)) continue;
-
-                    var type = typeEl.GetString();
-                    if (type == "content_block_delta"
-                        && root.TryGetProperty("delta", out var delta)
-                        && delta.TryGetProperty("text", out var textEl))
-                    {
-                        var text = textEl.GetString();
-                        if (!string.IsNullOrEmpty(text))
-                        {
-                            yield return new AgentEvent(AgentEventKind.Token, DateTimeOffset.UtcNow, Text: text);
-                        }
-                    }
-                    else if (type == "message_delta"
-                             && root.TryGetProperty("usage", out var usage))
-                    {
-                        if (usage.TryGetProperty("input_tokens", out var i)) inputTokens = i.GetInt64();
-                        if (usage.TryGetProperty("output_tokens", out var o)) outputTokens = o.GetInt64();
-                    }
-                }
-            }
-            break;
-        }
-
-        if (failReason is not null)
-        {
-            yield return this.BuildFailedWithUsage(
-                failReason,
-                inputTokens,
-                outputTokens,
-                accumulatedCostUsd: null,
-                promptCharCount: prompt?.Length ?? 0,
-                outputCharCount: 0,
-                modelName: context.Model);
-            yield break;
-        }
-
-        yield return new AgentEvent(
-            AgentEventKind.Finished,
-            DateTimeOffset.UtcNow,
-            InputTokens: inputTokens,
-            OutputTokens: outputTokens,
-            CostUsd: ComputeCost(modelInfo, inputTokens, outputTokens));
     }
 
     // ── Claude · CLI (claude --print) ───────────────────────────────────────
@@ -2351,9 +2164,6 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
     }
 
     // ── shared helpers ─────────────────────────────────────────────────────
-
-    private static int BackoffMs(int attempt)
-        => Math.Min(2000 * (int)Math.Pow(2, attempt - 1), 30000);
 
     private static decimal ComputeCost(Forge.Api.Contracts.ModelInfo? model, long inputTokens, long outputTokens)
     {

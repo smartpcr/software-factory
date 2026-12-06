@@ -200,7 +200,7 @@ function ClaudeCard({ claude, onRefresh }: { claude: AgentProviderSettings['clau
         />
         <RuntimePanel
           title="SDK runtime"
-          subtitle={<>calls the Claude API (<code>/v1/messages</code>) directly</>}
+          subtitle={<>calls the Claude API (<code>/v1/messages</code>) through Anthropic&apos;s C# SDK</>}
           ok={claude.apiKeyConfigured}
           rows={[
             ['API key', !claude.apiKeyConfigured ? 'not set'
@@ -208,7 +208,6 @@ function ClaudeCard({ claude, onRefresh }: { claude: AgentProviderSettings['clau
             ...(claude.apiKeyFile
               ? [['Key file', <span key="kf" style={{ fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>{claude.apiKeyFile}</span>] as [string, React.ReactNode]]
               : []),
-            ['Transport', claude.sdkTransport === 'sdk' ? 'Anthropic C# SDK' : 'hand-written HTTP'],
             ['Billed to', 'per token, to the key’s Console organization'],
           ]}
           note={claude.apiKeyFileError
