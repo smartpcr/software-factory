@@ -1030,6 +1030,35 @@ public sealed class RealStoryGitOps : IStoryGitOps
             return true;
         }
 
+        // 2026-12-05 — the sync below resets the worktree to origin/{branch},
+        // which discards uncommitted edits. A finished iteration has committed
+        // and pushed them, but a resume after the agent's process died (a
+        // Forge.Api restart) arrives here with the killed iteration's edits
+        // still on disk: harness:DSH-M4 stage 8.10 lost 4 files that way while
+        // its HEAD already equalled origin. Stash them for the merge and put
+        // them back afterwards.
+        var stashSha = await this.StashUncommittedForMergeAsync(root, wtPath, branch, ct);
+        try
+        {
+            return await this.MergeUpstreamIntoCheckedWorktreeAsync(wtPath, branch, upstreamBranch, branchOnOrigin, force, ct);
+        }
+        finally
+        {
+            if (stashSha is not null)
+            {
+                await this.RestoreStashedForMergeAsync(root, wtPath, branch, stashSha);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The part of <see cref="MergeUpstreamIntoBranchAsync"/> that runs once a
+    /// merge is needed: sync with origin/{branch}, merge origin/{upstream} and
+    /// push. The caller has stashed any uncommitted edits first.
+    /// </summary>
+    private async Task<bool> MergeUpstreamIntoCheckedWorktreeAsync(
+        string wtPath, string branch, string upstreamBranch, bool branchOnOrigin, bool force, CancellationToken ct)
+    {
         if (branchOnOrigin)
         {
             await this.GitAsync(wtPath, ct, "fetch", "origin", branch);
@@ -1237,6 +1266,111 @@ public sealed class RealStoryGitOps : IStoryGitOps
             "MergeUpstreamIntoBranchAsync: merged origin/{Upstream} into {Branch} and pushed.",
             upstreamBranch, branch);
         return true;
+    }
+
+    /// <summary>
+    /// Every worktree of a clone shares one refs/stash. Stash pushes and drops
+    /// in a clone are serialised so the entry this class pushed is still the one
+    /// it reads back and drops.
+    /// </summary>
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> stashLocks = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Stashes the worktree's uncommitted edits, untracked files included and
+    /// .forge/ scratch excluded (the merge scrubs it, and agent session state
+    /// lives there), before <see cref="MergeUpstreamIntoBranchAsync"/> resets the
+    /// worktree. Returns the stash commit, or null when there was nothing to
+    /// stash. Throws rather than let the reset discard edits it could not list
+    /// or stash.
+    /// </summary>
+    internal async Task<string?> StashUncommittedForMergeAsync(string root, string wtPath, string branch, CancellationToken ct)
+    {
+        var (statusCode, statusOut, statusErr) = await this.RunGitCaptureAsync(
+            wtPath, ct, "status", "--porcelain", "-uall", "--", ".", ":(exclude).forge");
+        if (statusCode != 0)
+        {
+            throw new InvalidOperationException(
+                $"git status failed (exit {statusCode}) in '{wtPath}' before merging into {branch}; "
+                + $"not resetting a worktree whose uncommitted edits cannot be listed. stderr: {statusErr}");
+        }
+
+        var paths = statusOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (paths.Length == 0)
+        {
+            return null;
+        }
+
+        var gate = stashLocks.GetOrAdd(root, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try
+        {
+            await this.GitAsync(
+                wtPath, ct, "stash", "push", "--include-untracked",
+                "-m", $"forge merge-upstream {branch} {Guid.NewGuid():N}", "--", ".", ":(exclude).forge");
+            var (revCode, revOut, revErr) = await this.RunGitCaptureAsync(wtPath, ct, "rev-parse", "--verify", "refs/stash");
+            if (revCode != 0)
+            {
+                throw new InvalidOperationException(
+                    $"git stash push in '{wtPath}' left no refs/stash (exit {revCode}): {revErr}");
+            }
+
+            var stashSha = revOut.Trim();
+            this.logger?.LogInformation(
+                "WORKTREE_STASH merge-upstream: stashed {Count} uncommitted path(s) on {Branch} in {WtPath} as {Sha} "
+                + "before syncing with origin; they are restored after the merge.",
+                paths.Length, branch, wtPath, stashSha);
+            return stashSha;
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Re-applies the edits <see cref="StashUncommittedForMergeAsync"/> stashed
+    /// and drops the stash. When they do not apply on the merged tree, the tree
+    /// is reset to HEAD and the stash is kept, with a warning naming it, so the
+    /// edits stay recoverable. Runs without the caller's token: the edits must
+    /// come back even when the merge was cancelled.
+    /// </summary>
+    internal async Task RestoreStashedForMergeAsync(string root, string wtPath, string branch, string stashSha)
+    {
+        var ct = CancellationToken.None;
+        var (applyCode, _, applyErr) = await this.RunGitCaptureAsync(wtPath, ct, "stash", "apply", stashSha);
+        if (applyCode != 0)
+        {
+            await this.RunGitCaptureAsync(wtPath, ct, "reset", "--hard", "HEAD");
+            this.logger?.LogWarning(
+                "WORKTREE_STASH_KEPT merge-upstream: the uncommitted edits stashed on {Branch} as {Sha} do not apply "
+                + "on the merged tree ({Error}); the worktree is reset to HEAD and the stash is kept. "
+                + "Recover them with `git stash apply {Sha}` in {WtPath}.",
+                branch, stashSha, applyErr.Trim(), stashSha, wtPath);
+            return;
+        }
+
+        var gate = stashLocks.GetOrAdd(root, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try
+        {
+            var (listCode, listOut, _) = await this.RunGitCaptureAsync(wtPath, ct, "stash", "list", "--format=%H");
+            var entries = listCode == 0
+                ? listOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                : Array.Empty<string>();
+            var index = Array.FindIndex(entries, e => string.Equals(e, stashSha, StringComparison.OrdinalIgnoreCase));
+            if (index >= 0)
+            {
+                await this.RunGitCaptureAsync(wtPath, ct, "stash", "drop", $"stash@{{{index}}}");
+            }
+        }
+        finally
+        {
+            gate.Release();
+        }
+
+        this.logger?.LogInformation(
+            "WORKTREE_STASH merge-upstream: restored the uncommitted edits stashed on {Branch} as {Sha}.",
+            branch, stashSha);
     }
 
     public async Task<string> EnsureWorktreeAsync(
