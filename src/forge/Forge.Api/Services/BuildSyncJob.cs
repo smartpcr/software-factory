@@ -112,30 +112,7 @@ public sealed class BuildSyncJob : BackgroundService
                     p.Id, p.Provider ?? string.Empty, p.RepoId, p.Branch, p.WorkItemId))
                 .ToListAsync(ct);
 
-            // Phase 34 — per-repo build-sync cadence override. Per-PR eligibility
-            // is computed from MAX(builds.LastSyncAt) for that PR; PRs with no
-            // build rows yet are always eligible (first sweep wins).
-            var prIds = candidates.Select(c => c.PrId).ToArray();
-            var lastBuildSyncByPr = prIds.Length == 0
-                ? new Dictionary<string, string?>()
-                : await db.Builds
-                    .AsNoTracking()
-                    .Where(b => prIds.Contains(b.PrId!))
-                    .GroupBy(b => b.PrId!)
-                    .Select(g => new { PrId = g.Key, MaxAt = g.Max(x => x.LastSyncAt) })
-                    .ToDictionaryAsync(x => x.PrId, x => x.MaxAt, ct);
-
-            var repoIds = candidates
-                .Where(c => !string.IsNullOrEmpty(c.RepoId))
-                .Select(c => c.RepoId)
-                .Distinct()
-                .ToArray();
-            var intervals = repoIds.Length == 0
-                ? new Dictionary<string, int?>()
-                : await db.Repos
-                    .AsNoTracking()
-                    .Where(r => repoIds.Contains(r.Id))
-                    .ToDictionaryAsync(r => r.Id, r => r.BuildSyncIntervalSeconds, ct);
+            var (lastBuildSyncByPr, intervals) = await LoadSweepScheduleAsync(db, candidates, ct);
 
             var nowOff = DateTimeOffset.UtcNow;
             candidates = candidates
@@ -173,6 +150,44 @@ public sealed class BuildSyncJob : BackgroundService
             });
         }
         await histDb.SaveChangesAsync(ct);
+    }
+
+    /// <summary>
+    /// Phase 34 — per-repo build-sync cadence override. Per-PR eligibility
+    /// is computed from MAX(builds.LastSyncAt) for that PR; PRs with no
+    /// build rows yet are always eligible (first sweep wins). Returns that
+    /// last sync per PR and each candidate repo's sync interval.
+    /// <para>Both queries filter on <c>array.Contains(column)</c>. Built as
+    /// C# 14 against EF Core 8 that call binds to the ReadOnlySpan
+    /// <c>MemoryExtensions.Contains</c>, which EF 8 cannot evaluate, and
+    /// every sweep threw; Forge.Api is pinned to C# 13 for that reason (see
+    /// Forge.Api.csproj).</para>
+    /// </summary>
+    internal static async Task<(Dictionary<string, string?> LastBuildSyncByPr, Dictionary<string, int?> Intervals)> LoadSweepScheduleAsync(
+        ProductDbContext db, IReadOnlyCollection<BuildSweepCandidate> candidates, CancellationToken ct)
+    {
+        var prIds = candidates.Select(c => c.PrId).ToArray();
+        var lastBuildSyncByPr = prIds.Length == 0
+            ? new Dictionary<string, string?>()
+            : await db.Builds
+                .AsNoTracking()
+                .Where(b => prIds.Contains(b.PrId!))
+                .GroupBy(b => b.PrId!)
+                .Select(g => new { PrId = g.Key, MaxAt = g.Max(x => x.LastSyncAt) })
+                .ToDictionaryAsync(x => x.PrId, x => x.MaxAt, ct);
+
+        var repoIds = candidates
+            .Where(c => !string.IsNullOrEmpty(c.RepoId))
+            .Select(c => c.RepoId)
+            .Distinct()
+            .ToArray();
+        var intervals = repoIds.Length == 0
+            ? new Dictionary<string, int?>()
+            : await db.Repos
+                .AsNoTracking()
+                .Where(r => repoIds.Contains(r.Id))
+                .ToDictionaryAsync(r => r.Id, r => r.BuildSyncIntervalSeconds, ct);
+        return (lastBuildSyncByPr, intervals);
     }
 
     /// <summary>Run a single-PR sweep on demand (operator override + tests).</summary>

@@ -4,6 +4,12 @@
     <RootNamespace>Forge.Api</RootNamespace>
     <AssemblyName>Forge.Api</AssemblyName>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <!-- C# 13, not the repo's "latest" (C# 14): C# 14 binds array.Contains(x)
+         inside an EF query to the ReadOnlySpan MemoryExtensions.Contains,
+         which EF Core 8 cannot evaluate, so such queries throw at run time
+         (the build sync sweep failed on every run). Lift this together with
+         an EF Core upgrade that translates the span overload. -->
+    <LangVersion>13</LangVersion>
   </PropertyGroup>
 
   <ItemGroup>
