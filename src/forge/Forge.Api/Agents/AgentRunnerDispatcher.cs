@@ -12,6 +12,7 @@ using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using Forge.Api.Auth;
 using Forge.Api.Services;
@@ -134,6 +135,24 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
     /// Passes the operator-chosen reasoning effort to the Claude CLI as
     /// <c>--effort</c>. Without a chosen effort the CLI keeps its default.
     /// </summary>
+    /// <summary>
+    /// Adds the chosen reasoning effort to a Claude · SDK <c>/v1/messages</c>
+    /// request body as <c>output_config.effort</c> (generally available, no
+    /// beta header). Without a chosen effort the field is left out, so the
+    /// model keeps its own default. Models that do not take an effort (e.g.
+    /// Haiku 4.5) or a level (e.g. <c>xhigh</c> on Sonnet 4.6) answer 400,
+    /// which the runner reports as the turn's failure.
+    /// </summary>
+    internal static JsonObject WithClaudeEffort(JsonObject body, AgentContext context)
+    {
+        if (!string.IsNullOrWhiteSpace(context.ReasoningEffort))
+        {
+            body["output_config"] = new JsonObject { ["effort"] = context.ReasoningEffort };
+        }
+
+        return body;
+    }
+
     internal static void AddClaudeCliEffort(ProcessStartInfo psi, AgentContext context)
     {
         if (string.IsNullOrWhiteSpace(context.ReasoningEffort)) return;
@@ -555,7 +574,7 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
             },
             messages = messagesList,
         };
-        var payload = JsonSerializer.Serialize(body, JsonOpts);
+        var payload = WithClaudeEffort(JsonSerializer.SerializeToNode(body, JsonOpts)!.AsObject(), context).ToJsonString();
 
         long inputTokens = 0;
         long outputTokens = 0;

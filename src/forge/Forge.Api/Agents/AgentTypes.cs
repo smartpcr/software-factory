@@ -295,7 +295,8 @@ public sealed record AgentContext(
     /// xhigh or max). Null keeps the model's own default, or the effort an
     /// effort-suffixed model id encodes. The Copilot SDK sets it on the
     /// session; the Copilot CLI passes <c>--reasoning-effort</c> and the
-    /// Claude CLI <c>--effort</c>. The Claude SDK path ignores it.
+    /// Claude CLI <c>--effort</c>, and the Claude SDK path sends it as
+    /// <c>output_config.effort</c> on <c>/v1/messages</c>.
     /// </summary>
     string? ReasoningEffort = null);
 

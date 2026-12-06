@@ -142,7 +142,6 @@ export function AgentRuntimeOverrides({ workItemId }: Props) {
   for (const v of views) {
     if (v.switchesProvider && v.draft.model === null) blockers.push(`${ROLE_SHORT[v.role]}: pick a ${v.provider} model — model ids differ between providers.`);
     if (v.switchesProvider) notes.push(`${ROLE_SHORT[v.role]} runs on ${v.provider} ${v.invokeMode?.toUpperCase()} without its cross-turn memory.`);
-    if (v.draft.reasoningEffort !== null && v.provider === 'claude' && v.invokeMode === 'sdk') notes.push(`${ROLE_SHORT[v.role]}: effort is not sent on the Claude SDK runtime.`);
     if (v.draft.reasoningEffort !== null && v.model?.supportsReasoning === false) notes.push(`${ROLE_SHORT[v.role]}: ${v.model.id} does not report reasoning support.`);
   }
   if (gen.modelId && ev.modelId && gen.modelId.toLowerCase() === ev.modelId.toLowerCase()) {

@@ -290,6 +290,18 @@ public sealed class WorkstreamAgentOverrideTests
         Assert.Empty(without.ArgumentList);
     }
 
+    [Fact]
+    public void ClaudeSdk_SendsTheChosenEffortAsOutputConfig_AndNothingWithoutOne()
+    {
+        var with = AgentRunnerDispatcher.WithClaudeEffort(
+            new System.Text.Json.Nodes.JsonObject { ["model"] = "claude-opus-4-7" }, GenDefaults with { ReasoningEffort = "xhigh" });
+        Assert.Equal("{\"model\":\"claude-opus-4-7\",\"output_config\":{\"effort\":\"xhigh\"}}", with.ToJsonString());
+
+        var without = AgentRunnerDispatcher.WithClaudeEffort(
+            new System.Text.Json.Nodes.JsonObject { ["model"] = "claude-opus-4-7" }, GenDefaults);
+        Assert.False(without.ContainsKey("output_config"));
+    }
+
     private static InlineRegistry Registry() => new(
         Model("claude-opus-5.5", "copilot"),
         Model("claude-sonnet-5.5", "copilot"),
