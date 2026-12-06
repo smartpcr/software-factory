@@ -1871,15 +1871,8 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
                             endedWhileWaiting = true;
                             if (session is { } waitingSession)
                             {
-                                try
-                                {
-                                    using var abortCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-                                    await waitingSession.AbortAsync(abortCts.Token);
-                                }
-                                catch (Exception abortEx)
-                                {
-                                    this.log.LogWarning(abortEx, "Copilot SDK AbortAsync failed after the wait-only guard tripped");
-                                }
+                                await AbortUnfinishedTurnAsync(
+                                    abortCt => waitingSession.AbortAsync(abortCt), TurnAbortLimit, this.log);
                             }
 
                             done.TrySetResult();
@@ -1953,6 +1946,24 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
         finally
         {
             subscription?.Dispose();
+
+            // The session never went idle, so its turn is still running on the
+            // Copilot server: the wall-clock budget expired, the caller
+            // cancelled, or the consumer stopped reading. Abort it before the
+            // send lock is released. Otherwise the pooled session keeps working
+            // the old turn and the next iteration's prompt is never delivered:
+            // on 2026-12-05 (DSH-M4 Stage 9.2) iteration 3 hit its 39-minute
+            // budget, the turn kept waiting on a background test, and iteration
+            // 4 spent 15 minutes without its prompt reaching the model.
+            if (session is { } runningSession && !done.Task.IsCompleted)
+            {
+                this.log.LogWarning(
+                    "Copilot SDK turn for {Task}/{Agent} was still running when the invocation ended ({Reason}); aborting it",
+                    taskId, agentId, timedOut ? "wall-clock budget" : "cancelled");
+                await AbortUnfinishedTurnAsync(
+                    abortCt => runningSession.AbortAsync(abortCt), TurnAbortLimit, this.log);
+            }
+
             if (isPooledPath)
             {
                 // Pool owns the session + client; do NOT dispose them
@@ -2043,7 +2054,7 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
                 DateTimeOffset.UtcNow,
                 InputTokens: inputTokens,
                 OutputTokens: outputTokens,
-                CostUsd: ComputeCost(waitModelInfo, inputTokens, outputTokens),
+                CostUsd: ComputeCost(waitModelInfo, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens),
                 SessionId: capturedSessionId,
                 CacheReadTokens: cacheReadTokens > 0 ? cacheReadTokens : null,
                 CacheWriteTokens: cacheWriteTokens > 0 ? cacheWriteTokens : null,
@@ -2063,7 +2074,12 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
                 accumulatedCostUsd: null,
                 promptCharCount: prompt?.Length ?? 0,
                 outputCharCount: contentBuilder.Length,
-                modelName: context.Model);
+                modelName: context.Model,
+                sessionId: capturedSessionId,
+                cacheReadTokens: cacheReadTokens,
+                cacheWriteTokens: cacheWriteTokens,
+                reasoningTokens: reasoningTokens,
+                conversationTokens: conversationTokensLatest);
             yield break;
         }
 
@@ -2076,7 +2092,12 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
                 accumulatedCostUsd: null,
                 promptCharCount: prompt?.Length ?? 0,
                 outputCharCount: contentBuilder.Length,
-                modelName: context.Model);
+                modelName: context.Model,
+                sessionId: capturedSessionId,
+                cacheReadTokens: cacheReadTokens,
+                cacheWriteTokens: cacheWriteTokens,
+                reasoningTokens: reasoningTokens,
+                conversationTokens: conversationTokensLatest);
             yield break;
         }
 
@@ -2089,7 +2110,12 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
                 accumulatedCostUsd: null,
                 promptCharCount: prompt?.Length ?? 0,
                 outputCharCount: contentBuilder.Length,
-                modelName: context.Model);
+                modelName: context.Model,
+                sessionId: capturedSessionId,
+                cacheReadTokens: cacheReadTokens,
+                cacheWriteTokens: cacheWriteTokens,
+                reasoningTokens: reasoningTokens,
+                conversationTokens: conversationTokensLatest);
             yield break;
         }
 
@@ -2102,7 +2128,12 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
                 accumulatedCostUsd: null,
                 promptCharCount: prompt?.Length ?? 0,
                 outputCharCount: contentBuilder.Length,
-                modelName: context.Model);
+                modelName: context.Model,
+                sessionId: capturedSessionId,
+                cacheReadTokens: cacheReadTokens,
+                cacheWriteTokens: cacheWriteTokens,
+                reasoningTokens: reasoningTokens,
+                conversationTokens: conversationTokensLatest);
             yield break;
         }
 
@@ -2116,7 +2147,7 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
             DateTimeOffset.UtcNow,
             InputTokens: inputTokens,
             OutputTokens: outputTokens,
-            CostUsd: ComputeCost(modelInfo, inputTokens, outputTokens),
+            CostUsd: ComputeCost(modelInfo, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens),
             // 2026-05-16 — Phase 72: stamp telemetry on the Finished
             // event so downstream usage-writers (CrewQueueWorker,
             // CrewStoryArtifactStrategy) can persist them to
@@ -2165,10 +2196,58 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
 
     // ── shared helpers ─────────────────────────────────────────────────────
 
+    /// <summary>How long an abort of a still-running Copilot turn may take.</summary>
+    internal static readonly TimeSpan TurnAbortLimit = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Aborts a Copilot turn that is still running, bounded by
+    /// <paramref name="limit"/>. Never throws: a failed or slow abort is
+    /// logged, and the caller carries on releasing the session.
+    /// </summary>
+    internal static async Task AbortUnfinishedTurnAsync(
+        Func<CancellationToken, Task> abort,
+        TimeSpan limit,
+        ILogger log)
+    {
+        using var abortCts = new CancellationTokenSource(limit);
+        try
+        {
+            await abort(abortCts.Token).WaitAsync(abortCts.Token);
+        }
+        catch (Exception ex)
+        {
+            log.LogWarning(ex, "Copilot SDK AbortAsync failed or took longer than {Limit}", limit);
+        }
+    }
+
     private static decimal ComputeCost(Forge.Api.Contracts.ModelInfo? model, long inputTokens, long outputTokens)
+        => ComputeCost(model, inputTokens, outputTokens, cacheReadTokens: 0, cacheWriteTokens: 0);
+
+    /// <summary>
+    /// Estimated cost of a turn at the catalog's per-million prices, with the
+    /// prompt cache priced at its own rate. The Copilot SDK's input count
+    /// includes the cached part of the prompt (input = uncached + cache write +
+    /// cache read), so the cached tokens are taken out of the full-price input
+    /// first. Cache reads cost 0.1x the input price. Cache writes cost 1.25x for
+    /// Claude models (Anthropic's 5-minute write price) and 1x otherwise.
+    /// Pricing a 95%-cached turn at full input price overstated it about
+    /// sevenfold (DSH-M4 Stage 9.2, 2026-12-05). This is an estimate: Copilot
+    /// bills premium requests, not tokens.
+    /// </summary>
+    internal static decimal ComputeCost(
+        Forge.Api.Contracts.ModelInfo? model,
+        long inputTokens,
+        long outputTokens,
+        long cacheReadTokens,
+        long cacheWriteTokens)
     {
         if (model is null) return 0m;
-        var input = model.InputPricePerMTok * inputTokens / 1_000_000m;
+        var cacheRead = Math.Max(0, cacheReadTokens);
+        var cacheWrite = Math.Max(0, cacheWriteTokens);
+        var uncached = Math.Max(0, inputTokens - cacheRead - cacheWrite);
+        var writeRate = model.Id.StartsWith("claude", StringComparison.OrdinalIgnoreCase) ? 1.25m : 1m;
+        var perToken = model.InputPricePerMTok / 1_000_000m;
+        var input = (perToken * uncached) + (perToken * writeRate * cacheWrite) + (perToken * 0.1m * cacheRead);
         var output = model.OutputPricePerMTok * outputTokens / 1_000_000m;
         return Math.Round(input + output, 6);
     }
@@ -2202,7 +2281,11 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
         int promptCharCount,
         int outputCharCount,
         string modelName,
-        string? sessionId = null)
+        string? sessionId = null,
+        long cacheReadTokens = 0,
+        long cacheWriteTokens = 0,
+        long reasoningTokens = 0,
+        long conversationTokens = 0)
     {
         var modelInfo = this.models.Find(modelName);
         var inTok = accumulatedInputTokens > 0
@@ -2211,9 +2294,15 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
         var outTok = accumulatedOutputTokens > 0
             ? accumulatedOutputTokens
             : Math.Max(1, outputCharCount / 4);
+
+        // Cache counts only mean something next to the real input count they
+        // are part of, never next to a chars/4 estimate.
+        var hasUsage = accumulatedInputTokens > 0;
+        var cacheRead = hasUsage ? cacheReadTokens : 0;
+        var cacheWrite = hasUsage ? cacheWriteTokens : 0;
         var cost = accumulatedCostUsd is decimal c && c > 0m
             ? c
-            : ComputeCost(modelInfo, inTok, outTok);
+            : ComputeCost(modelInfo, inTok, outTok, cacheRead, cacheWrite);
         return new AgentEvent(
             AgentEventKind.Failed,
             DateTimeOffset.UtcNow,
@@ -2221,7 +2310,11 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
             InputTokens: inTok,
             OutputTokens: outTok,
             CostUsd: cost,
-            SessionId: sessionId);
+            SessionId: sessionId,
+            CacheReadTokens: cacheRead > 0 ? cacheRead : null,
+            CacheWriteTokens: cacheWrite > 0 ? cacheWrite : null,
+            ReasoningTokens: reasoningTokens > 0 ? reasoningTokens : null,
+            ConversationTokens: conversationTokens > 0 ? conversationTokens : null);
     }
 
     /// <summary>
