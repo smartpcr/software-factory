@@ -582,7 +582,31 @@ export interface AgentProviderSettings {
     updatedBy: string | null;
     server: { running: boolean; account: string | null; lastStartError: string | null; lastStartErrorAt: string | null };
   };
-  claude: { apiKeyConfigured: boolean; cliPath: string | null };
+  claude: {
+    apiKeyConfigured: boolean;
+    cliPath: string | null;
+    /** Where the SDK key came from: Forge:Agents:AnthropicApiKey (`config`), the key file (`file`), or none. */
+    apiKeySource?: 'config' | 'file' | null;
+    /** Expanded Forge:Agents:AnthropicApiKeyFile path, when one is configured. */
+    apiKeyFile?: string | null;
+    apiKeyFileError?: string | null;
+    /** Claude · SDK transport: hand-written HTTP or Anthropic's C# SDK. */
+    sdkTransport: 'http' | 'sdk';
+    /** Claude · CLI sign-in, from `claude auth status` run as the Forge host user. */
+    cli: {
+      resolvedPath: string;
+      available: boolean;
+      loggedIn: boolean;
+      /** The CLI's name for the sign-in, e.g. `claude.ai` for a subscription. */
+      authMethod: string | null;
+      /** Plan when signed in through claude.ai, e.g. `max` or `pro`. */
+      subscriptionType: string | null;
+      account: string | null;
+      orgName: string | null;
+      loginExpiresAt: string | null;
+      error: string | null;
+    };
+  };
 }
 
 export interface UserSettings {

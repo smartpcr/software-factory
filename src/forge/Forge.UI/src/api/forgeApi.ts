@@ -2455,8 +2455,8 @@ export const forgeApi = {
   },
 
   /** GET /api/settings/agent-providers — which credentials each agent runtime uses. */
-  async getAgentProviders(): Promise<AgentProviderSettings> {
-    return fetchJson<AgentProviderSettings>('/api/settings/agent-providers');
+  async getAgentProviders(refresh = false): Promise<AgentProviderSettings> {
+    return fetchJson<AgentProviderSettings>(`/api/settings/agent-providers${refresh ? '?refresh=true' : ''}`);
   },
 
   /** PUT /api/settings/agent-providers/copilot — host admin; null = follow the GitHub provider's account. */

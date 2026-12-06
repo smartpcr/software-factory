@@ -721,6 +721,14 @@ builder.Services.AddSingleton<IAuthService, GitHubAuthService>();
 builder.Services.AddSingleton<IModelRegistry, ModelRegistry>();
 builder.Services.AddSingleton<IAgentToolHost, AgentToolHost>();
 builder.Services.Configure<AgentRunnerOptions>(builder.Configuration.GetSection(AgentRunnerOptions.SectionName));
+// The Claude SDK runtime's API key may live in a private file
+// (Forge:Agents:AnthropicApiKeyFile), read once here into memory. A key set
+// directly in Forge:Agents:AnthropicApiKey wins. Reported in Settings → Agent
+// providers and logged (without the key) after the app is built.
+var anthropicKeyFile = Forge.Api.Agents.AnthropicApiKeyFile.Read(
+    builder.Configuration[$"{AgentRunnerOptions.SectionName}:{nameof(AgentRunnerOptions.AnthropicApiKeyFile)}"]);
+builder.Services.AddSingleton(anthropicKeyFile);
+builder.Services.PostConfigure<AgentRunnerOptions>(o => Forge.Api.Agents.AnthropicApiKeyFile.Apply(o, anthropicKeyFile));
 builder.Services.Configure<SoulOptions>(builder.Configuration.GetSection(SoulOptions.SectionName));
 builder.Services.AddSingleton<ISoulService, SoulService>();
 builder.Services.AddHttpClient(AgentRunnerDispatcher.ClientName);
@@ -771,6 +779,15 @@ builder.Services.AddProblemDetails(options =>
 });
 
 var app = builder.Build();
+
+if (anthropicKeyFile.Error is not null)
+{
+    app.Logger.LogWarning("Anthropic API key file not loaded: {Error}", anthropicKeyFile.Error);
+}
+else if (anthropicKeyFile.Loaded)
+{
+    app.Logger.LogInformation("Anthropic API key loaded from {Path}.", anthropicKeyFile.Path);
+}
 
 // Ensure DB exists and is seeded (idempotent).
 using (var scope = app.Services.CreateScope())

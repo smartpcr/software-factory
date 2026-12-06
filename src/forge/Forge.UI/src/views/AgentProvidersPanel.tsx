@@ -5,8 +5,8 @@ import type { AgentProviderSettings } from '@/types';
 // Settings → Agent providers. Picks which signed-in GitHub account the shared
 // Copilot server runs as (host-wide, host admins only). Independent of the
 // GitHub repository provider's account, so agents can use a different Copilot
-// seat than issues/PRs. Claude's credentials come from host config and are
-// shown read-only.
+// seat than issues/PRs. Claude's credentials are shown read-only: the CLI
+// runtime's sign-in (from `claude auth status`) and the SDK runtime's API key.
 
 const DEFAULT_CHOICE = '';
 
@@ -17,9 +17,9 @@ export function AgentProvidersPanel() {
   const [error, setError] = useState<string | null>(null);
   const [savedAt, setSavedAt] = useState<Date | null>(null);
 
-  async function load() {
+  async function load(refresh = false) {
     try {
-      const next = await forgeApi.getAgentProviders();
+      const next = await forgeApi.getAgentProviders(refresh);
       setData(next);
       setChoice(next.copilot.selectedAccount ?? DEFAULT_CHOICE);
       setError(null);
@@ -134,34 +134,132 @@ export function AgentProvidersPanel() {
         {error && <div role="alert" style={{ fontSize: 11.5, color: 'var(--danger)' }}>{error}</div>}
       </div>
 
-      <div className="ws-card" data-agent-provider="claude" style={{ display: 'grid', gap: 10 }}>
-        <div className="ws-card-head">
-          <div className="ws-card-head-left">
-            <div className="ws-card-eyebrow">
-              <span className="epic-badge">CLAUDE</span>
-              <span style={{ opacity: 0.4 }}>·</span>
-              <span>Anthropic · per crew or agent runtime override</span>
-            </div>
-            <div className="ws-card-name">Claude</div>
+      <ClaudeCard claude={data.claude} onRefresh={() => void load(true)} />
+    </div>
+  );
+}
+
+// Claude has two runtimes with different credentials and billing: the CLI
+// runs as the host user's `claude` sign-in (a claude.ai subscription or a
+// Console sign-in); the SDK calls the API with the host's API key, billed per
+// token to the Console organization that owns it.
+function ClaudeCard({ claude, onRefresh }: { claude: AgentProviderSettings['claude']; onRefresh: () => void }) {
+  // A server from before the sign-in probe sends no `cli`; show it as unknown.
+  const cli = claude.cli ?? {
+    resolvedPath: claude.cliPath ?? 'claude on PATH', available: false, loggedIn: false, authMethod: null,
+    subscriptionType: null, account: null, orgName: null, loginExpiresAt: null,
+    error: 'This server does not report the CLI sign-in yet; it needs a restart onto the current build.',
+  };
+  const cliReady = cli.available && cli.loggedIn;
+  const statusColor = cliReady || claude.apiKeyConfigured ? 'var(--success)' : 'var(--danger)';
+  const statusText = cliReady && claude.apiKeyConfigured
+    ? 'CLI and SDK ready'
+    : cliReady ? 'CLI ready · SDK needs a key'
+      : claude.apiKeyConfigured ? 'SDK ready · CLI not signed in' : 'not set up';
+  const subscription = cli.authMethod === 'claude.ai';
+  const plan = cli.subscriptionType ? cli.subscriptionType.charAt(0).toUpperCase() + cli.subscriptionType.slice(1) : null;
+
+  return (
+    <div
+      className="ws-card"
+      data-agent-provider="claude"
+      style={{ display: 'grid', gap: 12, alignContent: 'start', cursor: 'default', '--ws-color': statusColor } as React.CSSProperties}
+    >
+      <div className="ws-card-head" style={{ marginBottom: 0 }}>
+        <div className="ws-card-head-left">
+          <div className="ws-card-eyebrow">
+            <span className="epic-badge">CLAUDE</span>
+            <span style={{ opacity: 0.4 }}>·</span>
+            <span>Anthropic · chosen per crew or agent</span>
           </div>
+          <div className="ws-card-name">Claude</div>
         </div>
-        <div className="ws-card-stats">
-          <div className="ws-stat">
-            <div className="ws-stat-label">SDK mode · API key</div>
-            <div className="ws-stat-val">{data.claude.apiKeyConfigured ? 'configured' : 'not set'}</div>
-          </div>
-          <div className="ws-stat">
-            <div className="ws-stat-label">CLI mode · sign-in</div>
-            <div className="ws-stat-val mono">{data.claude.cliPath ?? 'claude on PATH'}</div>
-          </div>
-        </div>
-        <div style={{ fontSize: 10.5, color: 'var(--text-tertiary)', lineHeight: 1.5 }}>
-          SDK mode uses <code>Forge:Agents:AnthropicApiKey</code> from host configuration. CLI mode uses whatever account
-          the <code>claude</code> CLI is signed in to on the host (subscription or API key). Choosing a Claude account here
-          is not supported yet.
-        </div>
+        <span className="ws-card-status-pill" style={{ color: statusColor, borderColor: statusColor }}>
+          <span className="dot" style={{ background: statusColor }} />
+          {statusText}
+        </span>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 240px), 1fr))', gap: 10 }}>
+        <RuntimePanel
+          title="CLI runtime"
+          subtitle={<>runs <code>claude --print</code> as the Forge host user</>}
+          ok={cliReady}
+          rows={[
+            ['Sign-in', !cli.available ? 'unavailable' : cli.loggedIn
+              ? `${subscription ? 'claude.ai subscription' : cli.authMethod ?? 'signed in'}${plan ? ` · ${plan}` : ''}`
+              : 'not signed in'],
+            ['Account', cli.account ? `${cli.account}${cli.orgName ? ` (${cli.orgName})` : ''}` : '—'],
+            ['Login expires', cli.loginExpiresAt ? new Date(cli.loginExpiresAt).toLocaleString() : '—'],
+            ['Billed to', !cli.loggedIn ? '—' : subscription ? 'your subscription' : 'that sign-in’s organization'],
+            ['CLI', <span key="cli" style={{ fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>{cli.resolvedPath}</span>],
+          ]}
+          note={cli.error
+            ? <span role="alert" style={{ color: 'var(--danger)' }}>{cli.error}</span>
+            : <>To change it, run <code>claude auth login</code> on the host as the user Forge.Api runs as.</>}
+        />
+        <RuntimePanel
+          title="SDK runtime"
+          subtitle={<>calls the Claude API (<code>/v1/messages</code>) directly</>}
+          ok={claude.apiKeyConfigured}
+          rows={[
+            ['API key', !claude.apiKeyConfigured ? 'not set'
+              : claude.apiKeySource === 'file' ? 'loaded from the key file' : 'set in host configuration'],
+            ...(claude.apiKeyFile
+              ? [['Key file', <span key="kf" style={{ fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>{claude.apiKeyFile}</span>] as [string, React.ReactNode]]
+              : []),
+            ['Transport', claude.sdkTransport === 'sdk' ? 'Anthropic C# SDK' : 'hand-written HTTP'],
+            ['Billed to', 'per token, to the key’s Console organization'],
+          ]}
+          note={claude.apiKeyFileError
+            ? <span role="alert" style={{ color: 'var(--danger)' }}>{claude.apiKeyFileError}</span>
+            : <>Your claude.ai subscription does not cover API calls. Forge reads the key at startup from the file named
+              by <code>Forge:Agents:AnthropicApiKeyFile</code>, unless <code>Forge:Agents:AnthropicApiKey</code> is set;
+              a change takes effect after a Forge.Api restart.</>}
+        />
+      </div>
+
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        <button className="ws-action" onClick={onRefresh}>Check again</button>
+        <span style={{ fontSize: 11, color: 'var(--text-primary)' }}>
+          The sign-in is re-read every 30 seconds; Check again reads it now.
+        </span>
       </div>
     </div>
+  );
+}
+
+function RuntimePanel({ title, subtitle, ok, rows, note }: {
+  title: string;
+  subtitle: React.ReactNode;
+  ok: boolean;
+  rows: [string, React.ReactNode][];
+  note: React.ReactNode;
+}) {
+  const color = ok ? 'var(--success)' : 'var(--danger)';
+  return (
+    <section
+      aria-label={`Claude ${title}`}
+      style={{ display: 'grid', gap: 8, alignContent: 'start', padding: 12, border: '1px solid var(--border)', borderRadius: 'var(--radius-md)' }}
+    >
+      <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+        <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>{title}</span>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11, fontWeight: 600, color }}>
+          <span aria-hidden style={{ width: 7, height: 7, borderRadius: '50%', background: color }} />
+          {ok ? 'ready' : 'not ready'}
+        </span>
+      </div>
+      <div style={{ fontSize: 11, color: 'var(--text-primary)' }}>{subtitle}</div>
+      <dl style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '4px 12px', margin: 0, fontSize: 12 }}>
+        {rows.map(([label, value]) => (
+          <div key={label} style={{ display: 'contents' }}>
+            <dt style={{ color: 'var(--text-primary)', fontWeight: 600 }}>{label}</dt>
+            <dd style={{ margin: 0, color: 'var(--text-primary)', minWidth: 0, overflowWrap: 'anywhere' }}>{value}</dd>
+          </div>
+        ))}
+      </dl>
+      <div style={{ fontSize: 11, color: 'var(--text-primary)', lineHeight: 1.5 }}>{note}</div>
+    </section>
   );
 }
 

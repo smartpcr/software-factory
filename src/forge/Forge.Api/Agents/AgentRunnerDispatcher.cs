@@ -2418,7 +2418,7 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
     /// Resolves a CLI executable. Honours the operator override first, then
     /// the well-known npm-global location (Windows), then bare PATH lookup.
     /// </summary>
-    private static string ResolveCli(string? overridePath, string name)
+    internal static string ResolveCli(string? overridePath, string name)
     {
         if (!string.IsNullOrWhiteSpace(overridePath) && File.Exists(overridePath)) return overridePath;
 

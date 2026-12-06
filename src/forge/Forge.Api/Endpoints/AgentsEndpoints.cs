@@ -492,7 +492,10 @@ public static class AgentsEndpoints
         string? WorktreePath = null,
         string? SoulMd = null,
         IReadOnlyList<string>? AllowedTools = null,
-        decimal? MaxTaskBudgetUsd = null);
+        decimal? MaxTaskBudgetUsd = null,
+        // Reasoning effort for this call (low, medium, high, xhigh, max).
+        // Null uses the crew's generator effort, or the model's default.
+        string? ReasoningEffort = null);
 
     private static async Task<IResult> StartInvocation(
         HttpContext ctx,
@@ -521,8 +524,25 @@ public static class AgentsEndpoints
         var crewId = req.CrewId ?? "engineering";
         var crewLookup = await control.Crews
             .Where(c => c.Id == crewId)
-            .Select(c => new { c.Model, c.ModelInputPricePerMTok, c.ModelOutputPricePerMTok })
+            .Select(c => new { c.Model, c.ModelInputPricePerMTok, c.ModelOutputPricePerMTok, c.Backend, c.InvokeMode, c.GeneratorEffort })
             .FirstOrDefaultAsync(ct);
+
+        var effort = string.IsNullOrWhiteSpace(req.ReasoningEffort) ? null : req.ReasoningEffort.Trim().ToLowerInvariant();
+        if (effort is not null && !Forge.Api.Services.Stories.WorkstreamAgentOverrides.Efforts.Contains(effort))
+        {
+            return Results.Problem(
+                title: $"Unknown reasoning effort '{req.ReasoningEffort}'",
+                detail: $"Use one of: {string.Join(", ", Forge.Api.Services.Stories.WorkstreamAgentOverrides.Efforts)}.",
+                statusCode: 400);
+        }
+
+        // Runtime: the agent's override, then the crew's, then Copilot · SDK,
+        // the same order crew runs use (CrewQueueWorker).
+        var agentRuntime = await control.Agents
+            .Where(a => a.Id == agentId)
+            .Select(a => new { a.Backend, a.InvokeMode })
+            .FirstOrDefaultAsync(ct);
+        var (backend, invokeMode) = ResolveRuntime(agentRuntime?.Backend, agentRuntime?.InvokeMode, crewLookup?.Backend, crewLookup?.InvokeMode);
 
         var modelId = req.Model ?? crewLookup?.Model ?? "local-stub";
 
@@ -571,7 +591,10 @@ public static class AgentsEndpoints
             // %TEMP%, which the SDK would auto-index and overflow context.
             WorktreePath: req.WorktreePath ?? string.Empty,
             AllowedTools: req.AllowedTools ?? Array.Empty<string>(),
-            MaxTaskBudgetUsd: taskCap);
+            MaxTaskBudgetUsd: taskCap,
+            Backend: backend,
+            InvokeMode: invokeMode,
+            ReasoningEffort: effort ?? (string.IsNullOrWhiteSpace(crewLookup?.GeneratorEffort) ? null : crewLookup!.GeneratorEffort));
 
         var inv = await runner.StartAsync(req.TaskId ?? string.Empty, agentId, req.Prompt, context, CancellationToken.None);
 
@@ -746,6 +769,25 @@ public static class AgentsEndpoints
                 status,
                 error,
             });
+    }
+
+    /// <summary>
+    /// The runtime a direct invocation uses: the agent's override, then the
+    /// crew's setting, then Copilot · SDK. Backend <c>claude</c> picks Claude
+    /// (anything else Copilot); mode <c>cli</c> picks the CLI (anything else
+    /// the SDK). Same rule as crew runs.
+    /// </summary>
+    internal static (AgentBackend Backend, AgentInvokeMode InvokeMode) ResolveRuntime(
+        string? agentBackend,
+        string? agentInvokeMode,
+        string? crewBackend,
+        string? crewInvokeMode)
+    {
+        var backend = !string.IsNullOrEmpty(agentBackend) ? agentBackend : crewBackend;
+        var mode = !string.IsNullOrEmpty(agentInvokeMode) ? agentInvokeMode : crewInvokeMode;
+        return (
+            string.Equals(backend, "claude", StringComparison.OrdinalIgnoreCase) ? AgentBackend.Claude : AgentBackend.Copilot,
+            string.Equals(mode, "cli", StringComparison.OrdinalIgnoreCase) ? AgentInvokeMode.Cli : AgentInvokeMode.Sdk);
     }
 
     /// <summary>

@@ -16,6 +16,14 @@ public sealed class AgentRunnerOptions
     /// <summary>Anthropic API key (kept in user-secrets in dev).</summary>
     public string? AnthropicApiKey { get; set; }
 
+    /// <summary>
+    /// A private file holding the Anthropic API key, read once at startup
+    /// when <see cref="AnthropicApiKey"/> is not set (see
+    /// <see cref="Forge.Api.Agents.AnthropicApiKeyFile"/>). Environment variables in the path
+    /// are expanded. Bind via <c>Forge:Agents:AnthropicApiKeyFile</c>.
+    /// </summary>
+    public string? AnthropicApiKeyFile { get; set; }
+
     /// <summary>Anthropic API endpoint. Override for proxies / VCR replay.</summary>
     public string AnthropicBaseUrl { get; set; } = "https://api.anthropic.com";
 

@@ -302,6 +302,25 @@ public sealed class ClaudeSdkRunnerTests
         Assert.Equal(15m + 15m, cost);
     }
 
+    [Theory]
+    [InlineData(null, null, "claude", "sdk", AgentBackend.Claude, AgentInvokeMode.Sdk)]
+    [InlineData(null, null, "claude", "cli", AgentBackend.Claude, AgentInvokeMode.Cli)]
+    [InlineData("claude", "sdk", "copilot", "cli", AgentBackend.Claude, AgentInvokeMode.Sdk)]
+    [InlineData("copilot", null, "claude", "sdk", AgentBackend.Copilot, AgentInvokeMode.Sdk)]
+    [InlineData(null, null, null, null, AgentBackend.Copilot, AgentInvokeMode.Sdk)]
+    public void DirectInvocation_RunsOnTheAgentsRuntime_ThenTheCrews_ThenCopilotSdk(
+        string? agentBackend,
+        string? agentMode,
+        string? crewBackend,
+        string? crewMode,
+        AgentBackend backend,
+        AgentInvokeMode mode)
+    {
+        Assert.Equal(
+            (backend, mode),
+            Forge.Api.Endpoints.AgentsEndpoints.ResolveRuntime(agentBackend, agentMode, crewBackend, crewMode));
+    }
+
     // ── T4: what goes on the wire ─────────────────────────────────────────
 
     [Fact]

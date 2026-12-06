@@ -36,8 +36,10 @@ public static class AgentProviderSettingsEndpoints
         CopilotServerManager copilot,
         IEnumerable<IAuthService> auth,
         IOptions<AgentRunnerOptions> runner,
+        AnthropicApiKeyFileResult keyFile,
+        [FromQuery] bool? refresh,
         CancellationToken ct)
-        => Results.Ok(await BuildAsync(store, copilot, auth, runner, ct));
+        => Results.Ok(await BuildAsync(store, copilot, auth, runner, keyFile, ct, refresh == true));
 
     private static async Task<IResult> PutCopilot(
         HttpContext ctx,
@@ -46,6 +48,7 @@ public static class AgentProviderSettingsEndpoints
         CopilotServerManager copilot,
         IEnumerable<IAuthService> auth,
         IOptions<AgentRunnerOptions> runner,
+        AnthropicApiKeyFileResult keyFile,
         CancellationToken ct)
     {
         var writer = ForgeUser.RequireWriter(ctx);
@@ -70,7 +73,7 @@ public static class AgentProviderSettingsEndpoints
         // The shared server authenticates once at spawn, so a new account
         // only takes effect on a fresh server.
         if (changed) await copilot.RestartForAccountChangeAsync();
-        return Results.Ok(await BuildAsync(store, copilot, auth, runner, ct));
+        return Results.Ok(await BuildAsync(store, copilot, auth, runner, keyFile, ct));
     }
 
     private static GitHubAuthService? Gh(IEnumerable<IAuthService> auth) => auth.OfType<GitHubAuthService>().FirstOrDefault();
@@ -80,9 +83,13 @@ public static class AgentProviderSettingsEndpoints
         CopilotServerManager copilot,
         IEnumerable<IAuthService> auth,
         IOptions<AgentRunnerOptions> runner,
-        CancellationToken ct)
+        AnthropicApiKeyFileResult keyFile,
+        CancellationToken ct,
+        bool refreshClaude = false)
     {
         var gh = Gh(auth);
+        var claudeCli = AgentRunnerDispatcher.ResolveCli(runner.Value.ClaudeCliPath, "claude");
+        var claudeAuth = await ClaudeCliAuthProbe.ReadAsync(claudeCli, refreshClaude, ct);
         var accounts = gh is null ? Array.Empty<GitHubAuthService.GitHubAccount>() : await gh.ListAccountsAsync(ct);
         var defaultAccount = gh is null ? null : await gh.DefaultAccountAsync(accounts, ct);
         var choice = store.Copilot;
@@ -110,6 +117,30 @@ public static class AgentProviderSettingsEndpoints
             {
                 apiKeyConfigured = !string.IsNullOrWhiteSpace(runner.Value.AnthropicApiKey),
                 cliPath = string.IsNullOrWhiteSpace(runner.Value.ClaudeCliPath) ? null : runner.Value.ClaudeCliPath,
+                // Where the key came from: "config" (Forge:Agents:AnthropicApiKey
+                // or its environment variable), "file" (AnthropicApiKeyFile),
+                // or null when none is set. The key itself is never returned.
+                apiKeySource = string.IsNullOrWhiteSpace(runner.Value.AnthropicApiKey)
+                    ? null
+                    : keyFile.Loaded && runner.Value.AnthropicApiKey == keyFile.Key ? "file" : "config",
+                apiKeyFile = keyFile.Path,
+                apiKeyFileError = keyFile.Error,
+                // Claude · SDK: which transport turns use (http | sdk).
+                sdkTransport = ClaudeSdkRunner.IsSelected(runner.Value) ? ClaudeSdkRunner.TransportSdk : ClaudeSdkRunner.TransportHttp,
+                // Claude · CLI: the account the CLI is signed in to as the
+                // Forge.Api process user, which CLI turns run (and bill) as.
+                cli = new
+                {
+                    resolvedPath = claudeCli,
+                    available = claudeAuth.Available,
+                    loggedIn = claudeAuth.LoggedIn,
+                    authMethod = claudeAuth.AuthMethod,
+                    subscriptionType = claudeAuth.SubscriptionType,
+                    account = claudeAuth.Account,
+                    orgName = claudeAuth.OrgName,
+                    loginExpiresAt = claudeAuth.LoginExpiresAt,
+                    error = claudeAuth.Error,
+                },
             },
         };
     }

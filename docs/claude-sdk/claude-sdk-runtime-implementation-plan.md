@@ -178,6 +178,28 @@ restart Forge.Api. *Delivers:* E1, E2, the default switch.
 *Exit evidence:* request IDs, `agent_usage` row IDs, the comparison, E2
 result, cleanup record. A skipped or failed E check keeps the stage open.
 
+*Prerequisites found 2026-12-05 (operator approved the spend and the four
+restarts; nothing run yet):*
+- **Key.** The running Forge had no Anthropic key. Forge now reads it at
+  startup from the file named by `Forge:Agents:AnthropicApiKeyFile` in
+  `appsettings.json` (`%USERPROFILE%\.secrets\agent_subscription`, one
+  `name: key` line). `Forge:Agents:AnthropicApiKey` still wins when set.
+  Settings → Agent providers → Claude shows whether the key came from the
+  file, and never shows the key itself.
+- **Endpoint runtime.** `POST /api/agents/{agentId}/invocations` ignored the
+  agent's and crew's runtime and always ran Copilot · SDK. It now resolves
+  the runtime the way crew runs do (agent override, then crew, then Copilot ·
+  SDK) and accepts `reasoningEffort` (otherwise the crew's generator effort).
+  Without this, E1 would never have reached the Claude SDK runtime.
+- **Backend policy (blocking, operator decision).** `Forge:BackendPolicy` in
+  `appsettings.json` allows only `copilot`. On every boot it pins every crew
+  to Copilot and clears any agent's `claude` override. The policy was added
+  after the Anthropic quota burn of 2026-05-09. E1 needs `claude` in
+  `AllowedBackends` while it runs, and the scratch agent's override then
+  routes to Claude; crews stay pinned to Copilot either way.
+- **Agents mid-turn.** At the first planned restart, Q2 and DC (crew-qa) were
+  mid-turn; the operator chose to restart later.
+
 ## Stage 4 — remove the old transport (P2)
 
 *Result:* one transport left. *Entry:* Stage 3 accepted and one release in
