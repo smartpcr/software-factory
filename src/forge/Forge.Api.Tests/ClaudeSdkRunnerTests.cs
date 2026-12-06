@@ -280,6 +280,28 @@ public sealed class ClaudeSdkRunnerTests
         Assert.Equal(25, failed.InputTokens);
     }
 
+    // ── Ledger: what a direct invocation records ─────────────────────────
+
+    [Fact]
+    public void Ledger_TakesTheRunnersCost_WhenTheRunnerReportsOne()
+    {
+        // The runner priced cache tokens too; the crew's stored $15 / $75
+        // would have priced 25 input and 15 output only.
+        var cost = Forge.Api.Endpoints.AgentsEndpoints.LedgerCost(0.00875m, 25, 15, 15m, 75m);
+
+        Assert.Equal(0.00875m, cost);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(0.0)]
+    public void Ledger_FallsBackToTheCrewPrice_WhenTheRunnerReportsNoCost(double? runnerCost)
+    {
+        var cost = Forge.Api.Endpoints.AgentsEndpoints.LedgerCost((decimal?)runnerCost, 1_000_000, 200_000, 15m, 75m);
+
+        Assert.Equal(15m + 15m, cost);
+    }
+
     // ── T4: what goes on the wire ─────────────────────────────────────────
 
     [Fact]

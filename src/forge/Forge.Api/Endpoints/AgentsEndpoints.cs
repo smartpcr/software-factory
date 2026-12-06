@@ -621,6 +621,9 @@ public static class AgentsEndpoints
         var groupName = $"agent.{inv.AgentId}";
         long inputTokens = 0;
         long outputTokens = 0;
+        decimal? runnerCost = null;
+        long? cacheReadTokens = null;
+        long? cacheWriteTokens = null;
         var status = "finished";
         string? error = null;
         try
@@ -666,6 +669,15 @@ public static class AgentsEndpoints
                     }, crewId: crewId, ct: default);
                 }
 
+                if (e.Kind is AgentEventKind.Finished or AgentEventKind.Failed)
+                {
+                    // The runner's own cost and cache counts, when it
+                    // reports them (see LedgerCost).
+                    if (e.CostUsd is decimal reported && reported > 0m) runnerCost = reported;
+                    cacheReadTokens = e.CacheReadTokens ?? cacheReadTokens;
+                    cacheWriteTokens = e.CacheWriteTokens ?? cacheWriteTokens;
+                }
+
                 if (e.Kind == AgentEventKind.Finished)
                 {
                     inputTokens = e.InputTokens ?? 0;
@@ -698,7 +710,7 @@ public static class AgentsEndpoints
             error = ex.Message;
         }
 
-        var cost = inputPrice * inputTokens / 1_000_000m + outputPrice * outputTokens / 1_000_000m;
+        var cost = LedgerCost(runnerCost, inputTokens, outputTokens, inputPrice, outputPrice);
 
         // The original DbContext was scoped to the inbound request; that scope
         // is gone by the time the pump finishes. Resolve a fresh one.
@@ -710,7 +722,9 @@ public static class AgentsEndpoints
             {
                 row.InputTokens = inputTokens;
                 row.OutputTokens = outputTokens;
-                row.CostUsd = Math.Round(cost, 6);
+                row.CacheReadTokens = cacheReadTokens;
+                row.CacheWriteTokens = cacheWriteTokens;
+                row.CostUsd = cost;
                 row.EndedAt = DateTimeOffset.UtcNow;
                 row.Status = status;
                 await pumpDb.SaveChangesAsync();
@@ -726,10 +740,37 @@ public static class AgentsEndpoints
                 ledgerId,
                 inputTokens,
                 outputTokens,
-                costUsd = Math.Round(cost, 6),
+                cacheReadTokens,
+                cacheWriteTokens,
+                costUsd = cost,
                 status,
                 error,
             });
+    }
+
+    /// <summary>
+    /// The cost a direct invocation records. When the runner reports its own
+    /// cost (above zero) the ledger takes it: the runner prices every token
+    /// count it sees, including prompt-cache writes and reads, from the model
+    /// catalog at the time of the turn. Otherwise (the local stub, or a
+    /// runner that reports none) the ledger falls back to the crew's stored
+    /// prices times input and output tokens, the original crew-salary rule.
+    /// </summary>
+    internal static decimal LedgerCost(
+        decimal? runnerCost,
+        long inputTokens,
+        long outputTokens,
+        decimal crewInputPricePerMTok,
+        decimal crewOutputPricePerMTok)
+    {
+        if (runnerCost is decimal reported && reported > 0m)
+        {
+            return Math.Round(reported, 6);
+        }
+
+        return Math.Round(
+            (crewInputPricePerMTok * inputTokens / 1_000_000m) + (crewOutputPricePerMTok * outputTokens / 1_000_000m),
+            6);
     }
 
     private static async Task<IResult> ListInvocations(

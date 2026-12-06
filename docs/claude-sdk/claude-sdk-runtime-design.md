@@ -178,9 +178,13 @@ input (5-minute lifetime) and cache reads at 0.1× input. Those are the rates
 for the three catalog models on Anthropic's pricing page, read 2026-12-05.
 The cache counts go on the end event's existing `CacheWriteTokens` and
 `CacheReadTokens` fields, which crew runs already store in `agent_usage`.
-*Limit found while building:* the direct-invocation endpoint ignores the
-runner's cost and prices turns at the crew's stored price (Q3); see the plan's
-Stage 2 record.
+*Found while building, and changed:* the direct-invocation endpoint
+(`POST /api/agents/{agentId}/invocations`) priced turns at the crew's stored
+price times input and output tokens only (Q3's crew-salary rule) and dropped
+cache tokens. It now records the runner's cost and cache tokens whenever the
+runner reports a cost, and falls back to the crew price otherwise
+(`AgentsEndpoints.LedgerCost`). This applies to every runtime on that
+endpoint. Operator decision 2026-12-05; see the plan's Stage 2 record.
 *Why:* today's parser reads input tokens only from `message_delta`; if
 Anthropic reports them only at the start, input is counted as zero. The
 recorded capture in E1 settles which.

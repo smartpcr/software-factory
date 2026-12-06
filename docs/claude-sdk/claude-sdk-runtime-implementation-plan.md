@@ -1,7 +1,8 @@
 # Claude SDK runtime on the official Anthropic C# SDK — implementation plan
 
-Status: **Stages 1 and 2 built and locally tested**; Stage 1's `manual`
-check, the ledger decision before Stage 3, and Stages 3–4 open. Design:
+Status: **Stages 1 and 2 built and locally tested**, including the
+direct-invocation ledger change; Stage 1's `manual` check and Stages 3–4
+open. Design:
 [claude-sdk-runtime-design.md](claude-sdk-runtime-design.md). Outcome (O),
 decision (D), deliverable (B), test (T) and live-check (E) IDs refer to the
 design.
@@ -138,16 +139,24 @@ are in Stage 3.
 - Rerun after the change: `WorkstreamAgentOverrideTests`,
   `Phase74ConcurrentDispatchGuardTests`, `Phase58GeneratorCapTests`,
   `CopilotMemoryStoreTests` and `ModelCatalogEnrichmentTests` pass, 114/114.
-- **Open for Stage 3, a decision:** crew runs (the queue worker and the story
-  gen-eval loop) record the runner's cost and cache tokens in `agent_usage`.
+- **Decided 2026-12-05 (operator), built after Stage 2's commit:** the
+  direct-invocation endpoint records the runner's cost and cache tokens
+  whenever the runner reports a cost above zero. It falls back to the crew's
+  stored price (input and output only) otherwise, e.g. for the local stub.
+  This applies to every runtime on that endpoint. Copilot turns there are now
+  priced from the catalog the way crew runs already were.
+  `AgentsEndpoints.LedgerCost` holds the rule. Its tests are
+  `ClaudeSdkRunnerTests.Ledger_*`, and the existing priced-crew test in
+  `AgentSalaryAndLedgerTests` still passes for the fallback. The finding
+  that led to it: crew runs (the queue worker and the story gen-eval loop)
+  record the runner's cost and cache tokens in `agent_usage`.
   The direct-invocation endpoint, `POST /api/agents/{agentId}/invocations`,
   does not. It prices every turn at the crew's stored price (the "crew
   salary" rule, Q3 in `docs/forge_implementation.md`) times input and
   output only, and drops the cache tokens. Crews keep the price they were
   created with: new crews default to $15 / $75, and the catalog fix does not
-  change an existing crew's price. So an E1 run through that endpoint would
-  not show the corrected cost. Either the endpoint takes the runner's cost
-  and cache tokens when it reports them, or E1 checks cost on a crew run.
+  change an existing crew's price. So before the change an E1 run through
+  that endpoint would not have shown the corrected cost.
 
 ## Stage 3 — live acceptance (P0)
 
