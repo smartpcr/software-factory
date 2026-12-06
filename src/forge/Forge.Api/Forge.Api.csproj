@@ -34,6 +34,8 @@
          self-updated system copilot.exe (1.0.115 speaks protocol 4) can no longer
          break the SDK handshake. -->
     <PackageReference Include="GitHub.Copilot.SDK" VersionOverride="1.0.34" />
+    <!-- Claude SDK runtime transport (ClaudeSdkRunner), version pinned centrally. -->
+    <PackageReference Include="Anthropic" />
     <!-- Phase 46 — workstreams.yaml decomposition artefact + plan front-matter parser. -->
     <PackageReference Include="YamlDotNet" />
     <!-- Phase 59 Stage C — Roslyn-in-process impacted-test resolver

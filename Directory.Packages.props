@@ -138,5 +138,10 @@
          (PingResponse/timestamp schema change breaks SDK 0.3.0's
          VerifyProtocolVersionAsync at client.StartAsync). 2026-05-20. -->
     <PackageVersion Include="GitHub.Copilot.SDK" Version="1.0.0-beta.4" />
+    <!-- Anthropic's official C# SDK for Forge's Claude SDK runtime. Pinned:
+         the 13.x line sends anthropic-version 2026-10-21, and a new major can
+         change request types, so upgrades are deliberate.
+         See docs/claude-sdk/claude-sdk-runtime-design.md (D1). -->
+    <PackageVersion Include="Anthropic" Version="13.17.0" />
   </ItemGroup>
 </Project>

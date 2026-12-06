@@ -1,6 +1,7 @@
 # Claude SDK runtime on the official Anthropic C# SDK — design
 
-Status: **design** (nothing built). Companion plan:
+Status: **Stage 1 built** (SDK transport behind a setting that defaults to
+the old transport; local tests pass); live checks not run. Companion plan:
 [claude-sdk-runtime-implementation-plan.md](claude-sdk-runtime-implementation-plan.md).
 
 ## Summary
@@ -118,7 +119,9 @@ Forge yet; that waits for D9.
 *Supports:* O1. *Verified by:* T2, T3.
 
 **D3 — Keep the old transport behind a setting for one release.**
-*Choice:* `Forge:Agents:ClaudeSdkTransport` = `sdk` (default) or `http`.
+*Choice:* `Forge:Agents:ClaudeSdkTransport` = `sdk` or `http`. The default
+is `http` until the live checks (Stage 3) pass, then `sdk`; any other value
+also means `http`.
 *Why:* an operator can switch back without a deploy if the SDK behaves
 differently against the live API.
 *Tradeoff:* two code paths for one release; the old one is deleted in the
@@ -141,8 +144,11 @@ stays the same setting.
 *Why:* `2026-10-21` breaks requests that send `temperature`, `top_p` or
 `top_k`, or `citations` on user text. This runtime sends none of them, so no
 request changes.
+The 13.x SDK also sends the API key as `Authorization: Bearer <key>` instead
+of `x-api-key` (stated on the SDK's `ClientOptions.ApiKey`; seen in T4).
 *Tradeoff:* none expected. If the live check shows a problem, the SDK lets the
-version be set back explicitly.
+version be set back explicitly. E1 is the first proof that the live API
+accepts the bearer form with Forge's key.
 *Supports:* O3. *Verified by:* T4, E1.
 
 **D6 — Mark the same two cache breakpoints; drop the old beta header.**
@@ -153,12 +159,12 @@ last earlier turn, as today. Prompt caching needs no beta header.
 repeated turn).
 
 **D7 — Pass effort through the typed `OutputConfig`, including `xhigh`.**
-*Choice:* set `OutputConfig.Effort` from `AgentContext.ReasoningEffort`. The
-C# reference lists `Low`, `Medium`, `High` and `Max`; `xhigh` must be
-confirmed representable before relying on it (the effort field is an
-`ApiEnum<string, Effort>`, which may take the raw string). If it is not, the
-runtime fails a turn that asks for `xhigh` with a clear reason instead of
-dropping the setting.
+*Choice:* set `OutputConfig.Effort` from `AgentContext.ReasoningEffort`,
+trimmed and lower-cased. Confirmed 2026-12-05 against 13.17.0: the `Effort`
+enum has `Low`, `Medium`, `High`, `Xhigh` and `Max`, and the field also takes
+the raw string, so every level is sent as chosen (T1 checks `xhigh`). A level
+a model does not take comes back as a 400, which fails the turn with
+Anthropic's reason.
 *Why:* the effort must never be silently lost.
 *Supports:* O2. *Verified by:* T1.
 
@@ -181,7 +187,7 @@ It gets its own design when wanted.
 
 | ID | Result | How | Files | Depends on | Priority | Done when |
 |---|---|---|---|---|---|---|
-| B1 | Forge can call Anthropic through the SDK | Add the pinned package; register one `AnthropicClient` built from `AnthropicApiKey`, `AnthropicBaseUrl`, `MaxRetries` and a timeout | `Forge.Api.csproj` or `Directory.Packages.props`, `Program.cs` | — | P0 | Builds; client resolves from DI (T4) |
+| B1 | Forge can call Anthropic through the SDK | Add the pinned package; build an `AnthropicClient` per turn from `AnthropicApiKey`, `AnthropicBaseUrl`, `MaxRetries` and `WallClockBudget`, on the HTTP client factory's pooled connection, so a changed setting applies on the next turn without a restart | `Directory.Packages.props`, `Forge.Api.csproj`, `Agents/ClaudeSdkRunner.cs` | — | P0 | Builds; a captured request carries the configured key and endpoint (T4) |
 | B2 | Claude SDK turns run on the SDK with today's events | `ClaudeSdkRunner`: build `MessageCreateParams` (model, max tokens, cached instructions, replayed turns with the cache mark, effort); stream with `CreateStreaming`; text deltas become `Token`; usage becomes `Finished`; SDK errors become `Failed` | `Agents/ClaudeSdkRunner.cs` (new), `AgentRunnerDispatcher.cs` | B1 | P0 | T1, T2 pass |
 | B3 | Switch back without a deploy | `ClaudeSdkTransport` setting; dispatcher picks `ClaudeSdkRunner` or the old method | `AgentRunnerOptions.cs`, `AgentRunnerDispatcher.cs` | B2 | P0 | T3 passes |
 | B4 | Correct tokens and cost | Usage from `message_start` + `message_delta`, cache tokens included; Opus 4.7 price fixed | `ClaudeSdkRunner.cs`, `models.json` | B2 | P1 | T2 passes; E1 matches Anthropic's usage |
@@ -195,9 +201,9 @@ It gets its own design when wanted.
 | ID | Proves | Deliverable | What it checks |
 |---|---|---|---|
 | T1 | The request is built as today, plus effort | B2, D6, D7 | Model, max tokens, instructions with the cache mark, replayed turns with the mark on the last one, `OutputConfig.Effort` for each level, `xhigh` included or refused with a clear reason, no effort when none is chosen |
-| T2 | Stream and errors map to the same events | B2, B4, D4 | Against a recorded SSE fixture served by a local test server: the text becomes the same `Token` sequence as the old parser produced; `Finished` carries input, output and cache tokens and the cost; 429, 529, 400 and a dropped connection become `Failed` with the status and message |
+| T2 | Stream and errors map to the same events | B2, B4, D4 | Against a recorded SSE fixture played back by an in-process HTTP handler (no network): the text becomes the same `Token` sequence as the old parser produced; `Finished` carries input, output and cache tokens and the cost; 429, 529, 400 and a dropped connection become `Failed` with the status and message |
 | T3 | The setting chooses the transport | B3 | `sdk` runs `ClaudeSdkRunner`; `http` runs the old method; both give the same events for the same fixture |
-| T4 | Client and version | B1, D5 | The client resolves with the configured key and base URL; a captured request carries `anthropic-version: 2026-10-21` and no beta header |
+| T4 | Client and version | B1, D5 | A captured request goes to the configured base URL with `Authorization: Bearer <configured key>`, `anthropic-version: 2026-10-21` and no beta header; the `http` transport still sends its own version and beta header |
 
 ### Live checks against Anthropic (E)
 

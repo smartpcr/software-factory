@@ -26,7 +26,7 @@ using Microsoft.Extensions.Options;
 ///   <list type="bullet">
 ///     <item><description>Copilot · SDK — in-process <see cref="CopilotClient"/> with streaming events (default).</description></item>
 ///     <item><description>Copilot · CLI — shells out to <c>copilot</c> with the prompt on stdin, captures stdout.</description></item>
-///     <item><description>Claude · SDK — POST <c>/v1/messages</c> with streaming SSE.</description></item>
+///     <item><description>Claude · SDK — POST <c>/v1/messages</c> with streaming SSE, hand-written or through <see cref="ClaudeSdkRunner"/> (<see cref="AgentRunnerOptions.ClaudeSdkTransport"/>).</description></item>
 ///     <item><description>Claude · CLI — shells out to <c>claude --print</c>, captures stdout.</description></item>
 ///   </list>
 ///
@@ -237,6 +237,7 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
     private readonly IAuthService? ghAuth;
     private readonly ILogger<AgentRunnerDispatcher> log;
     private readonly CopilotSessionPool copilotPool;
+    private readonly ClaudeSdkRunner claudeSdk;
 
     private readonly ConcurrentDictionary<string, AgentState> agentStates = new();
 
@@ -293,6 +294,7 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
         this.ghAuth = authServices.FirstOrDefault(a => a.Kind == "github");
         this.copilotPool = copilotPool;
         this.log = log;
+        this.claudeSdk = new ClaudeSdkRunner(http, options, log);
     }
 
     public Task<AgentInvocation> StartAsync(
@@ -521,6 +523,27 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
         }
 
         yield return new AgentEvent(AgentEventKind.Started, DateTimeOffset.UtcNow);
+
+        // Forge:Agents:ClaudeSdkTransport = sdk runs the turn on Anthropic's
+        // official C# SDK (same events); anything else keeps the hand-written
+        // transport below. See docs/claude-sdk/claude-sdk-runtime-design.md.
+        if (ClaudeSdkRunner.IsSelected(this.options.Value))
+        {
+            var promptChars = prompt?.Length ?? 0;
+            await foreach (var e in this.claudeSdk.StreamAsync(
+                apiKey,
+                prompt ?? string.Empty,
+                context,
+                modelInfo,
+                (reason, inTok, outTok, outChars) => this.BuildFailedWithUsage(
+                    reason, inTok, outTok, accumulatedCostUsd: null, promptChars, outChars, context.Model),
+                ct))
+            {
+                yield return e;
+            }
+
+            yield break;
+        }
 
         // Phase 55 / Phase D (docs/forge/sloppy_guard.md) -- when the
         // caller attached an AgentMemoryHandle with PriorTurns, replay
@@ -2332,7 +2355,7 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
     private static int BackoffMs(int attempt)
         => Math.Min(2000 * (int)Math.Pow(2, attempt - 1), 30000);
 
-    private static decimal ComputeCost(Forge.Api.Contracts.ModelInfo? model, long inputTokens, long outputTokens)
+    internal static decimal ComputeCost(Forge.Api.Contracts.ModelInfo? model, long inputTokens, long outputTokens)
     {
         if (model is null) return 0m;
         var input = model.InputPricePerMTok * inputTokens / 1_000_000m;

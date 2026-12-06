@@ -1,6 +1,7 @@
 # Claude SDK runtime on the official Anthropic C# SDK — implementation plan
 
-Status: **plan** (nothing built). Design:
+Status: **Stage 1 built and locally tested**; its `manual` check and
+Stages 2–4 open. Design:
 [claude-sdk-runtime-design.md](claude-sdk-runtime-design.md). Outcome (O),
 decision (D), deliverable (B), test (T) and live-check (E) IDs refer to the
 design.
@@ -32,8 +33,10 @@ events, chosen by a setting that defaults to the old transport.
 
 1. Add the `Anthropic` package, pinned to the newest 13.x, with a comment on
    why it is pinned (D1).
-2. Register one `AnthropicClient` in DI from `AnthropicApiKey`,
-   `AnthropicBaseUrl` and `MaxRetries`, with the runner's timeout (B1).
+2. Build an `AnthropicClient` per turn from `AnthropicApiKey`,
+   `AnthropicBaseUrl`, `MaxRetries` and `WallClockBudget`, on the HTTP
+   client factory's pooled connection (B1). Per turn rather than one DI
+   singleton, so a changed key or endpoint applies without a restart.
 3. Add `ClaudeSdkTransport` (`http` | `sdk`, default `http`) to
    `AgentRunnerOptions` (B3).
 4. Create `Agents/ClaudeSdkRunner.cs` with a pure `BuildParams(AgentContext,
@@ -59,16 +62,40 @@ events, chosen by a setting that defaults to the old transport.
 15. Record an SSE fixture for the local tests (a short reply from the live
     API or Anthropic's documented event sequence), stored under
     `Forge.Api.Tests/Fixtures`.
-16. T3: run both transports against the fixture served by a local test
-    server; assert the same events.
+16. T3: run both transports against the fixture played back by an
+    in-process HTTP handler; assert the same events.
 17. T4: assert the captured request headers (`anthropic-version:
-    2026-10-21`, no beta header) and the client's key and base URL.
+    2026-10-21`, no beta header, `Authorization: Bearer` with the
+    configured key) and the configured base URL.
 18. Build, and run the new tests and the existing runtime tests.
 
 *Exit evidence:* build commit; T1, T3, T4 results; the note from step 9; a
 `manual` check that a Forge restart with the default `http` setting still
 runs a Claude SDK turn as before. "Built" here is not "done": the live checks
 are in Stage 3.
+
+*Recorded 2026-12-05 (Stage 1 build, uncommitted at the time of writing):*
+- Package: `Anthropic` 13.17.0, the newest on nuget.org that day.
+- Step 9: `xhigh` is sendable. 13.17.0's `Effort` enum has `Xhigh`, and the
+  field takes the raw string; T1 checks every level.
+- Found while building: the 13.x SDK sends the key as `Authorization: Bearer`,
+  not `x-api-key` (design D5). E1 must show the live API accepts it.
+- Done early from Stage 2: input tokens are read from the stream's start
+  event as well as its delta event. Cache tokens and their cost stay in
+  Stage 2.
+- Fixture: Anthropic's documented event sequence (message start, a ping,
+  three text deltas, message delta with usage, message stop), not a live
+  recording, so no money was spent.
+- Tests: `ClaudeSdkRunnerTests` 18/18 pass (T1 request shape and every effort
+  level, T3 same events on both transports plus a 400 that fails with status,
+  message and request id, T4 headers). `WorkstreamAgentOverrideTests`,
+  `Phase74ConcurrentDispatchGuardTests`, `Phase58GeneratorCapTests` and
+  `CopilotMemoryStoreTests` pass. Three failures in `AgentSalaryAndLedgerTests` (2)
+  and `AgentRuntimeTests` (1) are in seeded-data and auth checks that never
+  reach the Claude runtime; they match the failures already seen with the
+  uncommitted test-factory changes in the working tree.
+- `manual` check: not done. It needs a Forge.Api restart (operator approval)
+  and a configured Anthropic key.
 
 ## Stage 2 — token counts and cost (P1)
 
@@ -122,7 +149,7 @@ production without a switch back.
 
 | Stage | Design | Built | Local tests | Live acceptance |
 |---|---|---|---|---|
-| 1 | done | not started | — | — |
+| 1 | done | built; `manual` check open | T1, T3, T4 pass | — |
 | 2 | done | not started | — | — |
 | 3 | done | — | — | not started |
 | 4 | done | not started | — | — |
