@@ -637,6 +637,7 @@ export function WorkstreamConversationPane({ workstreamId, wsStatus }: Props) {
             loadingOlder={loadingOlder}
             totalCount={transcriptTotalCount}
             onLoadOlder={() => void useTaskLiveStore.getState().loadOlderEvents(workstreamId)}
+            onLoadThrough={(id) => void useTaskLiveStore.getState().loadOlderEvents(workstreamId, id)}
           />
         </div>
       ) : (

@@ -109,6 +109,8 @@ export interface TrajGroup {
 
 export interface TrajTurn {
   id: string;
+  /** Id of the event that opened the turn (its iteration marker); its steps are loaded once the window starts at or before it. */
+  startId: number;
   iter: number | null;
   label: string;
   score: number | null;
@@ -327,7 +329,7 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[], options?
 
   const newTurn = (iter: number | null, at: number | null, firstId: number): TrajTurn => {
     const t: TrajTurn = {
-      id: `turn:${firstId}`, iter, label: iter === null ? 'Before the first iteration' : `Iteration ${iter}`,
+      id: `turn:${firstId}`, startId: firstId, iter, label: iter === null ? 'Before the first iteration' : `Iteration ${iter}`,
       score: null, verdict: null, costUsd: null, startedAt: at, endedAt: at, groups: [],
     };
     turns.push(t);

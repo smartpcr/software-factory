@@ -280,6 +280,145 @@ interface TaskLiveEntry {
   windowStartId?: number | null;
   /** The work item's first event id, when the server reported it. */
   firstEventId?: number | null;
+  /** Open runs of streamed fragments at the end of the transcript, per agent. */
+  runs?: FragmentRuns;
+  /** Set once the reader pages back: the cap then leaves the loaded events alone. */
+  keepLoaded?: boolean;
+}
+
+/**
+ * Kinds the server pins in every snapshot and never evicts
+ * (TaskChannel.NeverEvictKinds): the live cap keeps them too, so the
+ * iterations and their prompts stay listed however long a run streams.
+ */
+const PINNED_KINDS: ReadonlySet<string> = new Set([
+  'task.prompt', 'task.delegated',
+  'task.iteration.started', 'task.iteration.scored', 'task.iteration.passed', 'task.iteration.rejected',
+  'task.iteration.iterated', 'task.iteration.stalled',
+  'task.build-gate.passed', 'task.build-gate.failed', 'task.build-gate.skipped',
+  'task.build-failed.detected', 'task.build-failed.aborted',
+  'task.test-gate.passed', 'task.test-gate.failed', 'task.test-gate.skipped',
+  'task.started', 'task.finished', 'task.turn-summary', 'task.review-fix.committed',
+  'task.pre-merge-gate.passed', 'task.pre-merge-gate.failed',
+]);
+
+interface FragmentRun { kind: string; firstId: number; lastId: number; text: string }
+export type FragmentRuns = Readonly<Record<string, FragmentRun>>;
+
+/** The streamed model output kinds (TranscriptTimeline.IsFragment). */
+function isFragmentKind(kind: string): boolean {
+  return kind === 'task.reasoning' || kind === 'task.token' || kind === 'story.agent-reasoning' || kind === 'story.agent-token';
+}
+
+function fragmentText(e: TaskTranscriptEvent): string {
+  const p = e.payload as Record<string, unknown> | null;
+  if (p && typeof p === 'object') {
+    if (typeof p.text === 'string') return p.text;
+    if (typeof p.delta === 'string') return p.delta;
+  }
+  return '';
+}
+
+/**
+ * Steps the open runs over `e` as TranscriptTimeline.MergeFragmentRuns does.
+ * `fold` is the run `e` extends when that run already holds two events, whose
+ * last one must then fold into its first.
+ */
+function stepRuns(runs: FragmentRuns, e: TaskTranscriptEvent): { runs: FragmentRuns; fold: FragmentRun | null } {
+  const key = e.agentId ?? '';
+  const next: Record<string, FragmentRun> = { ...runs };
+  if (!isFragmentKind(e.kind)) {
+    delete next[key];
+    return { runs: next, fold: null };
+  }
+  const text = fragmentText(e);
+  const run = runs[key];
+  if (run && run.kind === e.kind) {
+    // A reply's closing event repeats the whole reply: it ends the run and
+    // stands alone, and fragments after it start another run.
+    const repeatsWhole = (e.kind === 'task.token' || e.kind === 'story.agent-token')
+      && run.text.length > 0 && text.length >= run.text.length && text.startsWith(run.text);
+    if (repeatsWhole) {
+      delete next[key];
+      return { runs: next, fold: null };
+    }
+    next[key] = { ...run, lastId: e.id, text: run.text + text };
+    return { runs: next, fold: run.firstId === run.lastId ? null : run };
+  }
+  next[key] = { kind: e.kind, firstId: e.id, lastId: e.id, text };
+  return { runs: next, fold: null };
+}
+
+/** The runs still open at the end of `events`, for appending live events after them. */
+export function openFragmentRuns(events: readonly TaskTranscriptEvent[]): FragmentRuns {
+  let runs: FragmentRuns = {};
+  for (const e of events) runs = stepRuns(runs, e).runs;
+  return runs;
+}
+
+/**
+ * Appends a live event in the form the server pages the transcript in: a run
+ * of streamed fragments from one agent is held as its first event, carrying
+ * the text of all but the last fragment, and its latest fragment. A live run
+ * writes several fragments a second (4,171 of the 4,392 events of DSH-M4 9.2's
+ * first 13 minutes); kept raw, they pushed the iteration markers, the prompts
+ * and every page loaded with "Load earlier events" out of the cap in minutes.
+ */
+export function appendMerged(
+  transcript: readonly TaskTranscriptEvent[],
+  runs: FragmentRuns,
+  evt: TaskTranscriptEvent,
+): { transcript: TaskTranscriptEvent[]; runs: FragmentRuns } {
+  const stepped = stepRuns(runs, evt);
+  const run = stepped.fold;
+  if (run) {
+    let firstIdx = -1;
+    let lastIdx = -1;
+    for (let i = transcript.length - 1; i >= 0 && (firstIdx < 0 || lastIdx < 0); i--) {
+      if (transcript[i].id === run.lastId) lastIdx = i;
+      if (transcript[i].id === run.firstId) firstIdx = i;
+    }
+    if (firstIdx >= 0 && lastIdx > firstIdx) {
+      const first = transcript[firstIdx];
+      const payload = first.payload && typeof first.payload === 'object' ? first.payload as Record<string, unknown> : {};
+      const next = transcript.slice();
+      next[firstIdx] = { ...first, payload: { ...payload, text: fragmentText(first) + fragmentText(transcript[lastIdx]) } };
+      next.splice(lastIdx, 1);
+      next.push(evt);
+      return { transcript: next, runs: stepped.runs };
+    }
+    // The run's start is no longer loaded: the event starts a new run.
+    return { transcript: [...transcript, evt], runs: { ...stepped.runs, [evt.agentId ?? '']: { kind: evt.kind, firstId: evt.id, lastId: evt.id, text: fragmentText(evt) } } };
+  }
+  return { transcript: [...transcript, evt], runs: stepped.runs };
+}
+
+/**
+ * Drops the oldest events once the transcript passes `cap`, down to `cap`
+ * less a margin so it does not trim on every event, keeping pinned kinds.
+ * Returns null when nothing is dropped; else the kept events, the new start
+ * of the contiguous window and the oldest dropped id.
+ */
+export function trimToCap(
+  transcript: readonly TaskTranscriptEvent[],
+  cap: number,
+): { transcript: TaskTranscriptEvent[]; windowStartId: number | null; droppedMinId: number } | null {
+  if (transcript.length <= cap) return null;
+  let excess = transcript.length - Math.floor(cap * 0.8);
+  const kept: TaskTranscriptEvent[] = [];
+  let droppedMinId = Infinity;
+  let windowStartId: number | null = null;
+  for (const e of transcript) {
+    if (excess > 0 && !PINNED_KINDS.has(e.kind)) {
+      excess--;
+      if (e.id < droppedMinId) droppedMinId = e.id;
+      continue;
+    }
+    if (windowStartId === null && !PINNED_KINDS.has(e.kind) && excess === 0) windowStartId = e.id;
+    kept.push(e);
+  }
+  if (!Number.isFinite(droppedMinId)) return null;
+  return { transcript: kept, windowStartId, droppedMinId };
 }
 
 /**
@@ -306,7 +445,8 @@ interface TaskLiveStore {
   resetEntry: (workItemId: string) => void;
   attach: (workItemId: string) => void;
   detach: (workItemId: string) => void;
-  loadOlderEvents: (workItemId: string) => Promise<void>;
+  /** Pages back one page, or with `untilId` until the loaded window starts at or before that event. */
+  loadOlderEvents: (workItemId: string, untilId?: number) => Promise<void>;
 }
 
 const TRANSCRIPT_CAP = 1000;
@@ -456,6 +596,8 @@ export const useTaskLiveStore = create<TaskLiveStore>((set, get) => ({
             loadingOlder: false,
             windowStartId: snap.transcriptWindowStartId ?? null,
             firstEventId: snap.transcriptFirstId ?? null,
+            runs: openFragmentRuns([...fetched, ...arrivedDuringFetch]),
+            keepLoaded: false,
           },
         },
       });
@@ -481,7 +623,19 @@ export const useTaskLiveStore = create<TaskLiveStore>((set, get) => ({
 
   appendEvent: (workItemId, evt) => {
     const cur = get().entries[workItemId] ?? { snapshot: null, transcript: [], worktree: null, loading: false, lastEventId: 0, refCount: 0, transcriptTotalCount: 0, loadingOlder: false };
-    const next = cur.transcript.length >= TRANSCRIPT_CAP ? [...cur.transcript.slice(-TRANSCRIPT_CAP + 1), evt] : [...cur.transcript, evt];
+    const appended = appendMerged(cur.transcript, cur.runs ?? {}, evt);
+    let next = appended.transcript;
+    let windowStartId = cur.windowStartId;
+    let firstEventId = cur.firstEventId;
+    // The cap moves the window's start forward so the views mark the
+    // dropped stretch and can page it back; once the reader has paged back,
+    // what they loaded stays.
+    const trimmed = cur.keepLoaded ? null : trimToCap(next, TRANSCRIPT_CAP);
+    if (trimmed) {
+      next = trimmed.transcript;
+      windowStartId = trimmed.windowStartId ?? windowStartId;
+      firstEventId = firstEventId ?? trimmed.droppedMinId;
+    }
     // Patch snapshot agent/crew fields from lifecycle events that carry
     // authoritative identifiers. Fixes the "—" generator glitch after
     // restart: the initial snapshot is fetched before the agent picks up,
@@ -649,7 +803,7 @@ export const useTaskLiveStore = create<TaskLiveStore>((set, get) => ({
       ) {
         scheduleSnapshotRefetch(workItemId);
       }
-      set({ entries: { ...get().entries, [workItemId]: { ...cur, snapshot: snap, transcript: next, lastEventId: Math.max(cur.lastEventId, evt.id), transcriptTotalCount: cur.transcriptTotalCount + 1 } } });
+      set({ entries: { ...get().entries, [workItemId]: { ...cur, snapshot: snap, transcript: next, runs: appended.runs, windowStartId, firstEventId, lastEventId: Math.max(cur.lastEventId, evt.id), transcriptTotalCount: cur.transcriptTotalCount + 1 } } });
   },
 
   applyWorktree: (workItemId, snap) => {
@@ -700,44 +854,53 @@ export const useTaskLiveStore = create<TaskLiveStore>((set, get) => ({
     }
   },
 
-  loadOlderEvents: async (workItemId) => {
+  loadOlderEvents: async (workItemId, untilId) => {
     const cur = get().entries[workItemId];
     if (!cur || cur.loadingOlder) return;
-    // Page back from the start of the loaded window. The oldest loaded id is
-    // only a fallback: pinned prompts older than the window would make the
-    // page skip everything between them and the window.
-    const oldestId = cur.transcript.reduce((min, e) => (typeof e.id === 'number' && e.id < min ? e.id : min), Infinity);
-    const before = cur.windowStartId ?? (isFinite(oldestId) ? oldestId : null);
-    if (before === null) return;
-    set({ entries: { ...get().entries, [workItemId]: { ...cur, loadingOlder: true } } });
+    // From here on the cap leaves the loaded events alone, or the page would
+    // be dropped again by the next streamed fragment.
+    set({ entries: { ...get().entries, [workItemId]: { ...cur, loadingOlder: true, keepLoaded: true } } });
     try {
-      const result = await forgeApi.getWorkItemTranscript(workItemId, { before, limit: 500, order: 'desc' });
-      const events = (result.events ?? []) as TaskTranscriptEvent[];
-      if (events.length === 0) {
-        // Nothing before the window: it starts at the first event.
+      // One page, or with `untilId` (an iteration opened in the trajectory)
+      // pages until the window starts at or before it.
+      for (let page = 0; page < 50; page++) {
         const at = get().entries[workItemId]!;
-        set({ entries: { ...get().entries, [workItemId]: { ...at, loadingOlder: false, windowStartId: result.firstId ?? at.firstEventId ?? at.windowStartId, firstEventId: result.firstId ?? at.firstEventId } } });
-        return;
-      }
-      const existing = get().entries[workItemId]!;
-      const existingIds = new Set(existing.transcript.map((e) => e.id));
-      const newEvents = events.filter((e) => !existingIds.has(e.id));
-      // In id order: the page lands between the pinned events and the window.
-      const merged = [...newEvents, ...existing.transcript].sort((a, b) => a.id - b.id);
-      set({
-        entries: {
-          ...get().entries,
-          [workItemId]: {
-            ...existing,
-            transcript: merged,
-            loadingOlder: false,
-            transcriptTotalCount: result.totalCount ?? existing.transcriptTotalCount,
-            windowStartId: result.windowStartId ?? events.reduce((min, e) => (e.id < min ? e.id : min), Infinity),
-            firstEventId: result.firstId ?? existing.firstEventId,
+        // Page back from the start of the loaded window. The oldest loaded id
+        // is only a fallback: pinned prompts older than the window would make
+        // the page skip everything between them and the window.
+        const oldestId = at.transcript.reduce((min, e) => (typeof e.id === 'number' && e.id < min ? e.id : min), Infinity);
+        const before = at.windowStartId ?? (isFinite(oldestId) ? oldestId : null);
+        if (before === null || (untilId !== undefined && before <= untilId)) break;
+        if (at.windowStartId != null && at.firstEventId != null && at.windowStartId <= at.firstEventId) break;
+        const result = await forgeApi.getWorkItemTranscript(workItemId, { before, limit: untilId === undefined ? 500 : 2000, order: 'desc' });
+        const events = (result.events ?? []) as TaskTranscriptEvent[];
+        const existing = get().entries[workItemId]!;
+        if (events.length === 0) {
+          // Nothing before the window: it starts at the first event.
+          set({ entries: { ...get().entries, [workItemId]: { ...existing, windowStartId: result.firstId ?? existing.firstEventId ?? existing.windowStartId, firstEventId: result.firstId ?? existing.firstEventId } } });
+          break;
+        }
+        const existingIds = new Set(existing.transcript.map((e) => e.id));
+        const newEvents = events.filter((e) => !existingIds.has(e.id));
+        // In id order: the page lands between the pinned events and the window.
+        const merged = [...newEvents, ...existing.transcript].sort((a, b) => a.id - b.id);
+        set({
+          entries: {
+            ...get().entries,
+            [workItemId]: {
+              ...existing,
+              transcript: merged,
+              transcriptTotalCount: result.totalCount ?? existing.transcriptTotalCount,
+              windowStartId: result.windowStartId ?? events.reduce((min, e) => (e.id < min ? e.id : min), Infinity),
+              firstEventId: result.firstId ?? existing.firstEventId,
+            },
           },
-        },
-      });
+        });
+        if (untilId === undefined) break;
+      }
     } catch {
+      // The button stays for another try.
+    } finally {
       set({ entries: { ...get().entries, [workItemId]: { ...get().entries[workItemId]!, loadingOlder: false } } });
     }
   },

@@ -691,6 +691,7 @@ export function LiveExecutionView(): JSX.Element {
                 loadingOlder={loadingOlder}
                 totalCount={transcriptTotalCount}
                 onLoadOlder={() => void useTaskLiveStore.getState().loadOlderEvents(workItemId)}
+                onLoadThrough={(id) => void useTaskLiveStore.getState().loadOlderEvents(workItemId, id)}
               />
             )}
           </div>

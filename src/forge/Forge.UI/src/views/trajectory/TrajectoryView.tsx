@@ -20,6 +20,8 @@ interface Props {
   hasOlder?: boolean;
   loadingOlder?: boolean;
   onLoadOlder?: () => void;
+  /** Pages back until the loaded window starts at or before this event id. */
+  onLoadThrough?: (eventId: number) => void;
   totalCount?: number;
   /**
    * Oldest event id of the loaded contiguous window. Events before it in
@@ -122,7 +124,7 @@ function useTimeline(workItemId: string, events: readonly TaskTranscriptEvent[])
   return timeline;
 }
 
-export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onLoadOlder, totalCount, windowStartId }: Props): JSX.Element {
+export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onLoadOlder, onLoadThrough, totalCount, windowStartId }: Props): JSX.Element {
   const traj = useMemo(
     () => buildTrajectory(events, { windowStartId: hasOlder ? windowStartId ?? null : null }),
     [events, windowStartId, hasOlder],
@@ -150,6 +152,17 @@ export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onL
   // kinds (worktree ticks are hidden from the start) only drops rows.
   const searching = query.trim().length > 0 || focus !== null;
   const filtering = searching || hidden.size > 0;
+
+  // An open iteration shows all its steps: when it starts before the loaded
+  // window (only its pinned marker is here), page back to its start. Not
+  // while searching, which opens every iteration.
+  const windowFrom = hasOlder ? windowStartId ?? null : null;
+  const needFrom = windowFrom === null || searching ? null : traj.turns
+    .filter((t) => t.startId < windowFrom && isTurnOpen(t))
+    .reduce<number | null>((min, t) => (min === null || t.startId < min ? t.startId : min), null);
+  useEffect(() => {
+    if (needFrom !== null && onLoadThrough) onLoadThrough(needFrom);
+  }, [needFrom, windowFrom]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const visible = (r: TrajRecord): boolean =>
     !hidden.has(r.kind)

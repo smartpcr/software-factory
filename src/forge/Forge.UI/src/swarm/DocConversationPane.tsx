@@ -652,6 +652,7 @@ export function DocConversationPane({ storyId, docId }: Props) {
               loadingOlder={loadingOlder}
               totalCount={transcriptTotalCount}
               onLoadOlder={() => void useTaskLiveStore.getState().loadOlderEvents(workItemId)}
+              onLoadThrough={(id) => void useTaskLiveStore.getState().loadOlderEvents(workItemId, id)}
             />
           ) : (
             <div className="live-exec__empty">{loading ? 'Loading…' : 'No events yet.'}</div>
