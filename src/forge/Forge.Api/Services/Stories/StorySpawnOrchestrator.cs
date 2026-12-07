@@ -99,6 +99,9 @@ public sealed class StorySpawnOrchestrator
     /// </summary>
     private readonly ConcurrentDictionary<string, Task> workstreamRuns = new(StringComparer.Ordinal);
 
+    // Open deferred-gap count DriveDoneAsync last reported per spawn.
+    private readonly ConcurrentDictionary<string, int> storyCloseBlockedCounts = new(StringComparer.Ordinal);
+
     /// <summary>Per spawn: the slots that cap its impl runs at <see cref="MaxImplRunsPerSpawn"/>.</summary>
     private readonly ConcurrentDictionary<string, SemaphoreSlim> implSlots = new(StringComparer.Ordinal);
 
@@ -6203,6 +6206,32 @@ public sealed class StorySpawnOrchestrator
         // ticks must hit this short-circuit so we don't re-emit story-closed
         // every 15 s.
         if (story.State is "closed" or "resolved") return false;
+
+        // Work a stage passed without (DeferredGaps) keeps the story open until
+        // the operator closes each item. Report only when the count changes, so
+        // the 15 s tick does not repeat it.
+        var openGaps = await DeferredGaps.OpenAsync(db, story.Id, ct);
+        if (openGaps.Count > 0)
+        {
+            if (this.storyCloseBlockedCounts.TryGetValue(spawn.Id, out var reported) && reported == openGaps.Count) return false;
+            this.storyCloseBlockedCounts[spawn.Id] = openGaps.Count;
+            this.logger?.LogInformation(
+                "Story {StoryId} stays open: {Count} deferred gap(s) are open.", story.Id, openGaps.Count);
+            if (this.taskChannel is not null)
+            {
+                await this.taskChannel.EmitAsync(story.Id, "story.close-blocked", new
+                {
+                    spawnId = spawn.Id,
+                    openDeferredGaps = openGaps.Count,
+                    items = openGaps.Take(50).Select(g => new { id = g.Id, title = g.Title }).ToList(),
+                    note = "Every stage is done, but stages passed with deferred gaps that are still open. Close each item once it is fixed or accepted; the story then closes.",
+                }, ct: ct);
+            }
+
+            return false;
+        }
+
+        this.storyCloseBlockedCounts.TryRemove(spawn.Id, out _);
 
         // `story` is the WorkItemRow loaded (or synthesised) by RunOneStepAsync.
         // For ProductStory-sourced spawns the synthetic row is stamped with

@@ -1942,6 +1942,23 @@ public sealed class DeliverableLoop : IDeliverableLoop
                     finalScore: lastScore.Score,
                     ct);
                 await this.EmitAsync(request.WorkItemId, "task.iteration.passed", new { iter, score = lastScore.Score }, ct);
+
+                // What the stage passed without becomes open work under its
+                // story (DeferredGaps); the story does not close while any is open.
+                try
+                {
+                    var opened = await Forge.Api.Services.Stories.DeferredGaps.RecordAsync(
+                        this.db, request.WorkItemId, iter, lastScore.Score, lastScore.Notes, ct);
+                    if (opened > 0)
+                    {
+                        await this.EmitAsync(request.WorkItemId, "task.deferred-gaps.opened", new { iter, opened }, ct);
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    await this.EmitAsync(request.WorkItemId, "task.deferred-gaps.failed", new { iter, error = ex.Message }, ct);
+                }
+
                 return new DeliverableLoopResult(verdict, iter, lastScore.Score, rowIds, totalCost);
             }
 
