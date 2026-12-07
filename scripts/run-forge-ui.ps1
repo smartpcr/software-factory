@@ -119,8 +119,11 @@ function Get-ServerProcesses {
     # every dotnet process — the latter triggers a per-process lookup and
     # crawls when hundreds of stray dotnet build-server nodes are alive
     # (observed 2026-05-21: ~700 leaked nodes made -Stop hang for minutes).
+    # Exclude Forge.Api.Tests: `dotnet test src/forge/Forge.Api.Tests/...` and
+    # its vstest host also contain "Forge.Api", and a restart used to kill an
+    # in-flight test run along with the server.
     Get-CimInstance Win32_Process -Filter "Name='dotnet.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -like "*Forge.Api*" } |
+        Where-Object { $_.CommandLine -like "*Forge.Api*" -and $_.CommandLine -notlike "*Forge.Api.Tests*" } |
         ForEach-Object {
             if ($procs.Id -notcontains $_.ProcessId) {
                 $p = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
