@@ -390,9 +390,15 @@ public sealed class PlanReconciler
         try
         {
             var artifactJson = await BuildArtifactJsonAsync(control, db, spawn.Id, planByAnchor, ct);
-            spawn.DecompositionJson = artifactJson;
-            spawn.UpdatedAt = DateTimeOffset.UtcNow;
-            await db.SaveChangesAsync(ct);
+            // Stamp UpdatedAt only on a real change: the scheduler reconciles
+            // every spawn each tick, and the spawn list sorts by UpdatedAt, so
+            // an unconditional stamp reshuffled that list on every refresh.
+            if (!string.Equals(spawn.DecompositionJson, artifactJson, StringComparison.Ordinal))
+            {
+                spawn.DecompositionJson = artifactJson;
+                spawn.UpdatedAt = DateTimeOffset.UtcNow;
+                await db.SaveChangesAsync(ct);
+            }
 
             // A plan read from the base branch has no plan branch to write the
             // artifact to; committing would recreate the deleted branch.
