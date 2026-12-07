@@ -53,10 +53,17 @@ public class Phase22AssignedAgentTests
         ExecutionStatus = ExecutionStatuses.Idle,
     };
 
-    private static HttpClient AuthedClient(ForgeWebApplicationFactory f, string user = "po@forge.local")
+    // Signed in as the factory's default operator.
+    private static HttpClient AuthedClient(ForgeWebApplicationFactory f) => f.CreateClient();
+
+    // Signed in as userId, a product owner of the default product. The server
+    // takes the acting user only from the session (headers never identify an
+    // operator), so tests of who did something sign that user in.
+    private static async Task<HttpClient> OperatorClientAsync(ForgeWebApplicationFactory f, string userId)
     {
-        var c = f.CreateClient();
-        c.DefaultRequestHeaders.Add("X-Forge-User", user);
+        await f.EnrollAsync(userId, productId: ForgeSeed.DefaultProductId);
+        var c = await f.PairedClientAsync(userId);
+        c.DefaultRequestHeaders.Add(ProductScope.HeaderName, ForgeSeed.DefaultProductId);
         return c;
     }
 
@@ -517,7 +524,7 @@ public class Phase22AssignedAgentTests
     public async Task POST_Assignment_Sets_AssignedBy_To_User()
     {
         using var factory = new ForgeWebApplicationFactory();
-        using var client = AuthedClient(factory, "reviewer@forge.local");
+        using var client = await OperatorClientAsync(factory, "reviewer@forge.local");
 
         var createBody = new { id = "post-by-1", track = "dev", type = "task", title = "AssignedBy test" };
         await client.PostAsJsonAsync("/api/work-items", createBody, JsonOpts);
@@ -936,10 +943,10 @@ public class Phase22AssignedAgentTests
     }
 
     [Fact]
-    public async Task Restart_Records_AssignedBy_From_User_Header()
+    public async Task Restart_Records_AssignedBy_From_Signed_In_User()
     {
         using var factory = new ForgeWebApplicationFactory();
-        using var client = AuthedClient(factory, "ops-lead@forge.local");
+        using var client = await OperatorClientAsync(factory, "ops-lead@forge.local");
 
         var createBody = new { id = "rst-user", track = "dev", type = "task", title = "Restart user" };
         await client.PostAsJsonAsync("/api/work-items", createBody, JsonOpts);
