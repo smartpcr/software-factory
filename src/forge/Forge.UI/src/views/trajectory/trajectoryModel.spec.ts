@@ -5,7 +5,7 @@
 import { describe, expect, it } from 'vitest';
 import type { TaskTranscriptEvent } from '@/realtime/useTaskLiveStore';
 import {
-  barLabel, batchFamily, buildTrajectory, commandActivity, mergeEvents, normalizeKind, recordMatches, recordOverlaps, toolCallSummary, toolFamily, toolTally,
+  barLabel, batchFamily, buildTrajectory, commandActivity, findLedgerRecord, firstEventId, mergeEvents, normalizeKind, recordMatches, recordOverlaps, toolCallSummary, toolFamily, toolTally,
 } from './trajectoryModel';
 
 let id = 100;
@@ -427,6 +427,29 @@ describe('buildTrajectory with an unloaded stretch', () => {
     expect(barLabel(w)).toBe('web_fetch · 1m 34s');
     expect(barLabel(b, T0 + 160_000)).toBe('build · 1m 0s · running');
     expect(b.cutOff).toBeUndefined();
+  });
+
+  it('finds the ledger row of a bar drawn from the thinned timeline', () => {
+    // The lanes see only the edges of an answer's fragments; the ledger sees
+    // them all, so the answer can start at a different event.
+    const full = [
+      ev('task.started', 0, gen()),
+      ev('task.reasoning', 5, gen({ text: 'I ' })),
+      ev('task.reasoning', 5, gen({ text: 'check' })),
+      ev('task.toolcall', 9, gen({ toolName: 'powershell', toolCallId: 'p1', toolPayload: '{"command":"go test ./..."}' })),
+      ev('task.toolresult', 12, gen({ toolCallId: 'p1', toolPayload: '{"content":"ok"}' })),
+    ];
+    const ledger = buildTrajectory(full);
+    const lanes = buildTrajectory([full[0], full[2], full[3], full[4]]);
+    const laneAnswer = lanes.records.find((r) => r.kind === 'assistant')!;
+    const ledgerAnswer = ledger.records.find((r) => r.kind === 'assistant')!;
+    expect(laneAnswer.id).not.toBe(ledgerAnswer.id);
+    expect(findLedgerRecord(laneAnswer, ledger.records)).toBe(ledgerAnswer);
+    const laneCall = lanes.records.find((r) => r.toolCallId === 'p1')!;
+    expect(findLedgerRecord(laneCall, ledger.records)?.toolCallId).toBe('p1');
+    expect(firstEventId(laneCall)).toBe(full[3].id);
+    // Not loaded in the ledger: no row, so the view pages back to it.
+    expect(findLedgerRecord(laneAnswer, buildTrajectory([full[3], full[4]]).records)).toBeNull();
   });
 
   it('closes a run Forge.Api stopped under, in the run\'s own iteration', () => {

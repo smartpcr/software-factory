@@ -8,7 +8,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { forgeApi } from '@/api/forgeApi';
 import type { TaskTranscriptEvent } from '@/realtime/useTaskLiveStore';
 import {
-  LONG_CALL_MS, buildTrajectory, formatDuration, formatTokens, mergeEvents, recordMatches, recordOverlaps, toolFamily,
+  LONG_CALL_MS, buildTrajectory, findLedgerRecord, firstEventId, formatDuration, formatTokens, mergeEvents, recordMatches, recordOverlaps, toolFamily,
   type TrajGroup, type TrajKind, type TrajRecord, type TrajStep, type TrajTurn,
 } from './trajectoryModel';
 import { TrajectoryOverview, interruptTitle, runTitle, type OverviewLane, type OverviewRun } from './TrajectoryOverview';
@@ -213,16 +213,40 @@ export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onL
     if (el) following.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
   };
 
-  // Selecting a bar in the overview opens its iteration and scrolls its row into view.
+  // Selecting a bar in the overview opens its iteration and scrolls its row
+  // into view. The lanes draw the whole run but the ledger holds only the
+  // loaded window, so a bar from earlier pages back to its first event and is
+  // revealed when it arrives; its row is matched by id, else by what it is.
+  const revealed = useRef<string | null>(null);
+  const pagedFor = useRef<string | null>(null);
   useEffect(() => {
-    if (!selectedId) return;
+    if (!selectedId) { revealed.current = null; return; }
+    if (revealed.current === selectedId) return;
+    const inLedger = traj.records.find((r) => r.id === selectedId);
+    const laneRec = inLedger ? null : laneTraj.records.find((r) => r.id === selectedId) ?? null;
+    const match = inLedger ?? (laneRec ? findLedgerRecord(laneRec, traj.records) : null);
+    if (!match) {
+      const first = laneRec ? firstEventId(laneRec) : null;
+      if (first !== null && hasOlder && onLoadThrough && pagedFor.current !== selectedId) {
+        pagedFor.current = selectedId;
+        onLoadThrough(first);
+      }
+      return;
+    }
+    if (match.id !== selectedId) { setSelectedId(match.id); return; }
+    revealed.current = selectedId;
+    following.current = false;
     const turn = traj.turns.find((t) => t.groups.some((g) => g.steps.some((s) => flatten(s.records).some((r) => r.id === selectedId))));
     if (turn && !isTurnOpen(turn)) setTurnOpen((m) => ({ ...m, [turn.id]: true }));
-    requestAnimationFrame(() => {
+    // The row exists once the opened iteration has rendered.
+    let tries = 0;
+    const scroll = () => {
       const row = ledgerRef.current?.querySelector(`[data-record-id="${CSS.escape(selectedId)}"]`);
-      row?.scrollIntoView({ block: 'nearest' });
-    });
-  }, [selectedId]); // eslint-disable-line react-hooks/exhaustive-deps
+      if (row) row.scrollIntoView({ block: 'nearest' });
+      else if (tries++ < 20) requestAnimationFrame(scroll);
+    };
+    requestAnimationFrame(scroll);
+  }, [selectedId, traj]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const kindCounts = useMemo(() => {
     const m = new Map<TrajKind, number>();

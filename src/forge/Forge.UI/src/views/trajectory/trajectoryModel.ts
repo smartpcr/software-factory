@@ -876,6 +876,27 @@ export function mergeEvents(a: readonly TaskTranscriptEvent[], b: readonly TaskT
   return [...byId.values()].sort((x, y) => x.id - y.id);
 }
 
+/** The id of the oldest event a record was built from, or null when it has none. */
+export function firstEventId(r: TrajRecord): number | null {
+  return r.events.reduce<number | null>((min, e) => (min === null || e.id < min ? e.id : min), null);
+}
+
+/**
+ * The ledger's record for a record of the lanes. The lanes are built from the
+ * server's thinned timeline, so the same answer can start at a different
+ * event there; a call is matched by its call id, anything else by its kind,
+ * agent and start time.
+ */
+export function findLedgerRecord(lane: TrajRecord, ledger: readonly TrajRecord[]): TrajRecord | null {
+  const byId = ledger.find((r) => r.id === lane.id);
+  if (byId) return byId;
+  if (lane.toolCallId) return ledger.find((r) => r.toolCallId === lane.toolCallId) ?? null;
+  const near = (a: number | null | undefined, b: number | null | undefined) =>
+    a != null && b != null && Math.abs(a - b) <= 1000;
+  return ledger.find((r) => r.kind === lane.kind && r.agentId === lane.agentId
+    && (near(r.startedAt, lane.startedAt) || near(r.firstOutputAt, lane.firstOutputAt))) ?? null;
+}
+
 /** Case-insensitive search over everything a record shows or holds. */
 export function recordMatches(r: TrajRecord, q: string): boolean {
   if (!q) return true;
