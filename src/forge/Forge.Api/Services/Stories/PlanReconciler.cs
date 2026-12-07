@@ -30,7 +30,7 @@ using Microsoft.EntityFrameworkCore;
 /// <item><b>Anchor in both, content hash unchanged</b> → no-op.</item>
 /// <item><b>Anchor in both, content hash changed, in-flight</b> → update Summary + DescriptionMd + PlanContentHash; engineer's next iteration reads the new brief.</item>
 /// <item><b>Anchor in both, content hash changed, not started</b> → same update; no enqueue change.</item>
-/// <item><b>Anchor in both, content hash changed, has merged PR</b> → split: existing row marked <c>historic</c>, new row inserted with anchor suffix <c>@v2</c> for the delta.</item>
+/// <item><b>Anchor in both, content hash changed, has merged PR</b> → split: existing row marked <c>historic</c>, new row inserted with anchor suffix <c>@v2</c> for the delta. When the plan was read from the base branch (the plan PR merged and its branch is gone) the row keeps its state and only its hash is refreshed: there the stage's own PR edits its text.</item>
 /// </list>
 ///
 /// <para>The reconciler is fully idempotent: rerunning on a stable plan
@@ -104,22 +104,27 @@ public sealed class PlanReconciler
         // docs/stories); must match the write + gate paths.
         var planPath = $"{StoryPaths.PlanDocDir(repo?.PlanDocBaseDir, spawn.StoryId)}/implementation-plan.md";
 
-        // Read from the worktree on disk, NOT via `git show origin/{branch}`.
-        // The architect agent writes to the worktree and `CommitPathInWorktreeAsync`
-        // commits to the LOCAL plan branch — nothing is pushed to origin until the
-        // plan PR opens, and per-iter commits made AFTER the PR merge stay
-        // local-only. Reading from disk picks up the freshest content the
-        // architect actually wrote.
-        // Phase 45 — pass the spawn's chosen base branch so worktree
-        // creation roots at the right branch when the worktree must be
-        // materialised on first read.
+        // The plan lives on its plan branch until the plan PR merges. Forge then
+        // deletes that branch, and the plan's home is the spawn's base branch,
+        // where each stage's PR and any later plan PR edit it. Before this
+        // fallback a merged story's reconcile skipped on every tick: harness:DSH-M4
+        // stages 6.12 and 9.6, added to main after its plan merged, never became
+        // workstreams (2026-12-06). The base is read only once the decomposition
+        // is approved, so a story still being planned never reads an older plan
+        // that sits on the base branch.
         var spawnBase = string.IsNullOrEmpty(spawn.BaseBranch) ? "main" : spawn.BaseBranch;
-        var planMd = await this.SafeReadWorktreeAsync(repo, planBranch, planPath, spawnBase, ct);
+        var planMd = await this.SafeReadAsync(repo, planBranch, planPath, ct);
+        var fromBase = false;
+        if (planMd is null && spawn.DecompositionApproved)
+        {
+            planMd = await this.SafeReadAsync(repo, spawnBase, planPath, ct);
+            fromBase = planMd is not null;
+        }
         if (planMd is null)
         {
             this.logger?.LogInformation(
-                "Reconcile: plan file not yet on branch {Branch} for spawn {SpawnId}; skipping.",
-                planBranch, spawnId);
+                "Reconcile: plan file not on branch {Branch} (nor, once the decomposition is approved, on {Base}) for spawn {SpawnId}; skipping.",
+                planBranch, spawnBase, spawnId);
             return null;
         }
 
@@ -209,7 +214,18 @@ public sealed class PlanReconciler
 
                 // Hash differs → scope edit. Branch on row state.
                 var rowState = await this.ClassifyAsync(control, db, row, ct);
-                if (rowState == RowState.Shipped)
+                if (rowState == RowState.Shipped && fromBase)
+                {
+                    // On the base branch a shipped stage's text is edited by the
+                    // PR that shipped it (ticked boxes, notes on what was built),
+                    // so a changed hash records what shipped, not new scope.
+                    // Splitting would re-run finished work; new scope is a new
+                    // stage. Refresh the hash and keep the row as it is.
+                    row.PlanContentHash = stage.ContentHash;
+                    SyncDepsAndAnchor(row, stage, resolvedDeps);
+                    updated++;
+                }
+                else if (rowState == RowState.Shipped)
                 {
                     // Shipped + plan modified → split. Old row stays historic
                     // with its merged PR; new row picks up the delta.
@@ -378,7 +394,9 @@ public sealed class PlanReconciler
             spawn.UpdatedAt = DateTimeOffset.UtcNow;
             await db.SaveChangesAsync(ct);
 
-            if (repo is not null)
+            // A plan read from the base branch has no plan branch to write the
+            // artifact to; committing would recreate the deleted branch.
+            if (repo is not null && !fromBase)
             {
                 var artifactRepoPath = $"{StoryPaths.PlanDocDir(repo?.PlanDocBaseDir, spawn.StoryId)}/workstreams.yaml";
                 var artifactYaml = ToYaml(artifactJson);
@@ -448,38 +466,6 @@ public sealed class PlanReconciler
             this.logger?.LogDebug(ex, "Reconcile: ReadFileAsync failed for {Branch}:{Path}", branch, path);
             return null;
         }
-    }
-
-    /// <summary>
-    /// Read a repo-relative path from the LOCAL plan-branch worktree on disk.
-    /// Falls back to <see cref="SafeReadAsync"/> (which reads <c>git show
-    /// origin/{branch}:{path}</c>) when the worktree isn't materialised yet —
-    /// e.g. an in-memory test git ops impl, or a spawn that has never had the
-    /// architect run on this host. Worktree read is the canonical path because
-    /// per-iter commits are local-only (no auto-push), so origin/{branch} can
-    /// be many iterations stale once the plan PR has merged.
-    /// </summary>
-    private async Task<string?> SafeReadWorktreeAsync(RepoRow? repo, string branch, string path, string baseBranch, CancellationToken ct)
-    {
-        if (repo is null) return await this.SafeReadAsync(repo, branch, path, ct);
-
-        try
-        {
-            var worktreePath = await this.git.EnsureWorktreeAsync(repo, branch, baseBranch, ct);
-            var diskPath = Path.Combine(worktreePath, path.Replace('/', Path.DirectorySeparatorChar));
-            if (File.Exists(diskPath))
-            {
-                return await File.ReadAllTextAsync(diskPath, ct);
-            }
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            this.logger?.LogDebug(ex,
-                "Reconcile: worktree read failed for {Branch}:{Path}; falling back to origin read.",
-                branch, path);
-        }
-
-        return await this.SafeReadAsync(repo, branch, path, ct);
     }
 
     private static void InsertWorkstream(
