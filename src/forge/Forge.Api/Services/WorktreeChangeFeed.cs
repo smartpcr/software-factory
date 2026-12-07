@@ -73,12 +73,24 @@ public sealed class WorktreeChangeFeed : IHostedService, IDisposable
     /// <see cref="Forge.Api.Services.Stories.WorkItemBaseBranchResolver"/>
     /// to resolve.
     /// </summary>
-    public void Subscribe(string workItemId, string workstreamId, string worktreePath, string baseBranch)
+    /// <remarks><paramref name="productSlug"/> is the product whose database the
+    /// ticks are written to; it defaults to the slug pushed on the caller's
+    /// async flow. The 1 Hz loop runs with no product of its own, so without
+    /// it every tick fell back to the control DB (forge.db), where the work
+    /// item's own product cannot see it.</remarks>
+    public void Subscribe(string workItemId, string workstreamId, string worktreePath, string baseBranch, string? productSlug = null)
     {
         if (string.IsNullOrEmpty(workItemId) || string.IsNullOrEmpty(worktreePath)) return;
         var resolvedBase = string.IsNullOrWhiteSpace(baseBranch) ? "main" : baseBranch;
-        this.subs[workItemId] = new Subscription(workstreamId, worktreePath, resolvedBase);
+        var slug = string.IsNullOrWhiteSpace(productSlug)
+            ? Forge.Api.Persistence.ProductDbContextFactory.CurrentAsyncLocalSlug
+            : productSlug;
+        this.subs[workItemId] = new Subscription(workstreamId, worktreePath, resolvedBase, slug);
     }
+
+    /// <summary>The product a work item's ticks are written to, or null when none was known.</summary>
+    internal string? ProductSlugOf(string workItemId) =>
+        this.subs.TryGetValue(workItemId, out var sub) ? sub.ProductSlug : null;
 
     /// <summary>Stop receiving ticks for the work item. Idempotent.</summary>
     public void Unsubscribe(string workItemId) => this.subs.TryRemove(workItemId, out _);
@@ -133,6 +145,8 @@ public sealed class WorktreeChangeFeed : IHostedService, IDisposable
                     .ToList();
                 foreach (var (wid, sub) in workItems)
                 {
+                    // Write the tick to the work item's own product DB.
+                    using var productScope = Forge.Api.Persistence.ProductDbContextFactory.PushAsyncLocalSlug(sub.ProductSlug);
                     await this.channel.EmitAsync(
                         wid,
                         "task.worktree-tick",
@@ -477,7 +491,7 @@ public sealed class WorktreeChangeFeed : IHostedService, IDisposable
         return new PorcelainV2(added, modified, deleted, ahead, behind);
     }
 
-    public sealed record Subscription(string WorkstreamId, string WorktreePath, string BaseBranch);
+    public sealed record Subscription(string WorkstreamId, string WorktreePath, string BaseBranch, string? ProductSlug = null);
 
     public sealed record Snapshot(
         int Added,

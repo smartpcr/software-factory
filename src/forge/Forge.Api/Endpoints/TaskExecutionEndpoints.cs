@@ -590,6 +590,7 @@ public static class TaskExecutionEndpoints
     }
 
     private static async Task<IResult> GetExecution(
+        HttpContext ctx,
         string id,
         ControlDbContext control,
         ProductDbContext db,
@@ -907,7 +908,8 @@ public static class TaskExecutionEndpoints
                     // for every subsequent open. Without this, loading the
                     // conversation of an active task blocked ~10–60s on git
                     // (the live transcript itself loads in ~50ms).
-                    worktreeFeed.Subscribe(id, string.Empty, wtPath, execBase);
+                    worktreeFeed.Subscribe(id, string.Empty, wtPath, execBase,
+                        ctx.Items[ProductDbContextFactory.SlugItemKey] as string);
                     var diskSnap = worktreeFeed.GetLatest(wtPath)
                         ?? await worktreeFeed.SampleAsync(wtPath, execBase, ct);
                     if (diskSnap is not null)
