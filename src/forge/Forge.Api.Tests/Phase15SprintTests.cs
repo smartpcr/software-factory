@@ -81,7 +81,9 @@ public class Phase15SprintTests
         }
     }
 
-    private static HttpClient WriterClient(WebApplicationFactory<Program> f)
+    // ForgeWebApplicationFactory, not WebApplicationFactory<Program>: its
+    // CreateClient hides the base one, so only this type gets a signed-in client.
+    private static HttpClient WriterClient(ForgeWebApplicationFactory f)
     {
         var c = f.CreateClient();
         c.DefaultRequestHeaders.Add("X-Forge-User", "test@forge.local");
@@ -95,6 +97,26 @@ public class Phase15SprintTests
         var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
         var existing = await db.Repos.FirstOrDefaultAsync(r => r.Id == id);
         if (existing is not null) return existing;
+
+        // Register the repo the way a real one is: its product and its
+        // control-DB registry row. Writes under /api/repos/{id} (the
+        // iteration binding) find the repo through the registry and the
+        // caller's role through the product, and refuse ("Capability
+        // denied") a repo or product they can't find.
+        if (!await control.Products.AnyAsync(p => p.Id == "atlas"))
+        {
+            control.Products.Add(new ProductRow { Id = "atlas", Slug = "atlas", Name = "Atlas" });
+        }
+
+        control.RepoRegistry.Add(new RepoRegistryRow
+        {
+            Id = id,
+            ProductId = "atlas",
+            ProductSlug = "atlas",
+            RemoteUrl = $"https://example.com/{id}.git",
+            CloneRoot = $"C:\\tmp\\{id}",
+        });
+
         var repo = new RepoRow
         {
             Id = id,

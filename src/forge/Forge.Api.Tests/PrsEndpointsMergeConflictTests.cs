@@ -112,7 +112,9 @@ public class PrsEndpointsMergeConflictTests
         Assert.Equal(HttpStatusCode.BadGateway, resp.StatusCode);
     }
 
-    private static HttpClient WriterClient(WebApplicationFactory<Program> f)
+    // ForgeWebApplicationFactory, not WebApplicationFactory<Program>: its
+    // CreateClient hides the base one, so only this type gets a signed-in client.
+    private static HttpClient WriterClient(ForgeWebApplicationFactory f)
     {
         var c = f.CreateClient();
         c.DefaultRequestHeaders.Add("X-Forge-User", "test@forge.local");
