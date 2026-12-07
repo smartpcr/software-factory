@@ -6123,6 +6123,13 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             phaseTag: $"qa-e2e:{workstream.Id}",
             generatorPrompt: generatorPrompt,
             evaluatorPrompt: evaluatorPrompt,
+            refreshPrompts: async rct =>
+            {
+                var fresh = await this.ResolveQaE2ePromptInputsAsync(spawn, workstream, rct);
+                return fresh.TestScenarios.Count == 0
+                    ? null
+                    : (BuildQaE2ePrompt(fresh, evaluator: false), BuildQaE2ePrompt(fresh, evaluator: true));
+            },
             workspace: workspace,
             budget: BudgetForPhase(wsPoints, "qa-e2e"),
             storyPoints: wsPoints,
@@ -7828,6 +7835,18 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         };
     }
 
+    /// <summary>
+    /// The rebuilt briefs to brief the next iteration with, or null to keep the
+    /// current ones: when the rebuild produced none, an empty one, or the same.
+    /// </summary>
+    internal static (string Generator, string Evaluator)? ChangedBrief(
+        (string Generator, string Evaluator)? fresh, string generator, string evaluator) =>
+        fresh is { } f
+        && !string.IsNullOrWhiteSpace(f.Generator) && !string.IsNullOrWhiteSpace(f.Evaluator)
+        && (!string.Equals(f.Generator, generator, StringComparison.Ordinal) || !string.Equals(f.Evaluator, evaluator, StringComparison.Ordinal))
+            ? f
+            : null;
+
     private async Task<bool> RunGenEvalLoopAsync(
         string team,
         string workItemId,
@@ -7862,6 +7881,11 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // the loop. Null = no per-iter side effects (engineer crews don't
         // need this; their CommitFilesAsync runs once at the end).
         Func<int, string, Task>? onIterationCompleted = null,
+        // Rebuilds the generator and evaluator briefs from their sources before
+        // each iteration after the first, so a plan edit the reconciler wrote to
+        // the work item reaches a loop already running. Null keeps the briefs the
+        // loop started with. A failed or empty rebuild keeps the previous ones.
+        Func<CancellationToken, Task<(string Generator, string Evaluator)?>>? refreshPrompts = null,
         // Phase 49 -- resolved build command for the per-iter build gate
         // (impl phase only). When null, the gate is skipped: either the
         // repo's ecosystem isn't recognised by BuildSystemDetector or
@@ -8360,6 +8384,32 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             if (isImplPhase && await ApplyParkAnswersAsync(this.scopeFactory, workItemId, iterCt) is { Count: > 0 } parks)
             {
                 throw new ParkedByAnswerException(parks.Select(p => (p.ExternalId, p.Answer!.Trim())).ToList());
+            }
+
+            // The briefs were built when the loop started; a plan edit since then
+            // (the reconciler rewrites the work item) reaches the loop here, for
+            // this iteration's generator and its evaluator. harness:DSH-M4
+            // 10.3-e2e, 2026-12-07: two iterations after the plan dropped a
+            // scenario, both agents were still briefed with it.
+            if (iter > 1 && refreshPrompts is not null)
+            {
+                try
+                {
+                    if (ChangedBrief(await refreshPrompts(iterCt), generatorPrompt, evaluatorPrompt) is { } fresh)
+                    {
+                        generatorPrompt = fresh.Generator;
+                        evaluatorPrompt = fresh.Evaluator;
+                        planReferenceText = generatorPrompt + "\n" + evaluatorPrompt;
+                        this.logger?.LogInformation(
+                            "{WorkItemId} iter {Iter}: brief rebuilt from its sources (the plan changed since the loop started).",
+                            workItemId, iter);
+                        await this.taskChannel.EmitAsync(workItemId, "task.brief-refreshed", new { iter, reason = "the stage's plan text changed" }, ct: iterCt);
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    this.logger?.LogWarning(ex, "{WorkItemId} iter {Iter}: brief rebuild failed; keeping the previous brief.", workItemId, iter);
+                }
             }
 
             var baseMergeNote = iter > 1 && !string.IsNullOrWhiteSpace(iterationBaseBranch)

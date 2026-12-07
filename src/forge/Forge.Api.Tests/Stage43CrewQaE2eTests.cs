@@ -611,6 +611,29 @@ public class Stage43CrewQaE2eTests
             Assert.Equal(2, inputs.TestScenarios.Count);
             Assert.Contains("Scenario: bootstrap completes without error", inputs.TestScenarios);
 
+            // A plan edit the reconciler writes to the work item while the loop
+            // runs reaches the next rebuild of the brief (2026-12-07: a dropped
+            // scenario stayed in a running qa-e2e loop's brief).
+            using (var editScope = f.Services.CreateScope())
+            {
+                var editDb = editScope.ServiceProvider.GetRequiredService<ProductDbContext>();
+                var wi = await editDb.WorkItems.FirstAsync(w => w.Id == qaWorkstreamId);
+                wi.DescriptionMd = wi.DescriptionMd!.Replace("- Scenario: idempotent re-run does not duplicate the schema\n", string.Empty)
+                    .Replace("- Scenario: idempotent re-run does not duplicate the schema", string.Empty);
+                await editDb.SaveChangesAsync();
+            }
+
+            var rebuilt = await crew.ResolveQaE2ePromptInputsAsync(spawn, ws, default);
+            Assert.Equal(new[] { "Scenario: bootstrap completes without error" }, rebuilt.TestScenarios);
+            var before = (CrewStoryArtifactStrategy.BuildQaE2ePrompt(inputs, evaluator: false), CrewStoryArtifactStrategy.BuildQaE2ePrompt(inputs, evaluator: true));
+            var after = (CrewStoryArtifactStrategy.BuildQaE2ePrompt(rebuilt, evaluator: false), CrewStoryArtifactStrategy.BuildQaE2ePrompt(rebuilt, evaluator: true));
+            Assert.Equal(after, CrewStoryArtifactStrategy.ChangedBrief(after, before.Item1, before.Item2));
+            Assert.DoesNotContain("idempotent re-run", after.Item1);
+            Assert.DoesNotContain("idempotent re-run", after.Item2);
+            Assert.Null(CrewStoryArtifactStrategy.ChangedBrief(before, before.Item1, before.Item2));
+            Assert.Null(CrewStoryArtifactStrategy.ChangedBrief(null, before.Item1, before.Item2));
+            Assert.Null(CrewStoryArtifactStrategy.ChangedBrief(("", "eval"), before.Item1, before.Item2));
+
             // Setup type resolved from the merged e2e-scenarios.md.
             Assert.Equal(E2eSetupType.Compose, inputs.SetupType);
             Assert.Contains("Type**: compose", inputs.SetupBlockMarkdown);
