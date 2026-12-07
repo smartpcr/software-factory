@@ -91,6 +91,97 @@ public static class GoWorkspaceGate
         return kept.Count > 0 ? kept : null;
     }
 
+    private static readonly HashSet<string> PrunedDirs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "testdata", "vendor", "node_modules", "bin", "obj", "artifacts", "dist", "target",
+    };
+
+    /// <summary>
+    /// The Go modules under <paramref name="workspace"/> that its
+    /// <c>go.work</c> does not list (forward-slash, workspace-relative), such
+    /// as a repo tool with its own <c>go.mod</c>. Go refuses to build them in
+    /// workspace mode ("directory is contained in a module that is not one of
+    /// the workspace modules"), so the gate runs them with <c>GOWORK=off</c>.
+    /// Without them a change under such a module matched no listed module and
+    /// the test gate fell back to running every listed module, never the
+    /// changed one (agent-plugin's tools/harness-gate, 2026-12-07). Skips
+    /// hidden directories and <c>testdata</c>, <c>vendor</c>,
+    /// <c>node_modules</c> and build output, to a depth of six.
+    /// </summary>
+    /// <param name="workspace">The worktree root.</param>
+    /// <param name="listed">The modules go.work lists.</param>
+    public static IReadOnlyList<string> FindUnlistedModules(string workspace, IReadOnlyList<string> listed)
+    {
+        var found = new List<string>();
+        if (string.IsNullOrWhiteSpace(workspace) || !Directory.Exists(workspace)) return found;
+        var known = new HashSet<string>(listed, StringComparer.OrdinalIgnoreCase);
+        var root = Path.GetFullPath(workspace);
+        var pending = new Stack<(string Dir, int Depth)>();
+        pending.Push((root, 0));
+        while (pending.Count > 0)
+        {
+            var (dir, depth) = pending.Pop();
+            if (depth > 0 && File.Exists(Path.Combine(dir, "go.mod")))
+            {
+                var rel = Path.GetRelativePath(root, dir).Replace('\\', '/');
+                if (!known.Contains(rel)) found.Add(rel);
+            }
+
+            if (depth >= 6) continue;
+            IEnumerable<string> children;
+            try { children = Directory.EnumerateDirectories(dir); }
+            catch { continue; }
+            foreach (var child in children)
+            {
+                var name = Path.GetFileName(child);
+                if (name.StartsWith('.') || PrunedDirs.Contains(name)) continue;
+                pending.Push((child, depth + 1));
+            }
+        }
+
+        found.Sort(StringComparer.Ordinal);
+        return found;
+    }
+
+    /// <summary>
+    /// The modules a change touches, over the listed and the unlisted
+    /// modules together (the most specific module owns each file). When the
+    /// change touches no module at all, or the changed files are unknown, the
+    /// listed modules are returned, as before unlisted modules were known.
+    /// </summary>
+    /// <param name="listed">The modules go.work lists.</param>
+    /// <param name="unlisted">The modules it does not (<see cref="FindUnlistedModules"/>).</param>
+    /// <param name="changedFiles">The changed files, workspace-relative.</param>
+    public static IReadOnlyList<string> SelectImpactedModules(
+        IReadOnlyList<string> listed, IReadOnlyList<string> unlisted, IReadOnlyList<string>? changedFiles)
+    {
+        if (changedFiles is null || changedFiles.Count == 0 || unlisted.Count == 0)
+        {
+            return SelectImpactedModules(listed, changedFiles);
+        }
+
+        var all = listed.Concat(unlisted).ToList();
+        var ranked = all
+            .Select(m => (mod: m, norm: m == "." ? string.Empty : m.Replace('\\', '/').TrimEnd('/') + "/"))
+            .OrderByDescending(x => x.norm.Length)
+            .ToList();
+        var hit = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var f in changedFiles)
+        {
+            var nf = f.Replace('\\', '/').TrimStart('/');
+            foreach (var r in ranked)
+            {
+                if (r.norm.Length == 0 || nf.StartsWith(r.norm, StringComparison.OrdinalIgnoreCase))
+                {
+                    hit.Add(r.mod);
+                    break;
+                }
+            }
+        }
+
+        return hit.Count == 0 ? listed : all.Where(hit.Contains).ToList();
+    }
+
     /// <summary>
     /// Parses the <c>use</c> directives out of <c>go.work</c> text.
     /// Handles both the block form (<c>use ( ... )</c>, one path per

@@ -154,4 +154,94 @@ public sealed class GoWorkspaceGateTests
         }
         finally { root.Delete(recursive: true); }
     }
+
+    [Fact]
+    public void FindUnlistedModules_finds_tool_modules_and_skips_testdata_and_hidden_dirs()
+    {
+        var root = Directory.CreateTempSubdirectory("forge-gowork-unlisted-");
+        try
+        {
+            void Mod(string rel) =>
+                File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(root.FullName, rel)).FullName, "go.mod"), "module x\n");
+            Mod("src/harness");
+            Mod("tools/harness-gate");
+            Mod("tools/harness-gate/testdata/seeded");
+            Mod(".worktree/other/src/harness");
+            Mod("web/node_modules/pkg");
+
+            var unlisted = GoWorkspaceGate.FindUnlistedModules(root.FullName, new[] { "src/harness" });
+
+            Assert.Equal(new[] { "tools/harness-gate" }, unlisted);
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void SelectImpactedModules_with_unlisted_picks_the_tool_module_not_every_listed_one()
+    {
+        var listed = new[] { "src/go", "src/sdk", "src/harness" };
+        var unlisted = new[] { "tools/harness-gate", "tools/hugo" };
+
+        Assert.Equal(
+            new[] { "tools/harness-gate" },
+            GoWorkspaceGate.SelectImpactedModules(listed, unlisted, new[] { "tools/harness-gate/test/e2e/m4/x_test.go" }));
+        Assert.Equal(
+            new[] { "src/harness", "tools/harness-gate" },
+            GoWorkspaceGate.SelectImpactedModules(listed, unlisted, new[] { "src/harness/a.go", "tools/harness-gate/b.go" }));
+
+        // A change in no module keeps the old fallback: the listed modules.
+        Assert.Equal(listed, GoWorkspaceGate.SelectImpactedModules(listed, unlisted, new[] { "docs/plan.yaml" }));
+        Assert.Equal(listed, GoWorkspaceGate.SelectImpactedModules(listed, unlisted, null));
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task RunGoWorkspace_runs_an_unlisted_module_with_GOWORK_off_and_passes_a_tag_only_change()
+    {
+        var root = Directory.CreateTempSubdirectory("forge-gowork-run-");
+        try
+        {
+            File.WriteAllText(Path.Combine(root.FullName, "go.work"), "go 1.22\n\nuse ./lib\n");
+            var lib = Directory.CreateDirectory(Path.Combine(root.FullName, "lib"));
+            File.WriteAllText(Path.Combine(lib.FullName, "go.mod"), "module example/lib\n\ngo 1.22\n");
+            File.WriteAllText(Path.Combine(lib.FullName, "lib.go"), "package lib\n");
+            var tool = Directory.CreateDirectory(Path.Combine(root.FullName, "tools", "gate"));
+            File.WriteAllText(Path.Combine(tool.FullName, "go.mod"), "module example/gate\n\ngo 1.22\n");
+            File.WriteAllText(Path.Combine(tool.FullName, "gate_test.go"),
+                "package gate\n\nimport \"testing\"\n\nfunc TestGate(t *testing.T) {}\n");
+            var e2e = Directory.CreateDirectory(Path.Combine(tool.FullName, "test", "e2e"));
+            File.WriteAllText(Path.Combine(e2e.FullName, "e2e_test.go"),
+                "//go:build e2e\n\npackage e2e\n\nimport \"testing\"\n\nfunc TestE2E(t *testing.T) { t.Fatal(\"must not run\") }\n");
+
+            var listed = GoWorkspaceGate.TryReadWorkspaceModules(root.FullName)!;
+            var unlisted = GoWorkspaceGate.FindUnlistedModules(root.FullName, listed);
+            var all = new List<string>(listed);
+            all.AddRange(unlisted);
+            Assert.Equal(new[] { "tools/gate" }, unlisted);
+
+            async System.Threading.Tasks.Task<Forge.Api.Services.Stories.StoryBuildResult> Run(string changed)
+            {
+                var changedFiles = new[] { changed };
+                var modules = GoWorkspaceGate.SelectImpactedModules(listed, unlisted, changedFiles);
+                var commands = new List<string>();
+                foreach (var m in modules)
+                {
+                    commands.Add(GoWorkspaceGate.ScopeTestCommandToPackages("go test -count=1 ./...", m, all, changedFiles));
+                }
+
+                return await StoryBuildRunner.RunGoWorkspaceAsync(
+                    root.FullName, modules, "go test -count=1 ./...", System.Threading.CancellationToken.None,
+                    timeout: System.TimeSpan.FromMinutes(5), perModuleCommands: commands, unlistedModules: unlisted);
+            }
+
+            // The tool module's own test runs: in workspace mode Go would refuse it.
+            var unit = await Run("tools/gate/gate_test.go");
+            Assert.True(unit.Success, unit.ErrorSummary);
+
+            // An e2e-only change: the package builds only under the e2e tag,
+            // so the unit gate has nothing to test, which is not a failure.
+            var tagOnly = await Run("tools/gate/test/e2e/e2e_test.go");
+            Assert.True(tagOnly.Success, tagOnly.ErrorSummary);
+        }
+        finally { root.Delete(recursive: true); }
+    }
 }

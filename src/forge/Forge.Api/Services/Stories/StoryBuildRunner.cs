@@ -318,7 +318,10 @@ public static class StoryBuildRunner
         // truncated. Used by RunGoWorkspaceAsync to stream several
         // per-module runs (each with its own header) into one combined
         // gate log. Default false preserves the single-run truncate.
-        bool appendLog = false)
+        bool appendLog = false,
+        // Extra environment variables for this one run, applied last (e.g.
+        // GOWORK=off for a Go module that the repo's go.work does not list).
+        IReadOnlyDictionary<string, string>? environment = null)
     {
         if (string.IsNullOrEmpty(workspace) || !Directory.Exists(workspace))
         {
@@ -438,6 +441,13 @@ public static class StoryBuildRunner
         // installed and the operator's own shell finds it. Matches the
         // BuildValidationWorker.ApplyInteractiveEnvironment pattern.
         ChildProcessEnv.OverlayLiveRegistryPath(psi);
+        if (environment is not null)
+        {
+            foreach (var (name, value) in environment)
+            {
+                psi.Environment[name] = value;
+            }
+        }
 
         // Make-based gates (go/python/rust repos whose test/build command shells
         // out to `make`) need a POSIX `sh` on PATH, else GNU make falls back to
@@ -563,6 +573,7 @@ public static class StoryBuildRunner
         // output can never be misclassified as Go failures.
         var isGoCmd = GoWorkspaceGate.IsGoCommand(buildCommand);
         var goFailLines = isGoCmd ? new List<string>(GoFailCaptureLimit) : null;
+        var goNothingToTest = false;
         var dotnetFailLines = !isGoCmd && IsDotnetTestCommand(buildCommand)
             ? new List<string>(DotnetFailCaptureLimit)
             : null;
@@ -588,6 +599,10 @@ public static class StoryBuildRunner
                     else if (WarningLineRegex.IsMatch(line))
                     {
                         warningCount++;
+                    }
+                    if (isGoCmd && string.Equals(line.Trim(), "no packages to test", StringComparison.Ordinal))
+                    {
+                        goNothingToTest = true;
                     }
                     if (goFailLines is not null
                         && ShouldCaptureGoFailLine(line, ref goInFailContext)
@@ -820,7 +835,10 @@ public static class StoryBuildRunner
             TimedOut: false,
             LogPath: effectiveLogPath,
             LogRelPath: logRelPath,
-            TrxRelPaths: trxRelPaths);
+            TrxRelPaths: trxRelPaths)
+        {
+            NothingToTest = goNothingToTest,
+        };
     }
 
     /// <summary>
@@ -994,9 +1012,13 @@ public static class StoryBuildRunner
         // GoWorkspaceGate.ScopeTestCommandToPackages), the command for module
         // i is perModuleCommands[i]; otherwise scopedCommand is used for every
         // module (build stage, where the same `go build ./...` runs in each).
-        IReadOnlyList<string>? perModuleCommands = null)
+        IReadOnlyList<string>? perModuleCommands = null,
+        // Modules the repo's go.work does not list (GoWorkspaceGate.FindUnlistedModules).
+        // Go refuses to build them in workspace mode, so they run with GOWORK=off.
+        IReadOnlyCollection<string>? unlistedModules = null)
     {
         var budget = timeout ?? DefaultTimeout;
+        var workspaceOff = new Dictionary<string, string> { ["GOWORK"] = "off" };
         var swAll = Stopwatch.StartNew();
         var combinedSuccess = true;
         var firstNonZeroExit = 0;
@@ -1053,7 +1075,19 @@ public static class StoryBuildRunner
                 trxScopeTag: trxScopeTag is null ? null : $"{trxScopeTag}-{i}",
                 // Append so every module's output lands in ONE combined log
                 // (the i==0 header already truncated the file above).
-                appendLog: true);
+                appendLog: true,
+                environment: unlistedModules?.Contains(rel) == true ? workspaceOff : null);
+
+            // The test stage narrows each module to the packages the diff
+            // touched; when every one of them builds only under a tag (an
+            // e2e-only change, //go:build e2e), go test finds nothing to run
+            // and exits 1. That is nothing to test, not a failure.
+            if (perModuleCommands is not null && !r.Success && !r.TimedOut && r.NothingToTest
+                && r.ExitCode == 1 && r.ErrorCount == 0)
+            {
+                summaries.Add($"[module {rel}] no package without a build tag to test; nothing ran.");
+                r = r with { Success = true, ExitCode = 0 };
+            }
 
             totalErrors += r.ErrorCount;
             totalWarnings += r.WarningCount;
@@ -1111,6 +1145,13 @@ public sealed record StoryBuildResult(
     // the files have been copied into {workspace}/.forge/logs/trx/.
     IReadOnlyList<string>? TrxRelPaths = null)
 {
+    /// <summary>
+    /// True when a <c>go test</c> run found no package to build without tags
+    /// and printed "no packages to test" (it then exits 1): for example a
+    /// change only to <c>//go:build e2e</c> files, run by the unit-test gate.
+    /// </summary>
+    public bool NothingToTest { get; init; }
+
     /// <summary>
     /// True when this result is a HOST process-init / crash failure (a
     /// <c>0xC000xxxx</c> NTSTATUS exit — see

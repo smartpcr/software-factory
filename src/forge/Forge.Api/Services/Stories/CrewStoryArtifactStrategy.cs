@@ -1811,6 +1811,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             // flake (passes on retry) without masking genuine breakage.
             var isGoWorkspaceRun = false;
             IReadOnlyList<string> goModulesResolved = Array.Empty<string>();
+            IReadOnlyList<string> goUnlistedModules = Array.Empty<string>();
             var scopedGoCmd = effectiveTestCommand;
             var perModuleGoCmds = new List<string>();
             var goResolutionFailed = false;
@@ -1834,7 +1835,12 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         catch (OperationCanceledException) { throw; }
                         catch { goChanged = Array.Empty<string>(); }
                     }
-                    var goModules = GoWorkspaceGate.SelectImpactedModules(goTestModules, goChanged);
+                    // A module go.work does not list (a repo tool with its own
+                    // go.mod) is tested on its own, with GOWORK=off, when the
+                    // change touches it.
+                    goUnlistedModules = GoWorkspaceGate.FindUnlistedModules(workspace, goTestModules);
+                    var goModules = GoWorkspaceGate.SelectImpactedModules(goTestModules, goUnlistedModules, goChanged);
+                    var goAllModules = goTestModules.Concat(goUnlistedModules).ToList();
                     scopedGoCmd = GoWorkspaceGate.ScopeCommandToModule(effectiveTestCommand!);
                     // Narrow the TEST stage one level below the module: run only
                     // the packages the diff actually touched, per module. This
@@ -1843,7 +1849,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     // packages) out of the per-iter gate, where their failures
                     // would be blamed on a diff that never touched them.
                     perModuleGoCmds = goModules
-                        .Select(m => GoWorkspaceGate.ScopeTestCommandToPackages(effectiveTestCommand!, m, goTestModules, goChanged))
+                        .Select(m => GoWorkspaceGate.ScopeTestCommandToPackages(effectiveTestCommand!, m, goAllModules, goChanged))
                         .ToList();
                     goModulesResolved = goModules;
                     effectiveTestCommand = scopedGoCmd;
@@ -1919,7 +1925,8 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                             sessionSetupCommands: sessionSetup,
                             collectTestFailures: true,
                             trxScopeTag: trxTag,
-                            perModuleCommands: perModuleGoCmds);
+                            perModuleCommands: perModuleGoCmds,
+                            unlistedModules: goUnlistedModules);
                     }
 
                     return await StoryBuildRunner.RunBuildAsync(
