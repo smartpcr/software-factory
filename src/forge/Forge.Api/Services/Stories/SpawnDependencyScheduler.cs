@@ -356,6 +356,18 @@ public sealed class SpawnDependencyScheduler : BackgroundService
         {
             var (sid, spawnId) = item;
 
+            // A park release is an operator Retry, which may land at any time
+            // during a drive, so it runs before the drive lock. Behind the lock
+            // it waited for a drive that finished inside 60s, which a spawn with
+            // a working agent rarely does (DSH-M4 10.2, 2026-12-06).
+            if (parkStages is not null)
+            {
+                using var releaseScope = ProductDbContextFactory.PushAsyncLocalSlug(ProductSlugExtractor.FromStoryId(sid));
+                await this.RunWithTimeoutAsync(
+                    "ParkStageRelease", spawnId, sid,
+                    () => parkStages.ReleaseAsync(spawnId, ct), ct);
+            }
+
             // Phase 78 / 89 — per-spawn lock. Prevents two ticks driving
             // the same spawn concurrently when tick N's dispatch overran
             // the 60 s RunWithTimeoutAsync and tick N+1 picks up while
@@ -420,12 +432,6 @@ public sealed class SpawnDependencyScheduler : BackgroundService
                     await this.RunWithTimeoutAsync(
                         "PlanReconciler", spawnId, sid,
                         () => reconciler.ReconcileAsync(spawnId, ct), ct);
-                }
-                if (parkStages is not null)
-                {
-                    await this.RunWithTimeoutAsync(
-                        "ParkStageRelease", spawnId, sid,
-                        () => parkStages.ReleaseAsync(spawnId, ct), ct);
                 }
             }
             finally
