@@ -46,15 +46,26 @@ public class Phase59GateLogPersistenceTests
     private static string EchoCommand(string text) => $"cmd.exe /c echo {text}";
 
     /// <summary>
-    /// Command that emits a very large stdout (~200 MB) by repeating a
-    /// short line many times. Used by the bounded-memory test (T9).
+    /// Command that emits about <paramref name="approxBytes"/> of stdout,
+    /// one short line at a time. Used by the bounded-memory test (T9).
     /// </summary>
-    private static string BigOutputCommand(long approxBytes)
+    private static string BigOutputCommand(string workspace, long approxBytes)
     {
-        // Each `echo line` from cmd.exe is ~6 chars + \r\n = 8 bytes.
-        // FOR /L generates the loop without spawning powershell.
-        var iter = approxBytes / 8;
-        return $"cmd.exe /c \"for /L %i in (1,1,{iter}) do @echo line\"";
+        // Write the lines to a file and `type` it: that streams 20 MB in
+        // seconds. A cmd.exe `for /L ... do @echo line` loop of the same
+        // size took about 2 minutes on a loaded machine, right at T9's
+        // 2-minute timeout, so the test passed or failed on machine load.
+        var path = Path.Combine(workspace, "big-output.txt");
+        var chunk = string.Concat(Enumerable.Repeat("line\r\n", 8192));
+        using (var writer = new StreamWriter(path))
+        {
+            for (long written = 0; written < approxBytes; written += chunk.Length)
+            {
+                writer.Write(chunk);
+            }
+        }
+
+        return $"cmd.exe /c type \"{path}\"";
     }
 
     // ── T8 — RunBuildAsync writes a non-empty log file ───────────────────
@@ -103,6 +114,10 @@ public class Phase59GateLogPersistenceTests
         // implementation called ReadToEndAsync which would materialise
         // the entire output as a single string; the new pump
         // streams line-by-line so the heap should stay flat.
+        // The output file is written before the baseline so its
+        // writer is collected along with everything else.
+        var bigOutputCommand = BigOutputCommand(workspace, approxBytes: 20L * 1024 * 1024);
+
         // Triple-GC pattern (Collect → WaitForPendingFinalizers →
         // Collect) before the baseline so finalisable junk from
         // earlier tests in the same xUnit process — Process, FileStream,
@@ -118,7 +133,7 @@ public class Phase59GateLogPersistenceTests
             workspace,
             CancellationToken.None,
             timeout: TimeSpan.FromMinutes(2),
-            buildCommand: BigOutputCommand(approxBytes: 20L * 1024 * 1024),
+            buildCommand: bigOutputCommand,
             logFilePath: logPath,
             logRelPath: logRel);
 
