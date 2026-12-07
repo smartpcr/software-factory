@@ -274,15 +274,23 @@ public class Phase74PerWorkItemMutexTests : IDisposable
         if (first != bothStarted)
         {
             bGateRelease.TrySetResult(true);
-            var ended = first == a ? "ws-A" : first == b ? "ws-B" : null;
-            Assert.Fail(ended is null
-                ? "Neither generator started within 30 s."
-                : $"{ended} ended before its generator ran: "
-                    + ((Task<DeliverableLoopResult>)first) switch
-                    {
-                        { IsFaulted: true } t => t.Exception!.GetBaseException().ToString(),
-                        var t => $"verdict {t.Result.FinalVerdict}",
-                    });
+            if (first != a && first != b)
+            {
+                Assert.Fail("Neither generator started within 30 s.");
+            }
+
+            var ended = first == a ? "ws-A" : "ws-B";
+            string why;
+            try
+            {
+                why = $"verdict {(await (Task<DeliverableLoopResult>)first).FinalVerdict}";
+            }
+            catch (Exception ex)
+            {
+                why = ex.ToString();
+            }
+
+            Assert.Fail($"{ended} ended before its generator ran: {why}");
         }
 
         bGateRelease.SetResult(true);
