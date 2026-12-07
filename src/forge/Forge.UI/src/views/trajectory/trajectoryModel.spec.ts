@@ -441,6 +441,8 @@ describe('buildTrajectory with an unloaded stretch', () => {
       ev('task.iteration.started', 600, { iter: 3 }),
       ev('task.started', 601, gen({ invocationId: 'inv-next' })),
       ev('task.interrupted', 90, gen({ reason: 'Forge.Api stopped while this run was in progress', lastEventAt: lastAt })),
+      // The resumed session reports the dead call again; it stays closed.
+      ev('task.toolresult', 2600, gen({ invocationId: 'inv-next', toolCallId: 'k', error: 'GitHub.Copilot.ToolExecutionCompleteError' })),
     ]);
     const [it2, it3] = traj.turns;
     const run = it2.groups.find((g) => g.invocationId === 'inv-gen')!;

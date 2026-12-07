@@ -633,6 +633,14 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[], options?
         created.startedAt = null;
         rec = created;
       }
+      // A call its run's end already closed stays closed. A resumed session
+      // reports its dead call again when it starts (the SDK's
+      // ToolExecutionCompleteError), which stretched the call over the whole
+      // outage to the new run (harness:DSH-M4 10.4-e2e, 2026-12-06).
+      if (rec.cutOff) {
+        rec.events.push(e);
+        continue;
+      }
       writingBatch.delete(group);
       rec.events.push(e);
       const out = toolResultText(str(p.toolPayload) ?? str(p.result));
