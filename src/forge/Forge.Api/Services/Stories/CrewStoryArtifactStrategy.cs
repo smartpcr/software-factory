@@ -4581,30 +4581,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             "copy results to a workspace" -- there is no separate workspace.
             Reply `DONE` when finished.
 
-            ## Waiting on long background work
-            When you start work that runs longer than your turn (a harness-gate
-            lane, a long build or test run) and have nothing else to change
-            until it ends, do NOT end turns just to check on it: a turn that
-            changes no file counts toward the no-progress stop. Instead, before
-            `DONE`, write `.forge/waiting.json` naming each job:
-            ```json
-            {
-              "reason": "harness-gate lanes at <sha>",
-              "maxMinutes": 90,
-              "jobs": [
-                { "name": "windows lane", "pid": 32036 },
-                { "name": "wsl lane", "log": "\\\\wsl.localhost\\Ubuntu\\home\\me\\lane.log", "doneWhen": "^exit: \\d+" }
-              ]
-            }
-            ```
-            A job is done when its Windows `pid` has exited, or when its `log`
-            (absolute, or relative to the worktree) has a line matching the
-            `doneWhen` regex. Forge then holds the next iteration until every
-            job is done (at most `maxMinutes`, default 90, capped at 180) and
-            the turn does not count as no progress. Next iteration, read the
-            results and act on them; delete `.forge/waiting.json` once nothing
-            is running. A declaration whose jobs are all done, or one that does
-            not parse, is ignored.
+            {{BackgroundWaitSection}}
 
             ## Working notes -- REQUIRED before `DONE`
             Before replying `DONE`, write a markdown file at the relative
@@ -6130,6 +6107,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     ? null
                     : (BuildQaE2ePrompt(fresh, evaluator: false), BuildQaE2ePrompt(fresh, evaluator: true));
             },
+            evaluatorSeesChangesSinceLastVerdict: true,
             workspace: workspace,
             budget: BudgetForPhase(wsPoints, "qa-e2e"),
             storyPoints: wsPoints,
@@ -6546,6 +6524,106 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// same context sections; the evaluator's "Your task" + verdict
     /// schema differ.
     /// </summary>
+    /// <summary>
+    /// The generator's contract for work that outlives its turn: declare it in
+    /// <c>.forge/waiting.json</c> and Forge holds the next iteration until it
+    /// ends (see <see cref="BackgroundWait"/>). Shared by the impl and qa-e2e
+    /// generator briefs.
+    /// </summary>
+    internal const string BackgroundWaitSection = """
+        ## Waiting on long background work
+        When you start work that runs longer than your turn (a harness-gate
+        lane, a long build or test run) and have nothing else to change
+        until it ends, do NOT end turns just to check on it: a turn that
+        changes no file counts toward the no-progress stop. Instead, before
+        `DONE`, write `.forge/waiting.json` naming each job:
+        ```json
+        {
+          "reason": "harness-gate lanes at <sha>",
+          "maxMinutes": 90,
+          "jobs": [
+            { "name": "windows lane", "pid": 32036 },
+            { "name": "wsl lane", "log": "\\\\wsl.localhost\\Ubuntu\\home\\me\\lane.log", "doneWhen": "^exit: \\d+" }
+          ]
+        }
+        ```
+        A job is done when its Windows `pid` has exited, or when its `log`
+        (absolute, or relative to the worktree) has a line matching the
+        `doneWhen` regex. Forge then holds the next iteration until every
+        job is done (at most `maxMinutes`, default 90, capped at 180) and
+        the turn does not count as no progress. Next iteration, read the
+        results and act on them; delete `.forge/waiting.json` once nothing
+        is running. A declaration whose jobs are all done, or one that does
+        not parse, is ignored.
+        """;
+
+    /// <summary>
+    /// The command that runs only this stage's e2e suite, in the ecosystem's
+    /// own filter syntax. The ecosystem gate command (<see cref="E2eTestCommandForEcosystem"/>)
+    /// runs every story's and every stage's suite; harness:DSH-M4 stage
+    /// 10.5-e2e (2026-12-07) spent 20 of its first 27 minutes running and
+    /// re-running sibling suites whose failures were not its own.
+    /// </summary>
+    internal static string StageE2eRunCommand(QaE2ePromptInputs inputs)
+    {
+        var storySafe = StoryPaths.Safe(inputs.StoryId);
+        var phase = inputs.PhaseSlug.Replace('-', '_');
+        var stage = inputs.StageSlug.Replace('-', '_');
+        return (inputs.Ecosystem ?? string.Empty).ToLowerInvariant() switch
+        {
+            "go" => $"go test -count=1 -tags e2e -run '^TestE2E_{phase}_{stage}$' ./test/e2e/{storySafe}/ (from the module directory `<MOD>`)",
+            "rust" => $"cargo test --features e2e {phase}_{stage}",
+            "python" => $"pytest -m e2e -k {phase}_{stage}",
+            "node" => $"npm run test:e2e -- {inputs.PhaseSlug}/{inputs.StageSlug}",
+            "maven" => $"mvn test -Dgroups=e2e -Dtest='*{phase}_{stage}*'",
+            _ => $"dotnet test --filter \"Category=e2e&FullyQualifiedName~{phase}_{stage}\"",
+        };
+    }
+
+    /// <summary>
+    /// How the qa-e2e agents run tests and wait on them: only this stage's
+    /// suite, only the rows that changed, and blocking on the run instead of
+    /// sleeping. harness:DSH-M4 stage 10.3-e2e iteration 6 (2026-12-07) spent
+    /// about 20 of its 55 minutes in <c>Start-Sleep 120..300</c> polls on a
+    /// background run, and its evaluator re-ran the whole suite again.
+    /// </summary>
+    internal static string BuildQaE2eTestRunRules(QaE2ePromptInputs inputs, bool evaluator)
+    {
+        var scoped = StageE2eRunCommand(inputs);
+        var rows = evaluator
+            ? "- **Run only the rows that changed.** Forge lists the files changed since your last verdict at the top of "
+                + "this brief. Re-run the rows those changes can affect, plus the rows that failed in your last verdict, "
+                + "using the run command with a row filter (a Go subtest: `-run '^TestE2E_<phase>_<stage>$/<row>'`). "
+                + "Carry every other row's result over from your last verdict and say in your notes which rows you re-ran. "
+                + "On your first verdict in a run, run this stage's suite once."
+            : "- **Run only the rows you changed.** While you work, run just the rows your edits touch, using the run "
+                + "command with a row filter (a Go subtest: `-run '^TestE2E_<phase>_<stage>$/<row>'`). Run this stage's "
+                + "whole suite once, at the end, before you reply `DONE`.";
+        var sb = new StringBuilder()
+            .AppendLine("## Running tests")
+            .AppendLine($"- **Run only this stage's suite:** `{scoped}`. Never the whole e2e tree (`./...`, "
+                + "`./test/e2e/...`) or another stage's or story's tests: their failures are not this stage's to fix, are "
+                + "not evidence for or against it, and one full run costs 10 minutes or more.")
+            .AppendLine(rows)
+            .AppendLine("- **Wait on the run, not the clock.** Run tests in the foreground so the call returns when they "
+                + "finish. When a run would outlast the shell tool's time limit, start it in the background with its "
+                + "output going to a log file, then block on the process: `Wait-Process -Id <pid> -Timeout 540` in "
+                + "PowerShell, or `timeout 540 tail --pid=<pid> -f /dev/null` in bash. Both return the moment the run "
+                + "exits. Never wait with `Start-Sleep`, `sleep`, a `do { } until` poll loop or a shell read with a "
+                + "fixed delay: each waits its full time even when the run ended a minute in.");
+        if (evaluator)
+        {
+            sb.AppendLine("- Do not wait for the generator's background runs or the files they write. Run what you need "
+                + "yourself; a row you could not run is unverified, not passing.");
+        }
+        else
+        {
+            sb.AppendLine().AppendLine(BackgroundWaitSection);
+        }
+
+        return sb.ToString().TrimEnd();
+    }
+
     internal static string BuildQaE2ePrompt(QaE2ePromptInputs inputs, bool evaluator)
     {
         var setupTypeWire = E2eScenariosSetupReader.ToWire(inputs.SetupType);
@@ -6671,6 +6749,8 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             .AppendLine("```diff")
             .AppendLine(diffSection)
             .AppendLine("```")
+            .AppendLine()
+            .AppendLine(BuildQaE2eTestRunRules(inputs, evaluator))
             .AppendLine()
             .AppendLine(task);
 
@@ -7886,6 +7966,10 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // the work item reaches a loop already running. Null keeps the briefs the
         // loop started with. A failed or empty rebuild keeps the previous ones.
         Func<CancellationToken, Task<(string Generator, string Evaluator)?>>? refreshPrompts = null,
+        // Tells each evaluator turn which files changed since its last verdict
+        // in this run (WorktreeContentTree), so a qa-e2e evaluator re-runs only
+        // the rows those files can affect instead of the whole suite.
+        bool evaluatorSeesChangesSinceLastVerdict = false,
         // Phase 49 -- resolved build command for the per-iter build gate
         // (impl phase only). When null, the gate is skipped: either the
         // repo's ecosystem isn't recognised by BuildSystemDetector or
@@ -9834,6 +9918,11 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             }
         }
 
+        // The worktree snapshot taken at the evaluator's last verdict in this
+        // run (evaluatorSeesChangesSinceLastVerdict); null before the first.
+        string? lastVerdictTree = null;
+        var hadVerdict = false;
+
         async Task<EvaluatorRunOutput> EvaluatorDelegate(int iter, string genOutput, CancellationToken iterCt)
         {
             if (string.IsNullOrEmpty(evalAgentId) || evalContext is null)
@@ -10077,6 +10166,27 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             var iterEvaluatorPrompt = diffHeader is null
                 ? evaluatorPrompt
                 : diffHeader + "\n" + evaluatorPrompt;
+
+            if (evaluatorSeesChangesSinceLastVerdict)
+            {
+                var tree = await WorktreeContentTree.TreeAsync(workspace, iterCt);
+                var changedSince = lastVerdictTree is not null && tree is not null
+                    ? await WorktreeContentTree.ChangedAsync(workspace, lastVerdictTree, tree, iterCt)
+                    : null;
+                iterEvaluatorPrompt = WorktreeContentTree.EvaluatorHeader(changedSince, firstVerdict: !hadVerdict)
+                    + "\n" + iterEvaluatorPrompt;
+                await this.taskChannel.EmitAsync(workItemId, "task.eval.changed-since-verdict", new
+                {
+                    iter,
+                    firstVerdict = !hadVerdict,
+                    changed = changedSince?.Take(100).ToList(),
+                    changedCount = changedSince?.Count,
+                    fromTree = lastVerdictTree,
+                    toTree = tree,
+                }, agentId: evalAgentId, crewId: evalCrewId, ct: iterCt);
+                lastVerdictTree = tree;
+                hadVerdict = true;
+            }
 
             // The evaluator scores against the operator's pins and answers,
             // and defers what only something outside the stage can unblock.
