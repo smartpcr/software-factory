@@ -266,8 +266,24 @@ public class Phase74PerWorkItemMutexTests : IDisposable
         var a = Task.Run(() => Run("ws-A", aGenStarted, bGateRelease.Task));
         var b = Task.Run(() => Run("ws-B", bGenStarted, bGateRelease.Task));
 
-        // Both generators must enter without blocking each other.
-        await Task.WhenAll(aGenStarted.Task, bGenStarted.Task);
+        // Both generators must enter without blocking each other. A run that
+        // ends (or throws) before its generator would otherwise leave this
+        // wait, and the other run's generator, blocked forever.
+        var bothStarted = Task.WhenAll(aGenStarted.Task, bGenStarted.Task);
+        var first = await Task.WhenAny(bothStarted, a, b, Task.Delay(TimeSpan.FromSeconds(30)));
+        if (first != bothStarted)
+        {
+            bGateRelease.TrySetResult(true);
+            var ended = first == a ? "ws-A" : first == b ? "ws-B" : null;
+            Assert.Fail(ended is null
+                ? "Neither generator started within 30 s."
+                : $"{ended} ended before its generator ran: "
+                    + ((Task<DeliverableLoopResult>)first) switch
+                    {
+                        { IsFaulted: true } t => t.Exception!.GetBaseException().ToString(),
+                        var t => $"verdict {t.Result.FinalVerdict}",
+                    });
+        }
 
         bGateRelease.SetResult(true);
         var results = await Task.WhenAll(a, b);
@@ -323,16 +339,22 @@ public class Phase74PerWorkItemMutexTests : IDisposable
         // EnsureCreatedAsync alone wouldn't work because EF skips on
         // the History marker).
         var ctlOpt = new DbContextOptionsBuilder<ControlDbContext>()
-            .UseSqlite($"Data Source={dbPath}").Options;
+            .UseSqlite($"Data Source={dbPath};Default Timeout=30").Options;
         await using (var ctl = new ControlDbContext(ctlOpt))
         {
             await RunCreateScriptAsync(ctl);
         }
         var prodOpt = new DbContextOptionsBuilder<ProductDbContext>()
-            .UseSqlite($"Data Source={dbPath}").Options;
+            .UseSqlite($"Data Source={dbPath};Default Timeout=30").Options;
         await using (var prod = new ProductDbContext(prodOpt))
         {
             await RunCreateScriptAsync(prod);
+
+            // Match production (Program.cs): WAL lets concurrent loops write
+            // the same file. In the default rollback journal two loops that
+            // both write at once get an immediate SQLITE_BUSY "database is
+            // locked" instead of waiting their turn.
+            await prod.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL;");
         }
     }
 
@@ -354,14 +376,14 @@ public class Phase74PerWorkItemMutexTests : IDisposable
     private static ControlDbContext BuildControl(string dbPath)
     {
         var opt = new DbContextOptionsBuilder<ControlDbContext>()
-            .UseSqlite($"Data Source={dbPath}").Options;
+            .UseSqlite($"Data Source={dbPath};Default Timeout=30").Options;
         return new ControlDbContext(opt);
     }
 
     private static ProductDbContext BuildProduct(string dbPath)
     {
         var opt = new DbContextOptionsBuilder<ProductDbContext>()
-            .UseSqlite($"Data Source={dbPath}").Options;
+            .UseSqlite($"Data Source={dbPath};Default Timeout=30").Options;
         return new ProductDbContext(opt);
     }
 }
