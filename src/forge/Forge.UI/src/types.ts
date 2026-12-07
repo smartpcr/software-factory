@@ -940,7 +940,7 @@ export interface CostSlice {
   spark: number[];
 }
 
-export type CostBucket = 'day' | 'week' | 'month';
+export type CostBucket = 'hour' | 'day' | 'week' | 'month';
 
 /** Range query for GET /api/cost/summary — inclusive UTC dates. */
 export interface CostRangeQuery {

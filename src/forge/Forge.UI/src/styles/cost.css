@@ -128,6 +128,14 @@
 .cost-chart-stack .seg:hover {
   filter: brightness(1.15);
 }
+/* A bar that opens its finer buckets on click. */
+.cost-chart-col.drillable { cursor: pointer; }
+.cost-chart-col.drillable:hover .cost-chart-stack { border-color: var(--accent); }
+.cost-chart-col.drillable:focus-visible { outline: none; }
+.cost-chart-col.drillable:focus-visible .cost-chart-stack {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
 .cost-chart-col[data-today='true'] .cost-chart-stack {
   outline: 1.5px solid var(--accent);
   outline-offset: -1.5px;
@@ -381,6 +389,33 @@
 }
 .cost-range-custom input[type='date']:focus { outline: none; }
 .cost-range-custom .filter-select:focus-within { border-color: var(--accent); }
+/* Drill-down trail: the range, then each bar clicked into. */
+.cost-drill {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.cost-drill-step {
+  background: none;
+  border: none;
+  padding: 2px 4px;
+  font: inherit;
+  color: var(--text-primary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+button.cost-drill-step:hover { color: var(--accent); }
+.cost-drill-step:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cost-drill-step.is-current {
+  text-decoration: none;
+  cursor: default;
+  font-weight: 600;
+}
+.cost-drill-sep { color: var(--text-secondary); }
 .cost-range-summary {
   margin-left: auto;
   font-family: var(--font-mono);

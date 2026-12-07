@@ -24,11 +24,11 @@ using Microsoft.EntityFrameworkCore;
 /// <remarks>
 /// The range is chosen with either <c>days</c> (the last N days ending
 /// today, default 7) or <c>from</c>/<c>to</c> (inclusive UTC dates,
-/// <c>yyyy-MM-dd</c>). <c>bucket</c> is <c>day</c>, <c>week</c> (weeks start
-/// on Monday, clipped to the range) or <c>month</c> (calendar months,
-/// clipped); when omitted it is picked from the range length so the chart
-/// stays readable: up to 31 days by day, up to 120 days by week, otherwise
-/// by month.
+/// <c>yyyy-MM-dd</c>). <c>bucket</c> is <c>hour</c> (UTC hours, one-day
+/// ranges only), <c>day</c>, <c>week</c> (weeks start on Monday, clipped to
+/// the range) or <c>month</c> (calendar months, clipped); when omitted it is
+/// picked from the range length so the chart stays readable: a single day by
+/// hour, up to 31 days by day, up to 120 days by week, otherwise by month.
 /// </remarks>
 public static class CostEndpoints
 {
@@ -111,16 +111,26 @@ public static class CostEndpoints
         }
 
         var bucketKind = string.IsNullOrWhiteSpace(bucket)
-            ? spanDays <= AutoDayBucketMaxDays ? "day" : spanDays <= AutoWeekBucketMaxDays ? "week" : "month"
+            ? spanDays == 1 ? "hour" : spanDays <= AutoDayBucketMaxDays ? "day" : spanDays <= AutoWeekBucketMaxDays ? "week" : "month"
             : bucket.Trim().ToLowerInvariant();
-        if (bucketKind is not ("day" or "week" or "month"))
+        if (bucketKind is not ("hour" or "day" or "week" or "month"))
         {
-            return Results.BadRequest(new { error = "bucket must be day, week or month" });
+            return Results.BadRequest(new { error = "bucket must be hour, day, week or month" });
         }
 
-        var buckets = BuildBuckets(rangeStart, rangeEnd, bucketKind);
+        // Hour buckets split one day into its 24 UTC hours; a longer range
+        // would need hundreds of bars.
+        var byHour = bucketKind == "hour";
+        if (byHour && spanDays != 1)
+        {
+            return Results.BadRequest(new { error = "bucket hour needs a one-day range (from equal to to)" });
+        }
+
+        var buckets = byHour
+            ? Enumerable.Repeat((Start: rangeStart, End: rangeEnd), 24).ToList()
+            : BuildBuckets(rangeStart, rangeEnd, bucketKind);
         var dayToBucket = new int[spanDays];
-        for (var b = 0; b < buckets.Count; b++)
+        for (var b = 0; !byHour && b < buckets.Count; b++)
         {
             for (var d = buckets[b].Start; d <= buckets[b].End; d = d.AddDays(1))
             {
@@ -270,7 +280,7 @@ public static class CostEndpoints
                 continue;
             }
 
-            var b = dayToBucket[(int)(date - rangeStart).TotalDays];
+            var b = byHour ? r.StartedAt.UtcDateTime.Hour : dayToBucket[(int)(date - rangeStart).TotalDays];
 
             rangeUsd += r.CostUsd;
             bucketTotals[b] += r.CostUsd;
@@ -311,7 +321,7 @@ public static class CostEndpoints
             var (start, end) = buckets[i];
             points.Add(new CostDailyPoint(
                 Date: FormatDate(start),
-                Label: BucketLabel(start, bucketKind, spanDays, rangeStart, rangeEnd),
+                Label: byHour ? $"{i:00}:00" : BucketLabel(start, bucketKind, spanDays, rangeStart, rangeEnd),
                 TotalUsd: Round(bucketTotals[i]),
                 ByEpic: bucketByEpic[i].ToDictionary(kv => kv.Key, kv => Round(kv.Value), StringComparer.OrdinalIgnoreCase),
                 EndDate: FormatDate(end)));
@@ -383,9 +393,9 @@ public static class CostEndpoints
             .OrderByDescending(x => x.CostRangeUsd)
             .ToList();
 
-        var todayIndex = today >= rangeStart && today <= rangeEnd
-            ? dayToBucket[(int)(today - rangeStart).TotalDays]
-            : -1;
+        var todayIndex = today < rangeStart || today > rangeEnd
+            ? -1
+            : byHour ? nowUtc.UtcDateTime.Hour : dayToBucket[(int)(today - rangeStart).TotalDays];
 
         return Results.Ok(new CostSummary(
             TodayUsd: Round(todayUsd),

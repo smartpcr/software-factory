@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { useStateStore } from '@/state/useStateStore';
 import { sampleState } from '@/sampleData';
 import { forgeApi } from '@/api/forgeApi';
-import type { AgentBurn, Card, CostSlice, CostSummary, Epic } from '@/types';
+import type { AgentBurn, Card, CostBucket, CostDailyPoint, CostSlice, CostSummary, Epic } from '@/types';
 
 // Per Phase 11 of forge_implementation.md the agent_usage ledger is the
 // source of truth for cost; these constants are kept as offline-only
@@ -69,9 +69,10 @@ function buildFallback(): CostSummary {
 // The server buckets spend by UTC day, so every date here is a UTC
 // calendar date (yyyy-MM-dd) — "today" must match the server's today.
 
-type RangePreset = 'week' | 'month' | 'year' | 'custom';
+type RangePreset = 'day' | 'week' | 'month' | 'year' | 'custom';
 
 const RANGE_PRESETS: Array<{ key: RangePreset; label: string }> = [
+  { key: 'day',    label: 'Day' },
   { key: 'week',   label: 'Week' },
   { key: 'month',  label: 'Month' },
   { key: 'year',   label: 'Year' },
@@ -104,10 +105,12 @@ function fmtDate(iso: string, withYear: boolean): string {
   });
 }
 
-// Week / Month are rolling day windows; Year is the last 12 calendar
-// months (this month included) so the chart shows 12 whole-month bars.
+// Day is today, by UTC hour; Week / Month are rolling day windows; Year is
+// the last 12 calendar months (this month included) so the chart shows 12
+// whole-month bars.
 function presetRange(preset: Exclude<RangePreset, 'custom'>): { from: string; to: string } {
   const to = utcToday();
+  if (preset === 'day') return { from: to, to };
   if (preset === 'week') return { from: addUtcDays(to, -6), to };
   if (preset === 'month') return { from: addUtcDays(to, -29), to };
   const d = new Date(`${to}T00:00:00Z`);
@@ -116,6 +119,7 @@ function presetRange(preset: Exclude<RangePreset, 'custom'>): { from: string; to
 }
 
 function rangeLabels(preset: RangePreset, from: string, to: string): { long: string; short: string } {
+  if (preset === 'day') return { long: 'Today', short: '24h' };
   if (preset === 'week') return { long: 'Past 7 days', short: '7d' };
   if (preset === 'month') return { long: 'Past 30 days', short: '30d' };
   if (preset === 'year') return { long: 'Past 12 months', short: '12m' };
@@ -124,6 +128,35 @@ function rangeLabels(preset: RangePreset, from: string, to: string): { long: str
     ? fmtDate(from, true)
     : `${fmtDate(from, !sameYear)} – ${fmtDate(to, true)}`;
   return { long, short: 'Range' };
+}
+
+// Clicking a bar drills into it one bucket finer: a month into its weeks, a
+// week into its days, a day into its hours. An hour is the finest bucket.
+const FINER_BUCKET: Partial<Record<CostBucket, CostBucket>> = { month: 'week', week: 'day', day: 'hour' };
+
+interface DrillLevel {
+  from: string;
+  to: string;
+  bucket: CostBucket;
+  /** Breadcrumb text, e.g. "Nov 2026" or "Nov 3 – Nov 9, 2026". */
+  label: string;
+}
+
+function hourSpan(label: string): string {
+  const h = Number.parseInt(label, 10);
+  return Number.isNaN(h) ? label : `${label}–${String((h + 1) % 24).padStart(2, '0')}:00 UTC`;
+}
+
+/** What a bar covers, for its tooltip and the breadcrumb. */
+function barSpan(day: CostDailyPoint, bucket: CostBucket | undefined): string {
+  if (bucket === 'hour') return `${fmtDate(day.date, true)} ${hourSpan(day.label)}`;
+  if (bucket === 'month' && day.endDate) {
+    const d = new Date(`${day.date}T00:00:00Z`);
+    return d.toLocaleDateString('en-US', { timeZone: 'UTC', month: 'short', year: 'numeric' });
+  }
+  return day.endDate && day.endDate !== day.date
+    ? `${fmtDate(day.date, false)} – ${fmtDate(day.endDate, true)}`
+    : fmtDate(day.date, true);
 }
 
 function epicVar(color: string): string {
@@ -292,7 +325,11 @@ export function CostView() {
   // Range state. `customRange` is the applied custom range; the draft
   // inputs only take effect on Apply so typing a date doesn't refetch on
   // every keystroke.
-  const [preset, setPreset] = useState<RangePreset>('week');
+  const [preset, setPresetState] = useState<RangePreset>('week');
+  // Bars clicked into, outermost first. Picking a range starts over.
+  const [drill, setDrill] = useState<DrillLevel[]>([]);
+  const setPreset = (p: RangePreset) => { setPresetState(p); setDrill([]); };
+  const drilled = drill.length > 0 ? drill[drill.length - 1] : null;
   const [customRange, setCustomRange] = useState(() => presetRange('month'));
   const [draftFrom, setDraftFrom] = useState(customRange.from);
   const [draftTo, setDraftTo] = useState(customRange.to);
@@ -302,7 +339,8 @@ export function CostView() {
   // build that ignores from/to and always returns the last 7 days.
   const [apiIgnoresRange, setApiIgnoresRange] = useState(false);
 
-  const range = preset === 'custom' ? customRange : presetRange(preset);
+  const range: { from: string; to: string; bucket?: CostBucket } = drilled
+    ?? (preset === 'custom' ? customRange : presetRange(preset));
   const today = utcToday();
   const draftError = !draftFrom || !draftTo
     ? 'Pick both dates'
@@ -319,7 +357,7 @@ export function CostView() {
     setLoading(true);
     void (async () => {
       try {
-        const live = await forgeApi.getCostSummary({ from: range.from, to: range.to });
+        const live = await forgeApi.getCostSummary({ from: range.from, to: range.to, bucket: range.bucket });
         if (cancelled) return;
         setSummary(live);
         setApiIgnoresRange(!live.rangeStart);
@@ -333,7 +371,7 @@ export function CostView() {
       }
     })();
     return () => { cancelled = true; };
-  }, [range.from, range.to]);
+  }, [range.from, range.to, range.bucket]);
 
   // Describe the range the server actually used (it trims a future end
   // date to today); fall back to the requested range for the fixtures.
@@ -342,9 +380,19 @@ export function CostView() {
   // An older API always returns 7 days; label what is shown, not what was asked.
   const labels = apiIgnoresRange
     ? { long: 'Past 7 days', short: '7d' }
-    : rangeLabels(preset, shownFrom, shownTo);
+    : rangeLabels(drilled ? 'custom' : preset, shownFrom, shownTo);
   const rangeDays = daysBetween(shownFrom, shownTo);
-  const bucketWord = summary.bucket === 'month' ? 'month' : summary.bucket === 'week' ? 'week' : 'day';
+  const bucketWord = summary.bucket ?? 'day';
+  // A bar can be drilled into when a finer bucket exists and the server
+  // honours ranges (an older build always returns the last 7 days).
+  const finer = apiIgnoresRange || loading ? undefined : FINER_BUCKET[summary.bucket ?? 'day'];
+  const drillInto = (day: CostDailyPoint) => {
+    if (!finer) return;
+    setDrill((d) => [...d, { from: day.date, to: day.endDate || day.date, bucket: finer, label: barSpan(day, summary.bucket) }]);
+  };
+  const baseLabel = preset === 'custom'
+    ? rangeLabels('custom', customRange.from, customRange.to).long
+    : RANGE_PRESETS.find((p) => p.key === preset)!.label;
 
   // Breakdown dimension for the burn table. Anything other than "agent"
   // needs slices, which older API builds and the offline fixtures lack.
@@ -540,9 +588,23 @@ export function CostView() {
           </form>
         )}
 
+        {drill.length > 0 && (
+          <nav className="cost-drill" aria-label="Drill-down">
+            <button type="button" className="cost-drill-step" onClick={() => setDrill([])}>{baseLabel}</button>
+            {drill.map((lvl, i) => (
+              <Fragment key={`${lvl.from}:${lvl.bucket}`}>
+                <span className="cost-drill-sep" aria-hidden="true">›</span>
+                {i === drill.length - 1
+                  ? <span className="cost-drill-step is-current" aria-current="page">{lvl.label}</span>
+                  : <button type="button" className="cost-drill-step" onClick={() => setDrill((d) => d.slice(0, i + 1))}>{lvl.label}</button>}
+              </Fragment>
+            ))}
+          </nav>
+        )}
+
         <span className="cost-range-summary">
           {labels.long}
-          {preset !== 'custom' && <> · {fmtDate(shownFrom, shownFrom.slice(0, 4) !== shownTo.slice(0, 4))} – {fmtDate(shownTo, true)}</>}
+          {preset !== 'custom' && !drilled && <> · {fmtDate(shownFrom, shownFrom.slice(0, 4) !== shownTo.slice(0, 4))} – {fmtDate(shownTo, true)}</>}
           {' '}· by {bucketWord}
           {loading && <> · loading…</>}
           {apiIgnoresRange && !loading && (
@@ -637,8 +699,11 @@ export function CostView() {
         <div className="cost-main">
           <div className="cost-card">
             <div className="cost-card-head">
-              <span className="cost-card-title">Spend by epic — {preset === 'custom' ? labels.long : labels.long.toLowerCase()}</span>
-              <span className="cost-card-eyebrow">stacked by {bucketWord} · ${rangeTotal.toFixed(2)} total</span>
+              <span className="cost-card-title">Spend by epic — {preset === 'custom' || drilled ? labels.long : labels.long.toLowerCase()}</span>
+              <span className="cost-card-eyebrow">
+                stacked by {bucketWord} · ${rangeTotal.toFixed(2)} total
+                {finer && <> · click a bar for its {finer === 'day' ? 'days' : `${finer}s`}</>}
+              </span>
             </div>
             <div className="cost-chart">
               <div className="cost-chart-yaxis">
@@ -659,17 +724,24 @@ export function CostView() {
                 {summary.days.map((day, i) => {
                   const dayTotal = day.totalUsd;
                   const heightPct = dayMax > 0 ? (dayTotal / dayMax) * 100 : 0;
-                  const span = day.endDate && day.endDate !== day.date
-                    ? `${fmtDate(day.date, false)} – ${fmtDate(day.endDate, true)}`
-                    : fmtDate(day.date, true);
+                  const span = barSpan(day, summary.bucket);
                   // Always label the last bar; otherwise every Nth counting back from it.
                   const showLabel = (barCount - 1 - i) % labelEvery === 0;
                   return (
                     <div
-                      className="cost-chart-col"
-                      key={day.date}
+                      className={`cost-chart-col${finer ? ' drillable' : ''}`}
+                      key={`${day.date}:${i}`}
                       data-today={i === summary.todayIndex || undefined}
                       title={`${span} · ${fmt(dayTotal)}`}
+                      {...(finer ? {
+                        role: 'button',
+                        tabIndex: 0,
+                        'aria-label': `${span}, ${fmt(dayTotal)}. Show its ${finer === 'day' ? 'days' : `${finer}s`}`,
+                        onClick: () => drillInto(day),
+                        onKeyDown: (e: KeyboardEvent) => {
+                          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); drillInto(day); }
+                        },
+                      } : {})}
                     >
                       <div className="cost-chart-stack" style={{ height: `${heightPct}%` }}>
                         {Object.entries(day.byEpic).map(([epicId, v]) => {
