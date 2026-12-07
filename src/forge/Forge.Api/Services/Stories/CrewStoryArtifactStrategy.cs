@@ -3078,6 +3078,22 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // cleanup correctly does NOT trigger -- the gen/eval loop's own
         // resume logic in DeliverableLoop picks up from lastPersisted.Iter.
         var isFreshFirstIteration = existingDeliverables.Count == 0;
+        if (isFreshFirstIteration && !restartFromScratch)
+        {
+            // A first iteration interrupted before its verdict (a restart) has
+            // run history but no deliverable. Keep its doc, transcript and
+            // work, and resume (PlanDocRunHistory).
+            using var historyScope = this.scopeFactory.CreateScope();
+            var historyDb = historyScope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            if (await PlanDocRunHistory.HasRunSinceAsync(historyDb, docWorkItemId, spawn.CreatedAt, ct))
+            {
+                isFreshFirstIteration = false;
+                this.logger?.LogInformation(
+                    "Plan file '{File}' (workItem {WorkItem}) has an interrupted run and no verdict; resuming it instead of starting fresh.",
+                    spec.FileName, docWorkItemId);
+            }
+        }
+
         var shouldCleanup = restartFromScratch || (!forceResume && isFreshFirstIteration);
 
         // Phase 53 — resolve this doc's position in the canonical sequence so

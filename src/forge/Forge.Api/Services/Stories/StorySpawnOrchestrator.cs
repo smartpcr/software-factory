@@ -841,7 +841,11 @@ public sealed class StorySpawnOrchestrator
 
         var hasAnyDeliverable = await db.Deliverables
             .AnyAsync(d => d.WorkItemId == docWorkItemId, ct);
-        var isFirstDrive = !hasAnyDeliverable;
+        // A run interrupted before its first verdict (a restart mid-iteration)
+        // has no deliverable but has run history: resume it on its branch,
+        // never reset it as a new spawn (PlanDocRunHistory).
+        var isFirstDrive = !hasAnyDeliverable
+            && !await PlanDocRunHistory.HasRunSinceAsync(db, docWorkItemId, spawn.CreatedAt, ct);
         if (isFirstDrive)
         {
             await this.git.EnsureBranchFreshAsync(repo, docBranch, baseBranch, ct);
@@ -1130,7 +1134,8 @@ public sealed class StorySpawnOrchestrator
                 // aren't blown away.
                 var hasAnyPlanDeliverable = await db.Deliverables
                     .AnyAsync(d => d.WorkItemId.StartsWith($"plan-doc:{spawn.Id}:"), ct);
-                var isFirstDrive = string.IsNullOrEmpty(spawn.PlanPrId) && !hasAnyPlanDeliverable;
+                var isFirstDrive = string.IsNullOrEmpty(spawn.PlanPrId) && !hasAnyPlanDeliverable
+                    && !await PlanDocRunHistory.HasRunSinceAsync(db, $"plan-doc:{spawn.Id}:", spawn.CreatedAt, ct);
                 if (isFirstDrive)
                 {
                     await this.git.EnsureBranchFreshAsync(repo, planBranch, baseBranch, ct);
