@@ -185,6 +185,10 @@ rect.traj-bar--tool.is-error { stroke: var(--c-critical); stroke-width: 2.5; vec
    red stop line where the run ended. */
 rect.traj-bar--tool.is-cutoff { stroke-dasharray: 5 3; }
 .traj-cutoff-mark { stroke: var(--c-critical); stroke-width: 3; vector-effect: non-scaling-stroke; pointer-events: none; }
+/* Forge.Api stopped under a run: a dashed red line through every lane, with
+   a wider invisible strip in the run's lane so the hover text is reachable. */
+.traj-interrupt-mark__line { stroke: var(--c-critical); stroke-width: 2; stroke-dasharray: 4 3; vector-effect: non-scaling-stroke; pointer-events: none; }
+.traj-interrupt-mark__hit { fill: transparent; cursor: help; }
 /* A call still running: outlined in the text colour until its result arrives. */
 rect.traj-bar--tool.is-running { stroke: var(--traj-text); stroke-width: 1; stroke-dasharray: 2 2; vector-effect: non-scaling-stroke; }
 /* Words on long calls, test/build runs and gates. A solid chip in the
@@ -208,6 +212,7 @@ rect.traj-bar--tool.is-running { stroke: var(--traj-text); stroke-width: 1; stro
   border-radius: 2px;
 }
 .traj-bar-label.is-cutoff { box-shadow: inset 3px 0 0 var(--c-critical); padding-left: 6px; }
+.traj-bar-label.is-interrupt { box-shadow: inset 3px 0 0 var(--c-critical); padding-left: 6px; margin-left: 3px; }
 /* Gates are status: green passed, red failed, neutral skipped or running. */
 rect.traj-bar--gate { fill: var(--c-tick); }
 rect.traj-bar--gate.is-ok { fill: var(--c-good); }
@@ -341,6 +346,7 @@ rect.traj-bar--event.is-error { fill: var(--c-critical); }
 .traj-row__dur.is-long { font-weight: 700; text-decoration: underline; text-underline-offset: 2px; }
 .traj-status { font-size: 10.5px; padding: 0 5px; border: 1px solid var(--traj-border); border-radius: 2px; }
 .traj-status--running { border-color: var(--k-assistant); }
+.traj-status--interrupted { border-color: var(--c-critical); cursor: help; }
 .traj-status--error { border-color: var(--k-error); }
 .traj-status--ok { border-color: var(--k-gate); }
 

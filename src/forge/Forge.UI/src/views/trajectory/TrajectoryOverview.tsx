@@ -11,8 +11,27 @@ import {
   barLabel, batchFamily, formatDuration, toolFamily, toolTally, type ToolFamily, type TrajGroup, type Trajectory, type TrajRecord,
 } from './trajectoryModel';
 
-/** One agent run drawn as a band across its lane, under its records. */
-export interface OverviewRun { id: string; from: number; to: number; title: string }
+/**
+ * One agent run drawn as a band across its lane, under its records. A run
+ * Forge.Api's stop cut off carries where Forge noticed it and why.
+ */
+export interface OverviewRun {
+  id: string;
+  from: number;
+  to: number;
+  title: string;
+  interruptedAt?: number | null;
+  interruptedTitle?: string;
+}
+
+/** The hover text of an interrupted run's marker: what stopped it and when it last did anything. */
+export function interruptTitle(i: NonNullable<TrajGroup['interrupted']>): string {
+  const lines = [`Interrupted: ${i.reason}.`];
+  if (i.lastEventAt !== null) lines.push(`Last activity at ${clock(i.lastEventAt)}.`);
+  if (i.at !== null) lines.push(`Forge.Api was back at ${clock(i.at)} and closed the run; the scheduler dispatches a new one.`);
+  lines.push('Nothing was recorded between the stop and the next run, so that stretch is empty.');
+  return lines.join('\n');
+}
 
 export interface OverviewLane { key: string; label: string; records: TrajRecord[]; runs?: OverviewRun[] }
 
@@ -211,6 +230,23 @@ export function TrajectoryOverview({ traj, lanes, focus, selectedId, onFocus, on
           <title>{run.title}</title>
         </rect>,
       );
+      // Forge.Api stopped under this run: a dashed stop line through every
+      // lane (the stop halted them all) and a word in the run's own lane.
+      const ia = run.interruptedAt;
+      if (ia != null && ia >= dom.from && ia <= dom.to) {
+        const ix = x(ia);
+        runs.push(
+          <g key={`${run.id}:interrupt`} className="traj-interrupt-mark">
+            <title>{run.interruptedTitle}</title>
+            <line className="traj-interrupt-mark__line" x1={ix} x2={ix} y1={0} y2={height} />
+            <rect className="traj-interrupt-mark__hit" x={ix - 4} y={li * LANE_H} width={8} height={LANE_H} />
+          </g>,
+        );
+        labels.push({
+          id: `${run.id}:interrupt`, left: Math.min(ix, W * 0.9) / W, width: 0.1, top: li * LANE_H + MAIN_Y,
+          text: 'interrupted', cls: ' is-interrupt',
+        });
+      }
     }
     for (const r of lane.records) {
       const start = r.startedAt ?? r.endedAt;

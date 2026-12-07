@@ -11,7 +11,7 @@ import {
   LONG_CALL_MS, buildTrajectory, formatDuration, formatTokens, mergeEvents, recordMatches, recordOverlaps, toolFamily,
   type TrajGroup, type TrajKind, type TrajRecord, type TrajStep, type TrajTurn,
 } from './trajectoryModel';
-import { TrajectoryOverview, runTitle, type OverviewLane, type OverviewRun } from './TrajectoryOverview';
+import { TrajectoryOverview, interruptTitle, runTitle, type OverviewLane, type OverviewRun } from './TrajectoryOverview';
 import { TrajectoryInspector } from './TrajectoryInspector';
 
 interface Props {
@@ -182,7 +182,11 @@ export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onL
         // turn whose tool calls and tokens are not loaded (or were evicted)
         // still shows as one run of work with its time split, not a gap.
         if (g.kind === 'agent' && g.startedAt !== null && g.endedAt !== null && g.endedAt > g.startedAt) {
-          lane.runs.push({ id: g.id, from: g.startedAt, to: g.endedAt, title: runTitle(laneLabel(k), g, loaded) });
+          lane.runs.push({
+            id: g.id, from: g.startedAt, to: g.endedAt, title: runTitle(laneLabel(k), g, loaded),
+            interruptedAt: g.interrupted?.at ?? null,
+            interruptedTitle: g.interrupted ? interruptTitle(g.interrupted) : undefined,
+          });
         }
         byKey.set(k, lane);
       }
@@ -294,6 +298,9 @@ export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onL
         <div className="traj-group__head">
           <span className="traj-group__who">{g.kind === 'forge' ? 'FORGE' : `${(g.role ?? 'agent').toUpperCase()}${g.agentId ? ` · ${g.agentId}` : ''}`}</span>
           <span className="traj-group__usage">{usageLine(g)}</span>
+          {g.interrupted && (
+            <span className="traj-status traj-status--interrupted" title={interruptTitle(g.interrupted)}>interrupted</span>
+          )}
           {g.kind === 'agent' && !g.finished && (g.started
             ? <span className="traj-status traj-status--running">running</span>
             : <span className="traj-status" title="Forge wrote this prompt, but no agent run started from it">no run started</span>)}

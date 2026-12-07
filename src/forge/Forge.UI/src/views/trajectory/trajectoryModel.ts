@@ -111,6 +111,12 @@ export interface TrajGroup {
   /** A run started (task.started or any event of its invocation); a prompt alone does not start one. */
   started: boolean;
   finished: boolean;
+  /**
+   * The run was cut off by Forge.Api stopping (task.interrupted, written at
+   * the next start): when Forge noticed, the run's last event before the
+   * stop, and why.
+   */
+  interrupted: { at: number | null; lastEventAt: number | null; reason: string } | null;
   usage: TrajUsage | null;
   /** The run's time summary, when Forge recorded one. */
   timing: TrajTiming | null;
@@ -160,8 +166,8 @@ function roleOf(p: Record<string, unknown>): string | null {
 }
 
 const RUN_META_KINDS = new Set(['task.started', 'task.sessioninfo', 'task.finished']);
-/** A run's end that is not task.finished: a failure, the time limit, a cancel. */
-const RUN_END_KINDS = new Set(['task.failed', 'task.generator.ended-at-budget', 'task.cancelled', 'task.aborted']);
+/** A run's end that is not task.finished: a failure, the time limit, a cancel, Forge.Api stopping. */
+const RUN_END_KINDS = new Set(['task.failed', 'task.generator.ended-at-budget', 'task.cancelled', 'task.aborted', 'task.interrupted']);
 
 /** A task.turn-summary payload as TrajTiming; null when it has no duration. */
 export function timingOf(p: Record<string, unknown>): TrajTiming | null {
@@ -428,7 +434,7 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[], options?
       id: `${kind}:${e.id}`, kind,
       role: kind === 'agent' ? roleOf(p) : null,
       agentId: kind === 'agent' ? (e.agentId || str(p.agentId)) : null,
-      model: null, invocationId: null, startedAt: time(e), endedAt: time(e), started: false, finished: false, usage: null,
+      model: null, invocationId: null, startedAt: time(e), endedAt: time(e), started: false, finished: false, interrupted: null, usage: null,
       timing: null, steps: [{ index: 0, records: [] }],
     };
     turn.groups.push(g);
@@ -741,6 +747,28 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[], options?
         cutOffCalls(run, at, str(p.error) ?? str(p.reason) ?? kind.replace(/^task\./, ''));
         openAnswer.delete(run);
         writingBatch.delete(run);
+      }
+      // Forge.Api stopped under the run: the run ends here, and its row goes
+      // in the run's own iteration, wherever the marker landed in the log.
+      if (kind === 'task.interrupted') {
+        const reason = str(p.reason) ?? 'Forge.Api stopped while this run was in progress';
+        const lastRaw = str(p.lastEventAt);
+        const last = lastRaw !== null && Number.isFinite(Date.parse(lastRaw)) ? Date.parse(lastRaw) : null;
+        const home = (run && turns.find((t) => t.groups.includes(run))) ?? turn;
+        if (run) {
+          run.interrupted = { at, lastEventAt: last, reason };
+          run.finished = true;
+          touch(home, run, at);
+        }
+        const group = forgeGroup(home, e);
+        addRecord(group, {
+          id: `event:${e.id}`, kind: 'event', title: 'interrupted',
+          preview: oneLine(`${reason}${last !== null ? `; last activity ${new Date(last).toLocaleTimeString()}` : ''}`),
+          status: 'error', startedAt: at, endedAt: at, durationMs: null, role: run?.role ?? null, agentId: run?.agentId ?? null,
+          output: JSON.stringify(p, null, 2), events: [e],
+        });
+        touch(home, group, at);
+        continue;
       }
     }
 

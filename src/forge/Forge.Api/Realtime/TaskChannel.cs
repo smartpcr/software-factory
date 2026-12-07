@@ -77,6 +77,8 @@ public sealed class TaskChannel
         // tokens are evicted (harness:DSH-M4 stage 8.7, 2026-12-05: the
         // 30-minute turns of earlier iterations drew as empty gaps).
         "task.started", "task.finished", "task.turn-summary",
+        // The end of a run the host's stop killed (InterruptedRunSweep).
+        "task.interrupted",
         // A review fix committed to the branch, and the pre-merge gate that
         // must pass after it: the orchestrator compares their row ids to
         // decide whether the PR may merge, so neither may be evicted.

@@ -429,6 +429,10 @@ builder.Services.AddScoped<Forge.Api.Services.Chat.IChatNotifier, Forge.Api.Serv
 // Phase 95 (Part B) — spawn ⇄ forum-topic channel map (create-on-first-need +
 // reverse thread→spawn route resolution for inbound).
 builder.Services.AddChatChannelMap<Forge.Api.Services.Chat.ForgeChatChannelStore>();
+// Marks the runs the last stop killed. Registered before every hosted service
+// that dispatches runs, so each marker lands before the run that replaces it.
+builder.Services.AddSingleton<Forge.Api.Services.InterruptedRunSweep>();
+if (enableBackground) builder.Services.AddHostedService(sp => sp.GetRequiredService<Forge.Api.Services.InterruptedRunSweep>());
 builder.Services.AddSingleton<Forge.Api.Services.Chat.ChatBridgeService>();
 if (enableBackground) builder.Services.AddHostedService(sp => sp.GetRequiredService<Forge.Api.Services.Chat.ChatBridgeService>());
 // Phase 95 (Phase 4) — inbound: durable cursor + dispatcher subscribed to the

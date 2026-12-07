@@ -428,4 +428,30 @@ describe('buildTrajectory with an unloaded stretch', () => {
     expect(barLabel(b, T0 + 160_000)).toBe('build · 1m 0s · running');
     expect(b.cutOff).toBeUndefined();
   });
+
+  it('closes a run Forge.Api stopped under, in the run\'s own iteration', () => {
+    // harness:DSH-M4 10.4-e2e, 2026-12-06: a restart killed the generator
+    // mid-call. At the next start Forge wrote task.interrupted; here it
+    // arrives after the next iteration began, which must not move it.
+    const lastAt = new Date(T0 + 30_000).toISOString();
+    const traj = buildTrajectory([
+      ev('task.iteration.started', 0, { iter: 2 }),
+      ev('task.started', 1, gen()),
+      ev('task.toolcall', 30, gen({ toolName: 'powershell', toolCallId: 'k', toolPayload: '{"command":"go test ./..."}' })),
+      ev('task.iteration.started', 600, { iter: 3 }),
+      ev('task.started', 601, gen({ invocationId: 'inv-next' })),
+      ev('task.interrupted', 90, gen({ reason: 'Forge.Api stopped while this run was in progress', lastEventAt: lastAt })),
+    ]);
+    const [it2, it3] = traj.turns;
+    const run = it2.groups.find((g) => g.invocationId === 'inv-gen')!;
+    expect(run.interrupted).toEqual({ at: T0 + 90_000, lastEventAt: T0 + 30_000, reason: 'Forge.Api stopped while this run was in progress' });
+    expect([run.finished, run.endedAt]).toEqual([true, T0 + 90_000]);
+    const call = traj.records.find((r) => r.toolCallId === 'k')!;
+    expect([call.status, call.cutOff, call.endedAt]).toEqual(['error', 'Forge.Api stopped while this run was in progress', T0 + 90_000]);
+    // The Forge row sits in iteration 2, and iteration 3 keeps its own span.
+    const row = it2.groups.flatMap((g) => g.steps.flatMap((s) => s.records)).find((r) => r.title === 'interrupted')!;
+    expect([row.status, row.preview.startsWith('Forge.Api stopped')]).toEqual(['error', true]);
+    expect(it3.startedAt).toBe(T0 + 600_000);
+    expect(it3.groups.flatMap((g) => g.steps.flatMap((s) => s.records)).some((r) => r.title === 'interrupted')).toBe(false);
+  });
 });
