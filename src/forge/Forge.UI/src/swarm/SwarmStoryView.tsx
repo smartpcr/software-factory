@@ -210,13 +210,34 @@ export function SwarmStoryView() {
   // same 30s cadence as the Conversation tab's iter-strip; the LiveElapsed
   // nodes tick every 1s locally between polls.
   const selectedWsId = selection.kind === 'phase' ? selection.id : null;
+  // A selected plan doc gets the same UPTIME + ITER readouts as a workstream:
+  // its KPIs come from the per-doc iter-kpis route (same query, keyed on the
+  // plan-doc work item), and its live/completed state from the per-doc
+  // iterations endpoint (a doc has no workstream row to read a status from).
+  const selectedDocKey = selection.kind === 'doc' && selection.id && selection.id !== 'doc:decomposition'
+    ? selection.id.replace('doc:', '')
+    : null;
+  const [docTiming, setDocTiming] = useState<{ status: string | null; lastAt: string | null }>({ status: null, lastAt: null });
   useEffect(() => {
-    if (!selectedWsId) { setWsTiming({ lastIterMs: null, startedAt: null, currentIterStartedAt: null }); return; }
+    if (!selectedWsId && !selectedDocKey) {
+      setWsTiming({ lastIterMs: null, startedAt: null, currentIterStartedAt: null });
+      setDocTiming({ status: null, lastAt: null });
+      return;
+    }
     let cancelled = false;
     async function load() {
       try {
-        const res = await forgeApi.fetchWorkstreamIterKpis(selectedWsId!);
+        const [res, docIters] = selectedWsId
+          ? [await forgeApi.fetchWorkstreamIterKpis(selectedWsId), null]
+          : await Promise.all([
+              forgeApi.fetchStoryArtifactIterKpis(storyId, selectedDocKey!),
+              forgeApi.getStoryArtifactIterations(storyId, selectedDocKey!),
+            ]);
         if (cancelled) return;
+        if (docIters) {
+          const last = docIters.iterations[docIters.iterations.length - 1];
+          setDocTiming({ status: docIters.status ?? null, lastAt: last?.createdAt ?? null });
+        }
         // Per-iter active duration. Prefer the backend's durationMs
         // (task.iteration.started→scored run time), but those transcript
         // events get pruned for older iters — leaving only the most recent
@@ -251,7 +272,7 @@ export function SwarmStoryView() {
     void load();
     const id = setInterval(() => { void load(); }, 30_000);
     return () => { cancelled = true; clearInterval(id); };
-  }, [selectedWsId, tick]);
+  }, [selectedWsId, selectedDocKey, storyId, tick]);
 
   // When mode flips via the nav-bar dropdown, setMode resets selection
   // inline. We intentionally do NOT mirror that into a useEffect on
@@ -476,17 +497,24 @@ export function SwarmStoryView() {
                   label="SPAWN"
                   hint={spawnDone ? 'Total spawn span (created → done)' : 'Elapsed since this spawn was created'}
                 />
-                {selectedWs && (() => {
-                  const status = selectedWs.status ?? '';
+                {(selectedWs || selectedDocKey) && (() => {
+                  // A workstream reads its lifecycle from its row; a plan doc
+                  // from the per-doc iterations status (live / iterating while
+                  // the architect loop runs; completed / awaiting-pr-review once
+                  // it passed). The doc's frozen end is its last verdict.
+                  const status = selectedWs ? (selectedWs.status ?? '') : (docTiming.status ?? '');
                   // Terminal states freeze the uptime to its final span; every
                   // other state (active / review / merging / stalled) is still
                   // "up" and keeps ticking.
-                  const wsDone = status === 'complete' || status === 'cancelled' || status === 'historic';
+                  const wsDone = selectedWs
+                    ? status === 'complete' || status === 'cancelled' || status === 'historic'
+                    : status === 'completed' || status === 'awaiting-pr-review';
+                  const doneAt = selectedWs ? (selectedWs.lastActiveAt ?? null) : docTiming.lastAt;
                   // Only an actively-iterating workstream has a live current
                   // iteration — gate the ITER live tick on it so a crashed /
                   // stalled run (which can leave a dangling currentIterStartedAt)
                   // doesn't tick forever.
-                  const isIterating = status === 'active';
+                  const isIterating = selectedWs ? status === 'active' : status === 'live' || status === 'iterating';
                   const assignedLocal = wsTiming.startedAt
                     ? new Date(wsTiming.startedAt).toLocaleString(undefined, {
                         month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
@@ -499,7 +527,7 @@ export function SwarmStoryView() {
                           The exact assignment time is in the tooltip. */}
                       <LiveElapsed
                         start={wsTiming.startedAt}
-                        end={wsDone ? (selectedWs.lastActiveAt ?? null) : null}
+                        end={wsDone ? doneAt : null}
                         label="UPTIME"
                         hint={assignedLocal
                           ? `Uptime since the agent pair was assigned (${assignedLocal})`
@@ -519,7 +547,9 @@ export function SwarmStoryView() {
                         <HeaderStat
                           label="ITER"
                           text={wsTiming.lastIterMs != null ? formatElapsed(wsTiming.lastIterMs) : null}
-                          hint="Duration of this workstream's most recent iteration"
+                          hint={selectedWs
+                            ? "Duration of this workstream's most recent iteration"
+                            : "Duration of this doc's most recent iteration"}
                         />
                       )}
                     </>

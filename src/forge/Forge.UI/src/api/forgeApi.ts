@@ -2232,6 +2232,11 @@ export const forgeApi = {
    */
   async fetchStoryArtifactIterKpis(storyId: string, key: string): Promise<{
     workItemId: string | null;
+    // The same durable timing anchors as fetchWorkstreamIterKpis (both routes
+    // share one server query): when the architect pair began this doc, and
+    // the running iteration's start (null when not iterating).
+    startedAt?: string | null;
+    currentIterStartedAt?: string | null;
     iters: {
       iter: number;
       score: number;
