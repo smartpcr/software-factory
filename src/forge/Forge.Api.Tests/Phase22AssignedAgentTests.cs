@@ -40,7 +40,8 @@ public class Phase22AssignedAgentTests
     private static WorkItemRow MakeWorkItem(string id, string state = "proposed") => new()
     {
         Id = id,
-        RepoId = "repo-1",
+        // Must be a repo of the default product, or the capability check refuses the item.
+        RepoId = ForgeSeed.DefaultRepoId,
         Provider = "local",
         Track = "dev",
         Type = "task",
@@ -373,13 +374,15 @@ public class Phase22AssignedAgentTests
     }
 
     [Fact]
-    public async Task GET_AssignedAgent_Returns_404_For_Missing_WorkItem()
+    public async Task GET_AssignedAgent_Missing_WorkItem_Is_Refused()
     {
         using var factory = new ForgeWebApplicationFactory();
         using var client = factory.CreateClient();
 
         var resp = await client.GetAsync("/api/work-items/DOES-NOT-EXIST/assigned-agent");
-        Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+        // The capability check runs first: a missing item is not owned by the
+        // caller's product, so it is refused like another product's item would be.
+        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -763,13 +766,15 @@ public class Phase22AssignedAgentTests
     }
 
     [Fact]
-    public async Task DELETE_AssignedAgent_NonExistent_Returns_404()
+    public async Task DELETE_AssignedAgent_NonExistent_WorkItem_Is_Refused()
     {
         using var factory = new ForgeWebApplicationFactory();
         using var client = AuthedClient(factory);
 
         var resp = await client.DeleteAsync("/api/work-items/DOES-NOT-EXIST/assigned-agent");
-        Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+        // The capability check runs first: a missing item is not owned by the
+        // caller's product, so it is refused like another product's item would be.
+        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -1475,24 +1480,28 @@ public class Phase22AssignedAgentTests
     // ═══════════════════════════════════════════════════════════════════════
 
     [Fact]
-    public async Task POST_Assignment_NonExistent_WorkItem_Returns_404()
+    public async Task POST_Assignment_NonExistent_WorkItem_Is_Refused()
     {
         using var factory = new ForgeWebApplicationFactory();
         using var client = AuthedClient(factory);
 
         var body = new { agents = new[] { "a1" }, role = "manual" };
         var resp = await client.PostAsJsonAsync("/api/work-items/DOES-NOT-EXIST/assignments", body, JsonOpts);
-        Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+        // The capability check runs first: a missing item is not owned by the
+        // caller's product, so it is refused like another product's item would be.
+        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
     }
 
     [Fact]
-    public async Task GET_Assignments_NonExistent_WorkItem_Returns_404()
+    public async Task GET_Assignments_NonExistent_WorkItem_Is_Refused()
     {
         using var factory = new ForgeWebApplicationFactory();
         using var client = factory.CreateClient();
 
         var resp = await client.GetAsync("/api/work-items/DOES-NOT-EXIST/assignments");
-        Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+        // The capability check runs first: a missing item is not owned by the
+        // caller's product, so it is refused like another product's item would be.
+        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
     }
 
     [Fact]
