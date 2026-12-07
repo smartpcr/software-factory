@@ -304,7 +304,17 @@ public sealed partial class OperatorActionService : IOperatorActionService
     private async Task<OperatorActionOutcome> RetryCoreAsync(string id, string actor, CancellationToken ct)
     {
         var verifiedActor = await this.actionContext.RequireAsync("workstream.retry", new(WorkstreamId: id), ct);
-        actor = verifiedActor.UserId;
+        return await this.RetryAuthorizedAsync(id, verifiedActor.UserId, ct);
+    }
+
+    /// <summary>
+    /// The Retry body, after authorization. Called directly only by Forge carrying out a
+    /// decision an operator already made: <see cref="Stories.ParkStageService"/> retries a
+    /// workstream the operator parked to wait for a product stage, once that stage is done.
+    /// <paramref name="actor"/> names who decided, for the recovery note.
+    /// </summary>
+    internal async Task<OperatorActionOutcome> RetryAuthorizedAsync(string id, string actor, CancellationToken ct)
+    {
         var ws = await this.db.Workstreams.FirstOrDefaultAsync(w => w.Id == id, ct);
         if (ws is null) return OperatorActionOutcome.Problem(404, null, $"Workstream {id} not found", null);
 

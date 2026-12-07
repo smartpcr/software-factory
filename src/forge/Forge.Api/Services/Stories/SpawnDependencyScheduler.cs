@@ -318,6 +318,7 @@ public sealed class SpawnDependencyScheduler : BackgroundService
         var orchestrator = this.services.GetRequiredService<StorySpawnOrchestrator>();
         // Phase 42 — reconciler is optional in tests; resolve once per tick.
         var reconciler = this.services.GetService<PlanReconciler>();
+        var parkStages = this.services.GetService<ParkStageService>();
 
         // Phase 45 follow-up — drive spawns in parallel and let each one's
         // own AgentContext.WallClockBudget enforce the per-iter cap.
@@ -409,11 +410,22 @@ public sealed class SpawnDependencyScheduler : BackgroundService
 
             try
             {
+                // DriveAsync opens the spawn's product DB from its story id; the
+                // reconciler resolves ProductDbContext from the ambient slug, so it
+                // must run under the same one. Without it every scheduled reconcile
+                // opened the control DB and logged "no spawn" (2026-12-06).
+                using var slugScope = ProductDbContextFactory.PushAsyncLocalSlug(ProductSlugExtractor.FromStoryId(sid));
                 if (reconciler is not null)
                 {
                     await this.RunWithTimeoutAsync(
                         "PlanReconciler", spawnId, sid,
                         () => reconciler.ReconcileAsync(spawnId, ct), ct);
+                }
+                if (parkStages is not null)
+                {
+                    await this.RunWithTimeoutAsync(
+                        "ParkStageRelease", spawnId, sid,
+                        () => parkStages.ReleaseAsync(spawnId, ct), ct);
                 }
             }
             finally

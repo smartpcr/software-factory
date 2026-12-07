@@ -218,6 +218,16 @@ public static class OpenQuestionsExtractor
         parks.RemoveAll(p => !choices.Contains(p, StringComparer.OrdinalIgnoreCase));
         if (parks.Count > 0) payload["parks"] = parks;
 
+        // The product stage a park choice waits for (QuestionOptions.ReadParkStage). It is
+        // kept only when its choice is one of the park choices: any other choice keeps the
+        // work going, so there is nothing to wait for.
+        if (item.TryGetProperty("parkStage", out var ps) && ps.ValueKind == JsonValueKind.Object
+            && ps.TryGetProperty("choice", out var psChoice) && psChoice.ValueKind == JsonValueKind.String
+            && parks.Contains(psChoice.GetString()?.Trim() ?? string.Empty, StringComparer.OrdinalIgnoreCase))
+        {
+            payload["parkStage"] = ps.Clone();
+        }
+
         if (payload.Count == 0) return null;
         payload["generated"] = false; // agent-authored
         return JsonSerializer.Serialize(payload);

@@ -67,6 +67,17 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
           When the operator picks it, Forge parks the workstream: no further
           iterations until the operator clicks Retry. Never offer a choice
           that keeps iterating while waiting on something outside the work.
+        - If a park choice waits for product work that no existing stage or
+          workstream owns (code this stage's scenarios need but nothing in the
+          plan builds), add a `parkStage` object to the question describing that
+          stage, e.g. `"parkStage": {"choice": "Pause until a product stage wires
+          it", "title": "Zone Data Source in Host Status", "steps": ["What to
+          build, where, and its local tests"], "scenarios": ["Scenario: ... --
+          Given ..., When ..., Then ... [proof: ...; deps: ...]"]}`. `choice` is
+          the park choice verbatim. When the operator picks it, Forge adds the
+          stage to the implementation plan, makes this stage depend on it, and
+          retries this workstream once that stage and its E2E complete. Omit
+          `parkStage` when the wait is for an existing PR, workstream or person.
         """;
 
     /// <summary>

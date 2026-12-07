@@ -2786,6 +2786,21 @@ public sealed class StorySpawnOrchestrator
                     "Workstream {WsId} parked by the answer to {QuestionId}: {Answer}",
                     item.ws.Id, pbe.QuestionId, pbe.Answer);
 
+                // A park answer that waits for product work nobody owns adds that
+                // stage to the plan, and the workstream retries itself when it is done.
+                string? parkStageNote = null;
+                if (this.services.GetService<ParkStageService>() is { } parkStages)
+                {
+                    try
+                    {
+                        parkStageNote = await parkStages.LandAsync(item.ws.Id, CancellationToken.None);
+                    }
+                    catch (Exception ex)
+                    {
+                        this.logger?.LogWarning(ex, "Workstream {WsId}: adding the park answer's stage failed.", item.ws.Id);
+                    }
+                }
+
                 using var parkScope = this.services.CreateScope();
                 var parkDb = parkScope.ServiceProvider.GetRequiredService<ProductDbContext>();
                 var parkRow = await parkDb.Workstreams.FirstOrDefaultAsync(
@@ -2793,7 +2808,7 @@ public sealed class StorySpawnOrchestrator
                 if (parkRow is not null && parkRow.Status is not "cancelled" and not "complete")
                 {
                     parkRow.Status = WorkstreamStatuses.Stalled;
-                    parkRow.StallReason = pbe.StallReason;
+                    parkRow.StallReason = parkStageNote is null ? pbe.StallReason : $"{pbe.StallReason} {parkStageNote}";
                     await parkDb.SaveChangesAsync(CancellationToken.None);
                     await EmitChange(hub, "ws-stalled", spawn, CancellationToken.None);
                 }

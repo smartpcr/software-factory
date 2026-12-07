@@ -37,6 +37,21 @@ public static class QuestionOptions
     private const int MaxChoiceLength = 200;
     private const string ParksKey = "parks";
     private const string ParkAppliedKey = "parkAppliedAt";
+    private const string ParkStageKey = "parkStage";
+    private const string ParkStageStateKey = "parkStageState";
+
+    /// <summary>
+    /// The product stage an agent proposes with a park choice: picking <see cref="Choice"/>
+    /// waits for work that no stage owns yet, so Forge adds this stage to the plan
+    /// (<see cref="Stories.ParkStageService"/>).
+    /// </summary>
+    public sealed record ParkStageProposal(string Choice, string Title, IReadOnlyList<string> Steps, IReadOnlyList<string> Scenarios);
+
+    /// <summary>
+    /// Forge's record of a <see cref="ParkStageProposal"/> it acted on: the stage's plan
+    /// anchor, the PR that added it, and when the parked workstream was retried.
+    /// </summary>
+    public sealed record ParkStageState(string? Anchor, string? PrId, bool Merged, DateTimeOffset? LandedAt, DateTimeOffset? RetriedAt, string? Error);
 
     public const string BestJudgmentChoice = "Proceed with your best judgment and record the assumption";
     public const string DeferChoice = "Defer: leave this out of the current scope";
@@ -109,7 +124,7 @@ public static class QuestionOptions
         var prior = ReadExplanation(previous);
         var next = ReadExplanation(replacement);
         var kept = false;
-        foreach (var key in new[] { ParksKey, ParkAppliedKey })
+        foreach (var key in new[] { ParksKey, ParkAppliedKey, ParkStageKey, ParkStageStateKey })
         {
             if (prior.TryGetValue(key, out var v) && !next.ContainsKey(key))
             {
@@ -127,6 +142,37 @@ public static class QuestionOptions
         explanation[ParkAppliedKey] = at.ToString("O");
         return JsonSerializer.Serialize(explanation);
     }
+
+    /// <summary>The stage proposed with a park choice, or null when the agent proposed none.</summary>
+    public static ParkStageProposal? ReadParkStage(string? explanationJson)
+    {
+        if (!ReadExplanation(explanationJson).TryGetValue(ParkStageKey, out var v) || v is not JsonElement { ValueKind: JsonValueKind.Object } o)
+            return null;
+        var choice = ReadString(o, "choice")?.Trim();
+        var title = ReadString(o, "title")?.Trim();
+        var steps = ReadStrings(o, "steps");
+        if (string.IsNullOrEmpty(choice) || string.IsNullOrEmpty(title) || steps.Count == 0) return null;
+        return new ParkStageProposal(choice, title, steps, ReadStrings(o, "scenarios"));
+    }
+
+    /// <summary>Forge's record of the proposed stage it acted on, or null when it has not.</summary>
+    public static ParkStageState? ReadParkStageState(string? explanationJson)
+    {
+        if (!ReadExplanation(explanationJson).TryGetValue(ParkStageStateKey, out var v) || v is not JsonElement { ValueKind: JsonValueKind.Object } o)
+            return null;
+        try { return o.Deserialize<ParkStageState>(StateJson); }
+        catch (JsonException) { return null; }
+    }
+
+    /// <summary><paramref name="explanationJson"/> with <paramref name="state"/> recorded.</summary>
+    public static string WithParkStageState(string? explanationJson, ParkStageState state)
+    {
+        var explanation = ReadExplanation(explanationJson);
+        explanation[ParkStageStateKey] = JsonSerializer.SerializeToElement(state, StateJson);
+        return JsonSerializer.Serialize(explanation);
+    }
+
+    private static readonly JsonSerializerOptions StateJson = new(JsonSerializerDefaults.Web);
 
     /// <summary>
     /// Give every question at least <see cref="MinChoices"/> options. In order: keep the
