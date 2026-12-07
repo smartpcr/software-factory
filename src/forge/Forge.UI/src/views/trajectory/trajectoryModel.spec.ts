@@ -452,6 +452,25 @@ describe('buildTrajectory with an unloaded stretch', () => {
     expect(findLedgerRecord(laneAnswer, buildTrajectory([full[3], full[4]]).records)).toBeNull();
   });
 
+  it('finds the ledger row of an answer that starts too far from the bar to match by time', () => {
+    // The loaded window starts inside the answer, after the run's start, and
+    // the thinned timeline dropped the answer's first fragment. Neither the
+    // start nor the first output is within a second, but they share an event.
+    const full = [
+      ev('task.started', 0, gen()),
+      ev('task.token', 5, gen({ text: 'Reading ' })),
+      ev('task.token', 9, gen({ text: 'the plan.' })),
+      ev('task.toolcall', 12, gen({ toolName: 'powershell', toolCallId: 'q1', toolPayload: '{"command":"go vet ./..."}' })),
+    ];
+    const ledger = buildTrajectory([full[1], full[2], full[3]], { windowStartId: full[1].id });
+    const laneAnswer = buildTrajectory([full[0], full[2], full[3]]).records.find((r) => r.kind === 'assistant')!;
+    const ledgerAnswer = ledger.records.find((r) => r.kind === 'assistant')!;
+    const apart = (a: number | null | undefined, b: number | null | undefined) => Math.abs((a ?? 0) - (b ?? 0)) > 1000;
+    expect(apart(laneAnswer.startedAt, ledgerAnswer.startedAt)).toBe(true);
+    expect(apart(laneAnswer.firstOutputAt, ledgerAnswer.firstOutputAt)).toBe(true);
+    expect(findLedgerRecord(laneAnswer, ledger.records)).toBe(ledgerAnswer);
+  });
+
   it('closes a run Forge.Api stopped under, in the run\'s own iteration', () => {
     // harness:DSH-M4 10.4-e2e, 2026-12-06: a restart killed the generator
     // mid-call. At the next start Forge wrote task.interrupted; here it

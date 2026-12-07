@@ -202,6 +202,12 @@ export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onL
   const selected = selectedId
     ? traj.records.find((r) => r.id === selectedId) ?? laneTraj.records.find((r) => r.id === selectedId) ?? null
     : null;
+  // Why a record picked from the swimlanes has no row in the steps list.
+  const offLedger = selected && !traj.records.some((r) => r.id === selected.id)
+    ? loadingOlder ? 'Loading its part of the run into the steps list…'
+      : hasOlder ? 'Not in the loaded steps list. Load earlier events to see its row.'
+        : 'The steps list has no row for this record.'
+    : null;
 
   // Follow the tail while the reader is at the bottom of the ledger.
   useLayoutEffect(() => {
@@ -403,7 +409,7 @@ export function TrajectoryView({ events, workItemId, hasOlder, loadingOlder, onL
             );
           })}
         </div>
-        {selected && <TrajectoryInspector record={selected} workItemId={workItemId} onClose={() => setSelectedId(null)} />}
+        {selected && <TrajectoryInspector record={selected} workItemId={workItemId} offLedger={offLedger} onClose={() => setSelectedId(null)} />}
       </div>
     </div>
   );

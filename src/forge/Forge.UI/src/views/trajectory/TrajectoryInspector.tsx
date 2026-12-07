@@ -25,8 +25,11 @@ const KIND_LABEL: Record<TrajRecord['kind'], string> = {
   prompt: 'Prompt', context: 'Context', assistant: 'Answer', tool: 'Tool call', gate: 'Gate', verdict: 'Verdict', event: 'Event', worktree: 'Worktree tick',
 };
 
-export function TrajectoryInspector(props: { record: TrajRecord; workItemId: string; onClose: () => void }): JSX.Element {
-  const { workItemId, onClose } = props;
+// `offLedger` says why a record picked from the swimlanes has no row in the
+// steps list. Its number then counts from the start of the run, not from the
+// loaded window the list numbers, so it is not shown.
+export function TrajectoryInspector(props: { record: TrajRecord; workItemId: string; onClose: () => void; offLedger?: string | null }): JSX.Element {
+  const { workItemId, onClose, offLedger } = props;
   const [full, setFull] = useState<{ id: string; record: TrajRecord; events: TaskTranscriptEvent[] } | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -94,14 +97,15 @@ export function TrajectoryInspector(props: { record: TrajRecord; workItemId: str
   })();
 
   return (
-    <section className="traj-inspector" aria-label={`Record #${record.index}`}>
+    <section className="traj-inspector" aria-label={offLedger ? `Record: ${record.title}` : `Record #${record.index}`}>
       <div className="traj-inspector__head">
         <span className={`traj-kind traj-kind--${record.kind}${record.kind === 'tool' ? ` traj-tool--${toolFamily(record.toolName)}` : ''}`}>{KIND_LABEL[record.kind]}</span>
-        <span className="traj-inspector__title">#{record.index} {record.title}</span>
+        <span className="traj-inspector__title">{offLedger ? record.title : `#${record.index} ${record.title}`}</span>
         {record.status && <span className={`traj-status traj-status--${record.status}`} title={record.cutOff ? `Never returned: ${record.cutOff}` : undefined}>{record.cutOff ? 'cut off' : record.status}</span>}
         <span className="traj-inspector__dur">{formatDuration(record.durationMs)}</span>
         <button type="button" className="traj-btn" onClick={onClose} aria-label="Close the inspector">✕</button>
       </div>
+      {offLedger && <div className="traj-inspector__note" role="status">{offLedger}</div>}
       {(loading || loadError || (clipped && !fullMatches)) && (
         <div className="traj-inspector__note" role="status">
           {loading ? 'Loading the full record…' : loadError ? `Showing the clipped record: ${loadError}` : 'Showing the clipped record.'}

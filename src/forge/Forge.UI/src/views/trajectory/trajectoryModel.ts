@@ -884,13 +884,17 @@ export function firstEventId(r: TrajRecord): number | null {
 /**
  * The ledger's record for a record of the lanes. The lanes are built from the
  * server's thinned timeline, so the same answer can start at a different
- * event there; a call is matched by its call id, anything else by its kind,
- * agent and start time.
+ * event there; a call is matched by its call id, anything else by an event
+ * the two share (the timeline's events are transcript events, so their ids
+ * are the ledger's), then by its kind, agent and start time.
  */
 export function findLedgerRecord(lane: TrajRecord, ledger: readonly TrajRecord[]): TrajRecord | null {
   const byId = ledger.find((r) => r.id === lane.id);
   if (byId) return byId;
   if (lane.toolCallId) return ledger.find((r) => r.toolCallId === lane.toolCallId) ?? null;
+  const ids = new Set(lane.events.map((e) => e.id));
+  const shared = ledger.find((r) => r.kind === lane.kind && r.events.some((e) => ids.has(e.id)));
+  if (shared) return shared;
   const near = (a: number | null | undefined, b: number | null | undefined) =>
     a != null && b != null && Math.abs(a - b) <= 1000;
   return ledger.find((r) => r.kind === lane.kind && r.agentId === lane.agentId
