@@ -1031,6 +1031,70 @@ public class Phase24PrSyncTests
     }
 
     [Fact]
+    public async Task PrSync_Upsert_Resolves_Forge_Posts_That_Come_Back_Under_The_Operator()
+    {
+        // harness:DSH-M4 PR #580, 2026-12-07: Forge's review comments and fix
+        // replies came back as active human comments and the fix loop kept
+        // answering them.
+        using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { }
+        using var scope = f.Services.CreateScope();
+        var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        SeedPr(control, db, "p24-snap-echo");
+        var pr = await db.Prs.FirstAsync(p => p.Id == "p24-snap-echo");
+        pr.Provider = "github";
+        pr.ProviderRef = "580";
+        // An echo imported before the fix: active, human.
+        db.PrComments.Add(new PrCommentRow
+        {
+            PrId = "p24-snap-echo", ProviderCommentId = "old-echo", ThreadId = "issue-thread", AuthorId = "xiaodoli",
+            AuthorKind = "human", Body = "> Re: : — earlier reply\n\nNo change needed.\n\n_(ZC reply)_", State = "active",
+            RequiresAttention = false, CreatedAt = DateTimeOffset.UtcNow.AddHours(-1), UpdatedAt = DateTimeOffset.UtcNow.AddHours(-1),
+        });
+        await control.SaveChangesAsync(); await db.SaveChangesAsync();
+
+        var now = DateTimeOffset.UtcNow;
+        var snapshot = new PrSyncSnapshot(
+            CanonicalState: "open",
+            UpstreamUpdatedAt: "2026-12-07T00:00:00Z",
+            Comments: new[]
+            {
+                new PrSyncComment("review-echo", "issue-thread", "xiaodoli", "human",
+                    "`tools/harness-gate/s32run.go:96` — `s48Host` drops the identify wiring.\r\n\r\n_(SG)_",
+                    null, null, "active", now, now, null, null, null),
+                new PrSyncComment("reply-echo", "issue-thread", "xiaodoli", "human",
+                    "> Re: tools/harness-gate/s32run.go:96 — `s48Host` drops…\n\nAlready fixed in e3da6b93.\n\n_(ZC reply)_",
+                    null, null, "active", now, now, null, null, null),
+                new PrSyncComment("old-echo", "issue-thread", "xiaodoli", "human",
+                    "> Re: : — earlier reply\n\nNo change needed.\n\n_(ZC reply)_",
+                    null, null, "active", now, now, null, null, null),
+                new PrSyncComment("person", "issue-thread", "xiaodoli", "human",
+                    "Please also cover the Windows path (_(see the ADR)_)", null, null, "active",
+                    now, now, null, null, null),
+            },
+            CommentsFetched: true);
+
+        var job = scope.ServiceProvider.GetRequiredService<PrSyncJob>();
+        var method = typeof(PrSyncJob).GetMethod("ApplySnapshotAsync",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        var candidate = new PrSyncJob.PrSyncCandidate("p24-snap-echo", "github", "580", "open", null, null);
+        await (Task)method!.Invoke(job, new object?[] { candidate, snapshot, default(CancellationToken) })!;
+
+        using var scope2 = f.Services.CreateScope();
+        var db2 = scope2.ServiceProvider.GetRequiredService<ProductDbContext>();
+        var comments = await db2.PrComments.Where(c => c.PrId == "p24-snap-echo").ToListAsync();
+        var review = comments.Single(c => c.ProviderCommentId == "review-echo");
+        Assert.Equal(("agent", "SG", "resolved", false), (review.AuthorKind, review.AuthorId, review.State, review.RequiresAttention));
+        var reply = comments.Single(c => c.ProviderCommentId == "reply-echo");
+        Assert.Equal(("agent", "ZC", "resolved"), (reply.AuthorKind, reply.AuthorId, reply.State));
+        Assert.Equal(("agent", "resolved", PrSyncJob.ForgeEchoResolver), (comments.Single(c => c.ProviderCommentId == "old-echo").AuthorKind,
+            comments.Single(c => c.ProviderCommentId == "old-echo").State, comments.Single(c => c.ProviderCommentId == "old-echo").ResolvedByUserId));
+        var person = comments.Single(c => c.ProviderCommentId == "person");
+        Assert.Equal(("human", "active", true), (person.AuthorKind, person.State, person.RequiresAttention));
+    }
+
+    [Fact]
     public async Task PrSync_Upsert_Clears_Stale_Attention_On_Ado_Automation_Comment()
     {
         using var f = new ForgeWebApplicationFactory();

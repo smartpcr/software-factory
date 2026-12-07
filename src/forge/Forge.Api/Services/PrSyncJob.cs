@@ -504,6 +504,7 @@ public sealed class PrSyncJob : BackgroundService
 
     private async Task UpsertCommentsAsync(ControlDbContext control, ProductDbContext db, PrRow pr, IReadOnlyList<PrSyncComment> upstream, CancellationToken ct)
     {
+        upstream = upstream.Select(MarkForgeEcho).ToList();
         var existing = await db.PrComments
             .Where(c => c.PrId == pr.Id)
             .ToListAsync(ct);
@@ -979,6 +980,39 @@ public sealed class PrSyncJob : BackgroundService
 
     private static bool IsPrAssistantBody(string? body)
         => !string.IsNullOrEmpty(body) && body.Contains("PR Assistant", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Resolver recorded on a comment that is Forge's own post coming back from the provider.</summary>
+    internal const string ForgeEchoResolver = "system:forge-echo";
+
+    private static readonly System.Text.RegularExpressions.Regex ForgeSignature = new(
+        @"\n_\((?<agent>[^()\r\n]{1,40}?)(?: reply)?\)_\s*$", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>
+    /// Forge posts a reviewer's comment upstream as "`path:line` — body
+    /// _(AGENT)_" and a fix reply as "&gt; Re: … _(AGENT reply)_", under the
+    /// operator's account, and never learns the upstream id. Sync then read
+    /// each one back as a new, active human comment, the fix loop answered
+    /// it, and the answer came back too: harness:DSH-M4 PR #580 gathered 14
+    /// such echoes, kept a fix agent busy and held the merge (2026-12-07).
+    /// An echo is now the agent's, and already resolved.
+    /// </summary>
+    internal static PrSyncComment MarkForgeEcho(PrSyncComment u)
+    {
+        var agent = ForgeEchoAgent(u.Body);
+        return agent is null
+            ? u
+            : u with { AuthorId = agent, AuthorKind = "agent", State = "resolved", ResolvedByUserId = ForgeEchoResolver, ResolvedAt = u.UpdatedAt };
+    }
+
+    /// <summary>The agent id of a comment Forge posted upstream, or null for anyone else's comment.</summary>
+    internal static string? ForgeEchoAgent(string? body)
+    {
+        if (string.IsNullOrWhiteSpace(body)) return null;
+        var text = body.Replace("\r\n", "\n", StringComparison.Ordinal).TrimStart();
+        if (!text.StartsWith("> Re: ", StringComparison.Ordinal) && !text.StartsWith('`')) return null;
+        var m = ForgeSignature.Match(text);
+        return m.Success ? m.Groups["agent"].Value : null;
+    }
 
     private static bool IsForgeAgentReplyBody(string? body)
     {
