@@ -1573,7 +1573,7 @@ public class Phase23EndpointTests
     public async Task POST_SyncWorkItems_No_Auth_Returns_401()
     {
         using var factory = new ForgeWebApplicationFactory();
-        using var client = factory.CreateClient();
+        using var client = factory.AnonymousClient();
         var resp = await client.PostAsJsonAsync("/api/repos/atlas-platform/sync-work-items", new { }, JsonOpts);
         Assert.Equal(HttpStatusCode.Unauthorized, resp.StatusCode);
     }

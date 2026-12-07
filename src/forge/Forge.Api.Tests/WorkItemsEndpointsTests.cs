@@ -300,7 +300,7 @@ public class WorkItemsEndpointsTests
             });
             await control.SaveChangesAsync(); await db.SaveChangesAsync();
         }
-        using var client = factory.CreateClient();
+        using var client = factory.AnonymousClient();
         var resp = await client.PatchAsJsonAsync("/api/work-items/WI-AUTH-1", new { title = "y" }, JsonOpts);
         Assert.Equal(HttpStatusCode.Unauthorized, resp.StatusCode);
     }

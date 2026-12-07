@@ -67,7 +67,7 @@ public class ProductsEndpointsTests
     public async Task CreateProduct_Without_User_Header_Returns_401()
     {
         using var factory = new ForgeWebApplicationFactory();
-        using var client = factory.CreateClient();
+        using var client = factory.AnonymousClient();
         var resp = await client.PostAsJsonAsync("/api/products", new { id = "newp", name = "New Product" }, JsonOpts);
         Assert.Equal(HttpStatusCode.Unauthorized, resp.StatusCode);
     }

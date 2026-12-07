@@ -27,7 +27,7 @@ public class WorkItemsSyncEndpointTests
     public async Task Sync_Without_User_Header_Returns_401()
     {
         using var factory = new ForgeWebApplicationFactory();
-        using var client = factory.CreateClient();
+        using var client = factory.AnonymousClient();
         var resp = await client.PostAsJsonAsync("/api/work-items/sync/atlas-platform", new { }, JsonOpts);
         Assert.Equal(HttpStatusCode.Unauthorized, resp.StatusCode);
     }

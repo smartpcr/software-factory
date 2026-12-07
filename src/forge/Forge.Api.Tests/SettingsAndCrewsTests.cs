@@ -65,7 +65,7 @@ public class SettingsAndCrewsTests
     public async Task PatchMySettings_Without_User_Header_Returns_401()
     {
         using var factory = new ForgeWebApplicationFactory();
-        using var client = factory.CreateClient();
+        using var client = factory.AnonymousClient();
         var patch = new { defaultAdoOrgUrl = "https://x" };
         var resp = await client.PatchAsJsonAsync("/api/me/settings", patch, JsonOpts);
         Assert.Equal(HttpStatusCode.Unauthorized, resp.StatusCode);
@@ -91,7 +91,7 @@ public class SettingsAndCrewsTests
     public async Task CreateCrew_Without_User_Header_Returns_401()
     {
         using var factory = new ForgeWebApplicationFactory();
-        using var client = factory.CreateClient();
+        using var client = factory.AnonymousClient();
         var resp = await client.PostAsJsonAsync(
             "/api/crews",
             new { id = "crew-x", name = "Test" },

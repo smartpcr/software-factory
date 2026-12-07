@@ -91,7 +91,7 @@ public class PrsEndpointsTests : IClassFixture<ForgeWebApplicationFactory>, IAsy
     [Fact]
     public async Task SetAutoMerge_Without_User_Header_Returns_401()
     {
-        using var client = this.factory.CreateClient();
+        using var client = this.factory.AnonymousClient();
         var req = new { autoMerge = true };
         var resp = await client.PostAsJsonAsync("/api/prs/" + Uri.EscapeDataString("PR #234") + "/auto-merge", req, JsonOpts);
         Assert.Equal(HttpStatusCode.Unauthorized, resp.StatusCode);

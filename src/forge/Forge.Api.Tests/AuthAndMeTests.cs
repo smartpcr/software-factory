@@ -43,7 +43,7 @@ public class AuthAndMeTests
     [Fact]
     public async Task AuthSignIn_Without_User_Header_Returns_401()
     {
-        using var factory = new ForgeWebApplicationFactory();
+        using var factory = new ForgeWebApplicationFactory { SignInClients = false };
         using var client = factory.CreateClient();
         var resp = await client.PostAsync("/api/auth/ado/sign-in", null);
         Assert.Equal(HttpStatusCode.Unauthorized, resp.StatusCode);
@@ -81,7 +81,7 @@ public class AuthAndMeTests
     [Fact]
     public async Task SignOut_Without_User_Header_Returns_401()
     {
-        using var factory = new ForgeWebApplicationFactory();
+        using var factory = new ForgeWebApplicationFactory { SignInClients = false };
         using var client = factory.CreateClient();
         var resp = await client.PostAsync("/api/auth/ado/sign-out", null);
         Assert.Equal(HttpStatusCode.Unauthorized, resp.StatusCode);

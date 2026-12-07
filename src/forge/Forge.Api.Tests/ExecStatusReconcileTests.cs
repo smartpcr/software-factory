@@ -49,12 +49,14 @@ public class ExecStatusReconcileTests
             var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "ws-drift-1", Type = "stage", Track = "design",
                 State = "active", Title = "drift to completed",
                 ExecutionStatus = ExecutionStatuses.Queued,
             });
             db.Workstreams.Add(new WorkstreamRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "ws-drift-1", Name = "drift to completed", Status = "complete",
             });
             db.Deliverables.Add(new DeliverableRow
@@ -105,6 +107,7 @@ public class ExecStatusReconcileTests
             var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-drift-q", Type = "task", Track = "dev",
                 State = "active", Title = "drift to queued",
                 ExecutionStatus = ExecutionStatuses.Idle,
@@ -142,6 +145,7 @@ public class ExecStatusReconcileTests
             var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-drift-live", Type = "task", Track = "dev",
                 State = "active", Title = "drift to live",
                 ExecutionStatus = ExecutionStatuses.Queued,
@@ -176,12 +180,14 @@ public class ExecStatusReconcileTests
             var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "ws-stalled", Type = "stage", Track = "design",
                 State = "active", Title = "stalled stage",
                 ExecutionStatus = ExecutionStatuses.Queued,
             });
             db.Workstreams.Add(new WorkstreamRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "ws-stalled", Name = "stalled", Status = "stalled",
                 StallReason = "Gate failed: build error",
             });
@@ -206,6 +212,7 @@ public class ExecStatusReconcileTests
             var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-noop", Type = "task", Track = "dev",
                 State = "proposed", Title = "noop",
                 ExecutionStatus = ExecutionStatuses.Idle,
@@ -248,12 +255,14 @@ public class ExecStatusReconcileTests
             var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "ws-merge-corrupt-pass", Type = "stage", Track = "design",
                 State = "active", Title = "merge landed, deliverable corrupt",
                 ExecutionStatus = ExecutionStatuses.Queued,
             });
             db.Workstreams.Add(new WorkstreamRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "ws-merge-corrupt-pass", Name = "ws", Status = "complete",
             });
             db.Deliverables.Add(new DeliverableRow
@@ -292,12 +301,14 @@ public class ExecStatusReconcileTests
             var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "ws-merge-corrupt-fail", Type = "stage", Track = "design",
                 State = "active", Title = "x",
                 ExecutionStatus = ExecutionStatuses.Queued,
             });
             db.Workstreams.Add(new WorkstreamRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "ws-merge-corrupt-fail", Name = "ws", Status = "complete",
             });
             db.Deliverables.Add(new DeliverableRow
@@ -332,12 +343,14 @@ public class ExecStatusReconcileTests
             var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "ws-misread", Type = "stage", Track = "design",
                 State = "active", Title = "misread by operator",
                 ExecutionStatus = ExecutionStatuses.Queued,
             });
             db.Workstreams.Add(new WorkstreamRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "ws-misread", Name = "misread", Status = "complete",
             });
             db.Deliverables.Add(new DeliverableRow
@@ -380,6 +393,7 @@ public class ExecStatusReconcileTests
             var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-bare", Type = "task", Track = "dev",
                 State = "proposed", Title = "bare",
                 ExecutionStatus = ExecutionStatuses.Idle,
@@ -410,6 +424,7 @@ public class ExecStatusReconcileTests
             var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-cooldown", Type = "task", Track = "dev",
                 State = "active", Title = "cooldown",
                 ExecutionStatus = ExecutionStatuses.CooldownBudget,
@@ -439,6 +454,7 @@ public class ExecStatusReconcileTests
             var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-bad-target", Type = "task", Track = "dev",
                 State = "proposed", Title = "x",
                 ExecutionStatus = ExecutionStatuses.Idle,
@@ -489,6 +505,7 @@ public class ExecStatusReconcileTests
             var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-auth", Type = "task", Track = "dev",
                 State = "proposed", Title = "auth",
                 ExecutionStatus = ExecutionStatuses.Idle,

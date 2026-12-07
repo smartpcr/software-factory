@@ -629,7 +629,7 @@ public class Phase22AssignedAgentTests
     public async Task POST_Assignment_Without_Auth_Returns_401()
     {
         using var factory = new ForgeWebApplicationFactory();
-        using var client = factory.CreateClient(); // no X-Forge-User
+        using var client = factory.AnonymousClient(); // no X-Forge-User
 
         var body = new { agents = new[] { "a1" }, role = "manual" };
         var resp = await client.PostAsJsonAsync("/api/work-items/any-id/assignments", body, JsonOpts);
@@ -737,7 +737,7 @@ public class Phase22AssignedAgentTests
     public async Task DELETE_AssignedAgent_Without_Auth_Returns_401()
     {
         using var factory = new ForgeWebApplicationFactory();
-        using var client = factory.CreateClient(); // no auth
+        using var client = factory.AnonymousClient(); // no auth
 
         var resp = await client.DeleteAsync("/api/work-items/any-id/assigned-agent");
         Assert.Equal(HttpStatusCode.Unauthorized, resp.StatusCode);

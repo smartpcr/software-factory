@@ -278,6 +278,69 @@ public class CostEndpointsTests
     }
 
     [Fact]
+    public async Task One_Day_Range_Buckets_By_Utc_Hour()
+    {
+        using var factory = new ForgeWebApplicationFactory();
+        DateTimeOffset At(int day, int hour, int minute) => new(new DateTime(2025, 3, day, hour, minute, 0, DateTimeKind.Utc), TimeSpan.Zero);
+
+        using (var scope = factory.Services.CreateScope())
+        {
+            var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
+            control.AgentUsage.AddRange(
+                Row("E4", "crew-eng", 1.00m, taskId: string.Empty, startedAt: At(4, 2, 15)),
+                Row("E4", "crew-eng", 0.50m, taskId: string.Empty, startedAt: At(4, 2, 45)),
+                Row("R3", "crew-rev", 0.25m, taskId: string.Empty, startedAt: At(4, 23, 59)),
+
+                // The day before is the prior period, not hour 0.
+                Row("E4", "crew-eng", 4.00m, taskId: string.Empty, startedAt: At(3, 23, 0)));
+            await control.SaveChangesAsync();
+        }
+
+        using var client = await SignedInClientAsync(factory);
+        var resp = await client.GetAsync("/api/cost/summary?from=2025-03-04&to=2025-03-04");
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        var root = doc.RootElement;
+        Assert.Equal("hour", root.GetProperty("bucket").GetString());
+        Assert.Equal(-1, root.GetProperty("todayIndex").GetInt32());
+        Assert.Equal(1.75m, root.GetProperty("rangeUsd").GetDecimal());
+        Assert.Equal(4.00m, root.GetProperty("priorRangeUsd").GetDecimal());
+
+        var points = root.GetProperty("days");
+        Assert.Equal(24, points.GetArrayLength());
+        Assert.Equal("00:00", points[0].GetProperty("label").GetString());
+        Assert.Equal("23:00", points[23].GetProperty("label").GetString());
+        Assert.Equal("2025-03-04", points[2].GetProperty("date").GetString());
+        Assert.Equal("2025-03-04", points[2].GetProperty("endDate").GetString());
+        Assert.Equal(1.50m, points[2].GetProperty("totalUsd").GetDecimal());
+        Assert.Equal(0.25m, points[23].GetProperty("totalUsd").GetDecimal());
+        Assert.Equal(0m, points[0].GetProperty("totalUsd").GetDecimal());
+
+        var e4 = root.GetProperty("agents").EnumerateArray().Single(a => a.GetProperty("id").GetString() == "E4");
+        Assert.Equal(24, e4.GetProperty("spark").GetArrayLength());
+        Assert.Equal(1.50m, e4.GetProperty("spark")[2].GetDecimal());
+    }
+
+    [Fact]
+    public async Task Today_By_Hour_Marks_The_Current_Hour()
+    {
+        using var factory = new ForgeWebApplicationFactory();
+        using var client = await SignedInClientAsync(factory);
+        var today = DateTimeOffset.UtcNow.UtcDateTime.Date;
+
+        var resp = await client.GetAsync($"/api/cost/summary?from={today:yyyy-MM-dd}&to={today:yyyy-MM-dd}");
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        var index = doc.RootElement.GetProperty("todayIndex").GetInt32();
+
+        // The hour can roll over between the request and this line.
+        var hour = DateTimeOffset.UtcNow.UtcDateTime.Hour;
+        Assert.True(index == hour || index == (hour + 23) % 24, $"todayIndex={index}, current UTC hour={hour}");
+    }
+
+    [Fact]
     public async Task Range_Ending_In_Future_Is_Trimmed_To_Today()
     {
         using var factory = new ForgeWebApplicationFactory();
@@ -299,6 +362,8 @@ public class CostEndpointsTests
     [InlineData("from=2025-02-01&to=2025-01-01")]
     [InlineData("from=2020-01-01&to=2025-01-01")]
     [InlineData("from=2025-01-01&to=2025-01-31&bucket=hour")]
+    [InlineData("from=2025-01-01&to=2025-01-02&bucket=hour")]
+    [InlineData("from=2025-01-01&to=2025-01-01&bucket=minute")]
     public async Task Rejects_Invalid_Range(string query)
     {
         using var factory = new ForgeWebApplicationFactory();

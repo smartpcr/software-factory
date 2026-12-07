@@ -199,7 +199,7 @@ public class ChatHostConfigurationTests : IDisposable
                         param($FilePath, $ArgumentList, $WorkingDirectory, $RedirectStandardOutput,
                               $RedirectStandardError, $WindowStyle, [switch]$PassThru)
                         if ($WorkingDirectory -ne $env:CHAT_TEST_ROOT -or
-                            ($ArgumentList -join ' ') -ne '--environment Development' -or
+                            ($ArgumentList -join ' ') -ne '--environment Development --contentRoot "fixture-root"' -or
                             $env:Forge__ChatBridge__Enabled -ne 'false' -or
                             $env:FORGE_CHAT_SETTINGS_PATH -ne (Join-Path $env:CHAT_TEST_ROOT 'unused.json')) {
                             throw 'Launcher configuration handoff changed'
@@ -207,7 +207,7 @@ public class ChatHostConfigurationTests : IDisposable
                         return [pscustomobject]@{ Id = 123 }
                     }
                     $serverExe = 'fixture.exe'; $RepoRoot = $env:CHAT_TEST_ROOT
-                    $serverLog = 'fixture.log'; $serverErr = 'fixture.err'
+                    $serverLog = 'fixture.log'; $serverErr = 'fixture.err'; $serverContentRoot = 'fixture-root'
                     $env:Forge__ChatBridge__Enabled = 'false'
                     Invoke-Expression $launch[0].Extent.Text
                     if ($serverProc.Id -ne 123) { throw 'Launch statement not exercised' }

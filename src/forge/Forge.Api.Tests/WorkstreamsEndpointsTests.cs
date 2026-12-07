@@ -105,7 +105,7 @@ public class WorkstreamsEndpointsTests : IClassFixture<ForgeWebApplicationFactor
     [Fact]
     public async Task CreateWorkstream_Without_User_Header_Returns_401()
     {
-        using var client = this.factory.CreateClient();
+        using var client = this.factory.AnonymousClient();
         var req = new
         {
             id = "ws-test-1",

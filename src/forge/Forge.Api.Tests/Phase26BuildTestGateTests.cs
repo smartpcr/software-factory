@@ -1199,7 +1199,7 @@ public class Phase26BuildTestGateTests
         var (f, scope, _) = await BootAsync();
         try
         {
-            using var client = f.CreateClient();
+            using var client = f.AnonymousClient();
             var repo = await scope.ServiceProvider.GetRequiredService<ProductDbContext>()
                 .Repos.FirstAsync();
             var resp = await client.PostAsync($"/api/repos/{repo.Id}/detect-build", null);
@@ -1237,7 +1237,7 @@ public class Phase26BuildTestGateTests
         var (f, scope, _) = await BootAsync();
         try
         {
-            using var client = f.CreateClient();
+            using var client = f.AnonymousClient();
             var repo = await scope.ServiceProvider.GetRequiredService<ProductDbContext>()
                 .Repos.FirstAsync();
             var resp = await client.PostAsync($"/api/repos/{repo.Id}/validate-build", null);

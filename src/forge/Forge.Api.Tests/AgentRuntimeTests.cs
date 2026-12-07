@@ -238,7 +238,7 @@ public class AgentRuntimeTests
     public async Task PostInvocation_Without_User_Returns_401()
     {
         using var factory = new ForgeWebApplicationFactory();
-        using var client = factory.CreateClient();
+        using var client = factory.AnonymousClient();
         var resp = await client.PostAsJsonAsync("/api/agents/E4/invocations", new
         {
             taskId = "234",

@@ -7,8 +7,12 @@
 namespace Forge.Api.Tests.Infrastructure;
 
 using System.Linq;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Forge.Api.Auth;
 using Forge.Api.Persistence;
 using Forge.Api.Services.Stories;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -55,6 +59,25 @@ using Microsoft.Extensions.Logging;
 /// </summary>
 public class ForgeWebApplicationFactory : WebApplicationFactory<Program>
 {
+    /// <summary>The API origin every test client talks to.</summary>
+    public const string ApiOrigin = "http://localhost:5180";
+
+    /// <summary>The browser origin a signed-in test client presents.</summary>
+    public const string BrowserOrigin = "http://localhost:5181";
+
+    /// <summary>
+    /// The operator <see cref="CreateClient"/>'s clients are signed in as: the
+    /// built-in product owner (owner of every product), enrolled as host admin.
+    /// </summary>
+    public const string DefaultOperatorId = RequireRole.BuiltInProductOwnerId;
+
+    /// <summary>
+    /// Header a signed-in default client sends so the test-only request
+    /// defaults (<see cref="DefaultClientRequests"/>) apply to it and to
+    /// nothing else.
+    /// </summary>
+    internal const string DefaultClientHeader = "X-Forge-Test-Default-Client";
+
     private const string ProdFolderDefault = @"E:\forge";
     private const string ProdDbDefault = @"E:\forge\forge.db";
 
@@ -90,6 +113,9 @@ public class ForgeWebApplicationFactory : WebApplicationFactory<Program>
         // Pre-create the folder so ForgeDbPaths' Directory.CreateDirectory
         // call is a no-op (its ctor would otherwise create the folder lazily).
         Directory.CreateDirectory(this.folder);
+        // The API only answers its own loopback origin (OperatorOriginMiddleware);
+        // the default http://localhost has no port and is refused with 403.
+        this.ClientOptions.BaseAddress = new Uri(ApiOrigin);
         // Each test gets an EMPTY temp folder — Program.cs's EnsureCreatedAsync
         // builds the schema and ForgeSeed.EnsureCrewCatalogAsync seeds the
         // canonical crews+agents on boot. Tests that need other reference
@@ -294,7 +320,40 @@ public class ForgeWebApplicationFactory : WebApplicationFactory<Program>
             services.AddSingleton<IStoryArtifactStrategy, DeterministicStoryArtifactStrategy>();
             services.AddSingleton<IStoryGitOps, InMemoryStoryGitOps>();
             services.AddSingleton<IStoryProviderOps, LocalStoryProviderOps>();
+            services.AddSingleton<IStartupFilter, DefaultClientRequests>();
         });
+    }
+
+    /// <summary>
+    /// When true (the default), every <see cref="WebApplicationFactory{TEntryPoint}.CreateClient()"/>
+    /// client is a signed-in operator session: <see cref="DefaultOperatorId"/>, paired
+    /// through the real enrollment and cookie flow, with its CSRF token, a trusted
+    /// Origin and the seeded default product (<see cref="DefaultClientRequests"/>).
+    /// Tests of the sign-in itself set it false, or use
+    /// <see cref="OperatorTestIdentity.AnonymousClient"/>.
+    /// </summary>
+    public bool SignInClients { get; set; } = true;
+
+    /// <summary>
+    /// A client for the API, signed in as <see cref="DefaultOperatorId"/> unless
+    /// <see cref="SignInClients"/> is false. Hides the base method so tests that
+    /// call <c>factory.CreateClient()</c> get a session; the base sets the base
+    /// address only after its configure step, so the sign-in happens here, after
+    /// the client is built. <see cref="WebApplicationFactory{TEntryPoint}.CreateClient(WebApplicationFactoryClientOptions)"/>
+    /// stays anonymous.
+    /// </summary>
+    /// <returns>The client.</returns>
+    public new HttpClient CreateClient()
+    {
+        var client = base.CreateClient();
+        if (!this.SignInClients) return client;
+        client.DefaultRequestHeaders.Add(DefaultClientHeader, "1");
+
+        // Off the caller's context: the test host has no synchronization
+        // context to block, and callers here are synchronous.
+        var csrf = Task.Run(() => this.SignInAsync(client)).GetAwaiter().GetResult();
+        client.DefaultRequestHeaders.Add(OperatorAuthentication.CsrfHeader, csrf);
+        return client;
     }
 
     /// <inheritdoc/>
@@ -308,5 +367,68 @@ public class ForgeWebApplicationFactory : WebApplicationFactory<Program>
             catch (UnauthorizedAccessException) { /* file lock — best effort */ }
         }
     }
+
+    // Enrolls the default operator (idempotent) and pairs this client through
+    // the real challenge flow; the session cookie lands in the client's cookie
+    // container.
+    private async Task<string> SignInAsync(HttpClient client)
+    {
+        await this.EnrollAsync(DefaultOperatorId, admin: true);
+        using var csrfRequest = new HttpRequestMessage(HttpMethod.Get, $"{ApiOrigin}/api/operator/csrf");
+        csrfRequest.Headers.Add("Origin", BrowserOrigin);
+        using var csrfResponse = await client.SendAsync(csrfRequest);
+        csrfResponse.EnsureSuccessStatusCode();
+        var csrf = (await csrfResponse.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("token").GetString()!;
+
+        var challenge = this.Services.GetRequiredService<HostIdentityStore>().IssueBrowserChallenge(DefaultOperatorId);
+        using var pair = new HttpRequestMessage(HttpMethod.Post, $"{ApiOrigin}/api/operator/pair")
+        {
+            Content = JsonContent.Create(new { challenge }),
+        };
+        pair.Headers.Add("Origin", BrowserOrigin);
+        pair.Headers.Add(OperatorAuthentication.CsrfHeader, csrf);
+        using var paired = await client.SendAsync(pair);
+        if (!paired.IsSuccessStatusCode)
+        {
+            throw new InvalidOperationException($"Default test operator could not pair: {(int)paired.StatusCode} {await paired.Content.ReadAsStringAsync()}");
+        }
+
+        return (await paired.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("token").GetString()!;
+    }
+}
+
+/// <summary>
+/// Test-only request defaults for signed-in default clients (requests carrying
+/// <see cref="ForgeWebApplicationFactory.DefaultClientHeader"/>), applied before
+/// any Forge middleware: a trusted Origin when the request has none, and the
+/// seeded default product (<see cref="ForgeSeed.DefaultProductId"/>) when the
+/// request names no product and its path carries no product-prefixed story id
+/// (those resolve their product from the prefix). A value the test sets wins.
+/// </summary>
+internal sealed class DefaultClientRequests : IStartupFilter
+{
+    public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+    {
+        app.Use(async (ctx, nextMiddleware) =>
+        {
+            if (ctx.Request.Headers.ContainsKey(ForgeWebApplicationFactory.DefaultClientHeader))
+            {
+                if (ctx.Request.Headers.Origin.Count == 0)
+                {
+                    ctx.Request.Headers.Origin = ForgeWebApplicationFactory.BrowserOrigin;
+                }
+
+                var path = ctx.Request.Path.Value ?? string.Empty;
+                var prefixedStory = path.Contains(':') || path.Contains("%3A", StringComparison.OrdinalIgnoreCase);
+                if (!prefixedStory && ProductScope.Read(ctx) is null)
+                {
+                    ctx.Request.Headers[ProductScope.HeaderName] = ForgeSeed.DefaultProductId;
+                }
+            }
+
+            await nextMiddleware();
+        });
+        next(app);
+    };
 }
 
