@@ -13,6 +13,7 @@ using Forge.Api.Persistence;
 using Forge.Api.Realtime;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
 /// <summary>
@@ -83,11 +84,28 @@ public sealed class StorySpawnOrchestrator
     // background; its eventual Release lands on the discarded gate, harmless),
     // so reentering at 5m simply lets review drain ~3× faster. Non-implement
     // drives finish in <60s and never reach this threshold, so they're
-    // unaffected. (The complete cure is detaching the impl wave so the gate is
-    // never held for the budget — deferred: it breaks the test seam that relies
-    // on DriveImplementAsync awaiting WhenAll for deterministic single-tick
-    // advancement.)
+    // unaffected. Since 2026-12-06 a drive starts agent work without waiting for
+    // it (StartWorkstreamRun), so it no longer holds the gate for an agent's run;
+    // this re-entry remains for a drive stuck on anything else.
     private const int DriveStuckMinutes = 5;
+
+    /// <summary>Most impl runs one spawn has at once, across the ticks that started them.</summary>
+    private const int MaxImplRunsPerSpawn = 8;
+
+    /// <summary>
+    /// Agent work a drive started for a workstream (an impl run, a first
+    /// review, the pre-merge gates, a review-fix loop), keyed by workstream id.
+    /// A drive skips a workstream listed here, because its work is still going.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, Task> workstreamRuns = new(StringComparer.Ordinal);
+
+    /// <summary>Per spawn: the slots that cap its impl runs at <see cref="MaxImplRunsPerSpawn"/>.</summary>
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> implSlots = new(StringComparer.Ordinal);
+
+    /// <summary>Per spawn: serialises the late agent pick across impl runs, whichever tick started them.</summary>
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> pickLocks = new(StringComparer.Ordinal);
+
+    private bool? detachAgentRuns;
 
     private static readonly ConcurrentDictionary<string, DriveGate> driveLocks =
         new(StringComparer.Ordinal);
@@ -169,6 +187,78 @@ public sealed class StorySpawnOrchestrator
         this.allocation = allocation;
         this.logger = logger;
         this.taskChannel = taskChannel;
+    }
+
+    /// <summary>
+    /// True when a drive starts agent work and goes on without waiting for it
+    /// (<c>Forge:Stories:DetachAgentRuns</c>; on by default, off under the test
+    /// guardrail so a test's tick still finishes the work it starts).
+    /// </summary>
+    internal bool DetachAgentRuns => this.detachAgentRuns ??=
+        this.services.GetService<IConfiguration>()?.GetValue<bool?>("Forge:Stories:DetachAgentRuns")
+        ?? !string.Equals(Environment.GetEnvironmentVariable("FORGE_TEST_GUARDRAIL"), "1", StringComparison.Ordinal);
+
+    /// <summary>True while agent work a drive started for this workstream is still going.</summary>
+    internal bool IsWorkstreamRunActive(string wsId) => this.workstreamRuns.ContainsKey(wsId);
+
+    /// <summary>
+    /// Starts one workstream's agent work. With <see cref="DetachAgentRuns"/>
+    /// the drive goes on at once (<paramref name="wait"/> is already complete):
+    /// one workstream's review or fix no longer holds back another's dispatch,
+    /// and a run a restart killed is replaced on the next tick instead of after
+    /// a sibling's review fix (harness:DSH-M4 10.4-e2e waited behind 10.3's,
+    /// 2026-12-06). Otherwise <paramref name="wait"/> is the work, which the
+    /// drive awaits, and a failure surfaces in the drive as before. Returns
+    /// false, starting nothing, when the workstream already has work going.
+    /// </summary>
+    private bool StartWorkstreamRun(string wsId, string what, Func<Task> work, out Task wait)
+    {
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!this.workstreamRuns.TryAdd(wsId, done.Task))
+        {
+            wait = Task.CompletedTask;
+            return false;
+        }
+
+        var detach = this.DetachAgentRuns;
+        var run = Task.Run(async () =>
+        {
+            try
+            {
+                await work();
+            }
+            catch (Exception ex) when (detach && ex is not OperationCanceledException)
+            {
+                this.logger?.LogError(ex, "Workstream {WsId} {What} failed; a later tick retries it.", wsId, what);
+            }
+            catch (OperationCanceledException) when (detach)
+            {
+                // Shutdown: nothing to retry in this process.
+            }
+            finally
+            {
+                this.workstreamRuns.TryRemove(wsId, out _);
+                done.TrySetResult();
+            }
+        });
+        wait = detach ? Task.CompletedTask : run;
+        return true;
+    }
+
+    /// <summary>
+    /// Runs <paramref name="work"/> against a spawn and workstream read in a
+    /// scope of its own: work a drive starts can outlive the drive's scope.
+    /// </summary>
+    private async Task InWorkstreamScopeAsync(
+        string spawnId, string wsId, Func<ControlDbContext, ProductDbContext, StorySpawnRow, WorkstreamRow, Task> work, CancellationToken ct)
+    {
+        using var scope = this.services.CreateScope();
+        var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        var spawn = await db.StorySpawns.FirstOrDefaultAsync(s => s.Id == spawnId, ct);
+        var w = await db.Workstreams.FirstOrDefaultAsync(x => x.Id == wsId, ct);
+        if (spawn is null || w is null) return;
+        await work(control, db, spawn, w);
     }
 
     /// <summary>
@@ -2091,6 +2181,10 @@ public sealed class StorySpawnOrchestrator
         var readyList = new List<(WorkstreamRow ws, string baseBranch, int wsPoints)>();
         foreach (var w in workstreams)
         {
+            // Work an earlier tick started for this workstream is still going:
+            // leave the row to it (the tick no longer waits for that work).
+            if (this.IsWorkstreamRunActive(w.Id)) continue;
+
             // Already merged into review queue — skip.
             // "cancelled" is the operator-explicit terminal state; the tick
             // must NOT re-claim a cancelled workstream or the cancel button
@@ -2485,15 +2579,31 @@ public sealed class StorySpawnOrchestrator
         // per-agent busy filter still prevents the same agent being pulled
         // into two workstreams at once.
         var changedFlag = 0;
-        var semaphore = new SemaphoreSlim(8);
+        // Shared by the runs every tick starts for this spawn: a tick no
+        // longer waits for its runs, so a per-tick semaphore would not cap them.
+        var semaphore = this.implSlots.GetOrAdd(spawn.Id, _ => new SemaphoreSlim(MaxImplRunsPerSpawn, MaxImplRunsPerSpawn));
         // Phase 49 follow-up — agent assignment lock. Serialises the
         // "load busy set → pick pair → save AgentsJson" critical section
         // across parallel tasks so two concurrent workstreams don't read
         // the same busy snapshot and pick the same agents. The
         // invocation itself runs OUTSIDE the lock so the lock window
         // is short (DB read + in-memory pick + DB write ≈ <50 ms).
-        var pickLock = new SemaphoreSlim(1, 1);
-        var tasks = readyList.Select(item => Task.Run(async () =>
+        var pickLock = this.pickLocks.GetOrAdd(spawn.Id, _ => new SemaphoreSlim(1, 1));
+        var waits = new List<Task>();
+        foreach (var item in readyList)
+        {
+            if (this.StartWorkstreamRun(item.ws.Id, "impl run", () => RunImplAsync(item), out var wait))
+            {
+                waits.Add(wait);
+            }
+        }
+
+        // Detached: the runs go on after this returns, and a later tick skips
+        // their workstreams until each ends. Otherwise: wait for them all.
+        await Task.WhenAll(waits);
+        return this.DetachAgentRuns ? waits.Count > 0 : changedFlag != 0;
+
+        async Task RunImplAsync((WorkstreamRow ws, string baseBranch, int wsPoints) item)
         {
             await semaphore.WaitAsync(ct);
             // Emit the spawn-started marker BEFORE any orchestrator work so
@@ -3038,10 +3148,7 @@ public sealed class StorySpawnOrchestrator
             {
                 semaphore.Release();
             }
-        })).ToArray();
-
-        await Task.WhenAll(tasks);
-        return changedFlag != 0;
+        }
     }
 
     /// <summary>
@@ -4619,6 +4726,9 @@ public sealed class StorySpawnOrchestrator
             // workstream is out of DriveReviewAsync's scan window).
             if (w.Status != "review" && w.Status != "merging" && w.Status != "complete") continue;
 
+            // A review, gate run or fix an earlier tick started is still going.
+            if (this.IsWorkstreamRunActive(w.Id)) continue;
+
             // Serialise dispatch per workItemId (see comment above): defer this
             // workstream's review while its impl/generator invocation is still live.
             if (reviewRunner is not null && reviewRunner.IsTaskActive(w.Id))
@@ -4856,74 +4966,34 @@ public sealed class StorySpawnOrchestrator
             // Review subtab in the Conversation pane lights up here.
             if (allComments.Count == 0)
             {
-                var reviewer = this.allocation.ForTeam("Review").FirstOrDefault()?.Id ?? "rev-default";
-                IReadOnlyList<ReviewComment> comments;
-                try
+                // The reviewer runs for minutes, so it is started like any
+                // agent work: detached, a later tick reads what it posted.
+                var reviewWsId = w.Id;
+                var reviewPrId = prId;
+                if (!this.StartWorkstreamRun(reviewWsId, "first review", () => this.InWorkstreamScopeAsync(spawn.Id, reviewWsId,
+                        (c2, d2, s2, w2) => this.RunFirstReviewAsync(c2, d2, hub, s2, w2, reviewPrId, repo, baseBranch, ct), ct), out var reviewWait))
                 {
-                    comments = await this.strategy.ProduceReviewCommentsAsync(spawn, w, prId, round: 0, ct);
-                }
-                catch (Exception revEx) when (revEx is not OperationCanceledException)
-                {
-                    // A reviewer-agent failure (Max turns reached, parse error,
-                    // non-transient transport drop) is a WORKSTREAM-level
-                    // failure. Stall just THIS row instead of letting it bubble
-                    // to TickOneSpawnAsync and halt the whole spawn via
-                    // spawn.LastError ("ORCHESTRATOR HALTED"). Mirrors the
-                    // per-workstream merge-failure catches below. Transient
-                    // transport errors rethrow for backoff+retry (the agent
-                    // channel died, not the work) — same policy as the qa-e2e
-                    // and impl paths.
-                    if (IsTransientTransportError(revEx)) throw;
-                    await this.StallWorkstreamForReviewFailureAsync(control, db, hub, spawn, w, prId, revEx, ct);
-                    changed = true;
                     continue;
                 }
-                if (comments.Count == 0)
-                {
-                    // No findings — straight to approve and merge. Phase 49
-                    // follow-up — the merge can throw (GitHub 405 dirty when
-                    // a sibling PR merged first, 405 unstable on required-
-                    // check red, network blip, etc.). Catch per-workstream
-                    // so a single bad merge stalls only THIS row instead of
-                    // halting the entire spawn via TickOneSpawnAsync's
-                    // outer LastError catch (observed 2026-05-11 on
-                    // failover-cluster:XRAFT — PR #7 merge-conflict took
-                    // down all 21 workstreams).
-                    try
-                    {
-                        await this.ApproveAndMergeAsync(control, db, prId, w.Branch, reviewer, repo, baseBranch, ct);
-                        w.Status = "merging";
-                        await db.SaveChangesAsync(ct);
-                        changed = true;
-                        continue;
-                    }
-                    catch (EmptyPrMergeRefusedException emptyEx)
-                    {
-                        await this.StallForEmptyMergeAsync(db, hub, spawn, w, emptyEx, ct);
-                        changed = true;
-                        continue;
-                    }
-                    catch (Exception mergeEx) when (mergeEx is not OperationCanceledException)
-                    {
-                        await this.TryResolveConflictsAndRetryMergeAsync(
-                            control, db, hub, spawn, w, prId, reviewer, repo, baseBranch, mergeEx, ct);
-                        changed = true;
-                        continue;
-                    }
-                }
 
-                foreach (var c in comments)
-                {
-                    await this.provider.PostPrCommentAsync(prId, c.FilePath, c.Line, c.Body, reviewer, ct);
-                }
+                await reviewWait;
+                changed = true;
+                if (this.DetachAgentRuns) continue;
 
-                // Re-load active comments and defer fix loop to pass 2.
+                // Waited: carry on with what the review left, as one tick did
+                // before. A merge or a stall moved the row on.
+                var statusBefore = w.Status;
+                await db.Entry(w).ReloadAsync(ct);
+                if (!string.Equals(w.Status, statusBefore, StringComparison.Ordinal)) continue;
+
+                // Re-load active comments and defer fix loop to pass 2. No
+                // comments means the review approved and already tried the merge.
                 allComments = await db.PrComments.Where(c => c.PrId == prId).ToListAsync(ct);
                 activeComments = allComments.Where(c => c.State == "active").ToList();
+                if (allComments.Count == 0) continue;
                 if (activeComments.Count > 0)
                 {
                     fixNeeded.Add((w, prId, activeComments));
-                    changed = true;
                     continue;
                 }
             }
@@ -4951,21 +5021,101 @@ public sealed class StorySpawnOrchestrator
         }
 
         // ── Pass 2a: pre-merge gates for branches review fixes changed ───
+        // The gates take minutes: started like agent work, in a scope of their own.
         foreach (var (gw, gPrId) in regateNeeded)
         {
-            changed |= await this.RunPreMergeGateAsync(control, db, hub, spawn, gw, gPrId, repo, baseBranch, ct);
+            var gateWsId = gw.Id;
+            if (this.StartWorkstreamRun(gateWsId, "pre-merge gates", () => this.InWorkstreamScopeAsync(spawn.Id, gateWsId,
+                    (c2, d2, s2, w2) => this.RunPreMergeGateAsync(c2, d2, hub, s2, w2, gPrId, repo, baseBranch, ct), ct), out var gateWait))
+            {
+                await gateWait;
+                changed = true;
+            }
         }
 
         // ── Pass 2: review-fix agent invocations (deferred) ──────────────
         // Runs AFTER all merge-ready workstreams have been processed so
-        // merge candidates aren't starved by long-running agent calls.
+        // merge candidates aren't starved by long-running agent calls. Each
+        // loop is started detached: before, the drive waited for it, and no
+        // impl run of the spawn could start until it ended (2026-12-06).
         foreach (var (fw, fwPrId, fwActiveComments) in fixNeeded)
         {
-            await this.RunReviewFixLoopAsync(spawn, fw, fwPrId, fwActiveComments, repo, ct);
-            changed = true;
+            if (this.StartWorkstreamRun(fw.Id, "review fix", () => this.RunReviewFixLoopAsync(spawn, fw, fwPrId, fwActiveComments, repo, ct), out var fixWait))
+            {
+                await fixWait;
+                changed = true;
+            }
         }
 
         return changed;
+    }
+
+    /// <summary>
+    /// The reviewer's first pass on a workstream's PR: post its comments, or
+    /// approve and merge when it has none. A reviewer failure stalls only this
+    /// workstream; a transient transport failure is thrown so a later tick
+    /// retries it.
+    /// </summary>
+    private async Task RunFirstReviewAsync(
+        ControlDbContext control, ProductDbContext db, IHubContext<ForgeHub>? hub, StorySpawnRow spawn, WorkstreamRow w,
+        string prId, RepoRow? repo, string baseBranch, CancellationToken ct)
+    {
+        var reviewer = this.allocation.ForTeam("Review").FirstOrDefault()?.Id ?? "rev-default";
+        IReadOnlyList<ReviewComment> comments;
+        try
+        {
+            comments = await this.strategy.ProduceReviewCommentsAsync(spawn, w, prId, round: 0, ct);
+        }
+        catch (Exception revEx) when (revEx is not OperationCanceledException)
+        {
+            // A reviewer-agent failure (Max turns reached, parse error,
+            // non-transient transport drop) is a WORKSTREAM-level
+            // failure. Stall just THIS row instead of letting it bubble
+            // to TickOneSpawnAsync and halt the whole spawn via
+            // spawn.LastError ("ORCHESTRATOR HALTED"). Mirrors the
+            // per-workstream merge-failure catches below. Transient
+            // transport errors rethrow for backoff+retry (the agent
+            // channel died, not the work) — same policy as the qa-e2e
+            // and impl paths.
+            if (IsTransientTransportError(revEx)) throw;
+            await this.StallWorkstreamForReviewFailureAsync(control, db, hub, spawn, w, prId, revEx, ct);
+            return;
+        }
+
+        if (comments.Count == 0)
+        {
+            // No findings — straight to approve and merge. Phase 49
+            // follow-up — the merge can throw (GitHub 405 dirty when
+            // a sibling PR merged first, 405 unstable on required-
+            // check red, network blip, etc.). Catch per-workstream
+            // so a single bad merge stalls only THIS row instead of
+            // halting the entire spawn via TickOneSpawnAsync's
+            // outer LastError catch (observed 2026-05-11 on
+            // failover-cluster:XRAFT — PR #7 merge-conflict took
+            // down all 21 workstreams).
+            try
+            {
+                await this.ApproveAndMergeAsync(control, db, prId, w.Branch, reviewer, repo, baseBranch, ct);
+                w.Status = "merging";
+                await db.SaveChangesAsync(ct);
+            }
+            catch (EmptyPrMergeRefusedException emptyEx)
+            {
+                await this.StallForEmptyMergeAsync(db, hub, spawn, w, emptyEx, ct);
+            }
+            catch (Exception mergeEx) when (mergeEx is not OperationCanceledException)
+            {
+                await this.TryResolveConflictsAndRetryMergeAsync(
+                    control, db, hub, spawn, w, prId, reviewer, repo, baseBranch, mergeEx, ct);
+            }
+
+            return;
+        }
+
+        foreach (var c in comments)
+        {
+            await this.provider.PostPrCommentAsync(prId, c.FilePath, c.Line, c.Body, reviewer, ct);
+        }
     }
 
     /// <summary>Transcript kind: a review fix was committed to the branch.</summary>
