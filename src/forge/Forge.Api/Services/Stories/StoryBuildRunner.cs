@@ -574,6 +574,10 @@ public static class StoryBuildRunner
         var isGoCmd = GoWorkspaceGate.IsGoCommand(buildCommand);
         var goFailLines = isGoCmd ? new List<string>(GoFailCaptureLimit) : null;
         var goNothingToTest = false;
+        // A run that stopped before all its tests ran: a Go panic or fatal
+        // error ends the package's run, and an aborted dotnet test host ends
+        // its project's run. Its named failures are then not the whole story.
+        var runAborted = false;
         var dotnetFailLines = !isGoCmd && IsDotnetTestCommand(buildCommand)
             ? new List<string>(DotnetFailCaptureLimit)
             : null;
@@ -603,6 +607,10 @@ public static class StoryBuildRunner
                     if (isGoCmd && string.Equals(line.Trim(), "no packages to test", StringComparison.Ordinal))
                     {
                         goNothingToTest = true;
+                    }
+                    if (IsAbortedRunLine(line))
+                    {
+                        runAborted = true;
                     }
                     if (goFailLines is not null
                         && ShouldCaptureGoFailLine(line, ref goInFailContext)
@@ -751,9 +759,13 @@ public static class StoryBuildRunner
         // existing ErrorLineRegex matches `\):\s+error\s+\w+:` which
         // catches compiler errors only, not dotnet-test failures).
         var trxRelPaths = (IReadOnlyList<string>?)null;
+        IReadOnlyList<string>? failedTests = null;
         if (collectTestFailures && proc.ExitCode != 0)
         {
             var trxFailures = new List<GateLogPaths.TrxFailure>();
+            // False when a TRX file could not be read or was beyond the 50
+            // copied, so the TRX rows may not name every failed test.
+            var trxComplete = true;
             try
             {
                 // Exclude .forge/logs/trx/ so we don't re-pick-up our own
@@ -762,6 +774,7 @@ public static class StoryBuildRunner
                     workspace,
                     trxScanStartUtc,
                     excludeDirNames: new[] { ".forge", "node_modules", ".git" });
+                if (newTrxPaths.Count > 50) trxComplete = false;
                 if (newTrxPaths.Count > 0)
                 {
                     var scopeTag = trxScopeTag ?? $"test-{DateTime.UtcNow.Ticks}";
@@ -778,12 +791,20 @@ public static class StoryBuildRunner
                             copied.Add(Path.GetRelativePath(workspace, dest).Replace('\\', '/'));
                             trxFailures.AddRange(GateLogPaths.ParseTrxFailures(dest));
                         }
-                        catch { /* best-effort per-file */ }
+                        catch
+                        {
+                            // best-effort per-file
+                            trxComplete = false;
+                        }
                     }
                     if (copied.Count > 0) trxRelPaths = copied;
                 }
             }
-            catch { /* never block the gate on TRX side-effects */ }
+            catch
+            {
+                // never block the gate on TRX side-effects
+                trxComplete = false;
+            }
 
             // Fallback: scrape regex from the buffered tail + the samples
             // we already captured. We don't have full stdout here (line
@@ -808,6 +829,14 @@ public static class StoryBuildRunner
                     trxFailures.AddRange(GateLogPaths.ParseDotnetTestFailuresFromText(tailText));
                 }
             }
+
+            failedTests = CompleteFailedTests(
+                trxFailures,
+                complete: trxComplete
+                    && !runAborted
+                    && errorCount == 0
+                    && (goFailLines is null || goFailLines.Count < GoFailCaptureLimit)
+                    && (dotnetFailLines is null || dotnetFailLines.Count < DotnetFailCaptureLimit));
 
             if (trxFailures.Count > 0)
             {
@@ -838,8 +867,36 @@ public static class StoryBuildRunner
             TrxRelPaths: trxRelPaths)
         {
             NothingToTest = goNothingToTest,
+            FailedTests = failedTests,
         };
     }
+
+    /// <summary>
+    /// The distinct names of <paramref name="failures"/> when they are the
+    /// whole explanation of a failed test run, otherwise null. They are not
+    /// when <paramref name="complete"/> is false (an aborted run, compile
+    /// errors, or a capture or parse that may have dropped rows), when any row
+    /// names no test (a package that failed to build, a panic), when there are
+    /// none, or when there are 50 or more (the Go parser stops at 50).
+    /// </summary>
+    internal static IReadOnlyList<string>? CompleteFailedTests(
+        IReadOnlyList<GateLogPaths.TrxFailure> failures, bool complete)
+    {
+        if (!complete || failures.Count == 0 || failures.Count >= 50) return null;
+        if (failures.Any(f => !f.IsTest || string.IsNullOrWhiteSpace(f.TestName))) return null;
+        return failures.Select(f => f.TestName.Trim()).Distinct(StringComparer.Ordinal).ToList();
+    }
+
+    /// <summary>
+    /// True for a line that shows a test run stopped before all its tests
+    /// ran: a Go panic or fatal error (the package's remaining tests never
+    /// run) or an aborted dotnet test host.
+    /// </summary>
+    internal static bool IsAbortedRunLine(string line) =>
+        line.StartsWith("panic:", StringComparison.Ordinal)
+        || line.StartsWith("fatal error:", StringComparison.Ordinal)
+        || line.Contains("Test Run Aborted", StringComparison.OrdinalIgnoreCase)
+        || line.Contains("The active test run was aborted", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Bounded ring buffer over the last N characters of output —
@@ -1027,6 +1084,9 @@ public static class StoryBuildRunner
         var anyTimedOut = false;
         var summaries = new List<string>();
         var trx = new List<string>();
+        // Failed tests across modules; null once any module's failure is not
+        // fully explained by named tests (or a module never ran).
+        List<string>? failedTests = new();
 
         for (var i = 0; i < moduleRelDirs.Count; i++)
         {
@@ -1060,6 +1120,7 @@ public static class StoryBuildRunner
                 combinedSuccess = false;
                 summaries.Add($"[module {rel}] skipped — workspace gate wall-clock budget ({budget.TotalMinutes:0.0}min) exhausted before this module ran.");
                 if (firstNonZeroExit == 0) firstNonZeroExit = -1;
+                failedTests = null;
                 continue;
             }
 
@@ -1097,6 +1158,8 @@ public static class StoryBuildRunner
             {
                 combinedSuccess = false;
                 if (firstNonZeroExit == 0) firstNonZeroExit = r.ExitCode;
+                if (r.FailedTests is null || r.TimedOut) failedTests = null;
+                else failedTests?.AddRange(r.FailedTests);
                 var head = string.IsNullOrWhiteSpace(r.ErrorSummary) ? "(no parsed error lines)" : r.ErrorSummary;
                 summaries.Add($"[module {rel}] {head}");
             }
@@ -1116,7 +1179,12 @@ public static class StoryBuildRunner
             TimedOut: anyTimedOut,
             LogPath: logFilePath,
             LogRelPath: logRelPath,
-            TrxRelPaths: trx.Count > 0 ? trx : null);
+            TrxRelPaths: trx.Count > 0 ? trx : null)
+        {
+            FailedTests = combinedSuccess || anyTimedOut || failedTests is not { Count: > 0 }
+                ? null
+                : failedTests.Distinct(StringComparer.Ordinal).ToList(),
+        };
     }
 }
 
@@ -1151,6 +1219,15 @@ public sealed record StoryBuildResult(
     /// change only to <c>//go:build e2e</c> files, run by the unit-test gate.
     /// </summary>
     public bool NothingToTest { get; init; }
+
+    /// <summary>
+    /// The names of the tests that failed, set only when a failed test run is
+    /// fully explained by them (see <see cref="StoryBuildRunner.CompleteFailedTests"/>):
+    /// null on success, on a timeout, a build failure, an aborted run, or any
+    /// failure Forge could not attribute to named tests. The test gate's flake
+    /// retry compares the two attempts' lists.
+    /// </summary>
+    public IReadOnlyList<string>? FailedTests { get; init; }
 
     /// <summary>
     /// True when this result is a HOST process-init / crash failure (a

@@ -2030,9 +2030,41 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     }, agentId: agentId, crewId: crewId, ct: ct);
 
                     var t2 = await ExecTestAttemptAsync(retryLogPath, retryLogRel, retryTrxTag);
+
+                    // Both attempts failed, but on different tests: no test
+                    // failed twice, so neither failure reproduces. That is a
+                    // flaky suite (often load-sensitive tests in code the diff
+                    // never touched), not a regression, and handing it to the
+                    // agent as "make the suite pass" sends it rewriting
+                    // unrelated tests and code (harness:DSH-M5 stage 1.1,
+                    // 2026-12-08: six different tests across three runs, none
+                    // twice). Pass the gate and record both failures.
+                    var flakeTolerated = t2 is not null && IsUnrepeatedTestFailure(t, t2);
+                    if (flakeTolerated && t2 is not null)
+                    {
+                        await this.taskChannel.EmitAsync(workItemId, "task.test-gate.flake-tolerated", new
+                        {
+                            stage = stagePrefix,
+                            gateStage = "test",
+                            iter,
+                            reason = "both attempts failed, but no test failed in both; treated as flaky, not a regression",
+                            attempt1FailedTests = t.FailedTests,
+                            attempt2FailedTests = t2.FailedTests,
+                            attempt1LogUrl = testLogUrl,
+                            attempt1ErrorSummary = t.ErrorSummary,
+                            attempt2LogUrl = retryLogUrl,
+                            attempt2ErrorSummary = t2.ErrorSummary,
+                            attempt2DurationSec = t2.Duration.TotalSeconds,
+                            effectiveTestCommand,
+                            impactedMode,
+                            workspace,
+                        }, agentId: agentId, crewId: crewId, ct: ct);
+                        t2 = t2 with { Success = true, ExitCode = 0 };
+                    }
+
                     if (t2 is not null)
                     {
-                        if (t2.Success)
+                        if (t2.Success && !flakeTolerated)
                         {
                             // Recovered: attempt 2 passed where attempt 1 failed —
                             // a flake. Surface BOTH logs so operators can confirm
@@ -2202,6 +2234,25 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             initCommand: initCommand,
             restoreCommand: restoreCommand,
             runTestsElevated: runTestsElevated);
+
+    /// <summary>
+    /// True when both test attempts failed only on named tests and no test
+    /// failed in both, so neither failure reproduced. False whenever either
+    /// attempt's failure is not fully explained by named tests
+    /// (<see cref="StoryBuildResult.FailedTests"/> is null: a timeout, a build
+    /// failure, a panic or aborted run, an unparsed failure), so those still
+    /// fail the gate as before.
+    /// </summary>
+    internal static bool IsUnrepeatedTestFailure(StoryBuildResult attempt1, StoryBuildResult attempt2)
+    {
+        if (attempt1.Success || attempt2.Success || attempt1.TimedOut || attempt2.TimedOut) return false;
+        if (attempt1.FailedTests is not { Count: > 0 } first || attempt2.FailedTests is not { Count: > 0 } second)
+        {
+            return false;
+        }
+
+        return !first.Intersect(second, StringComparer.Ordinal).Any();
+    }
 
     /// <summary>
     /// Phase 59 Stage B — build the URL that <c>TranscriptLine.tsx</c>

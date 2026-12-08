@@ -83,6 +83,8 @@ const FORGE_BUILD_EVENT_KINDS = new Set<string>([
   'task.test-gate.resolved',
   'task.test-gate.flake-retry',
   'task.test-gate.flake-recovered',
+  // Both attempts failed on different tests (none twice): passed as flaky.
+  'task.test-gate.flake-tolerated',
 ]);
 
 // Phase 49 follow-up — detect agent-issued build/test commands so the

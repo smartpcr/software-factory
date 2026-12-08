@@ -335,14 +335,17 @@ public static class GateLogPaths
     /// <summary>
     /// Failed-test row extracted from a TRX file (vstest schema). All fields
     /// except <see cref="TestName"/> are best-effort: malformed XML or
-    /// non-standard loggers may leave them empty.
+    /// non-standard loggers may leave them empty. <see cref="IsTest"/> is false
+    /// for a row that names no test: a Go package that failed to build or set
+    /// up, or a panic that aborted a package's run.
     /// </summary>
     public sealed record TrxFailure(
         string TestName,
         string Outcome,
         double DurationSec,
         string? Message,
-        string? StackTrace);
+        string? StackTrace,
+        bool IsTest = true);
 
     /// <summary>
     /// Parse failed <c>UnitTestResult</c> nodes from a VSTest-schema TRX file.
@@ -498,7 +501,7 @@ public static class GateLogPaths
                 var reason = build.Groups[2].Value.Trim();
                 if (!string.IsNullOrEmpty(pkg) && seen.Add(pkg))
                 {
-                    results.Add(new TrxFailure(pkg, "Failed", 0d, reason, null));
+                    results.Add(new TrxFailure(pkg, "Failed", 0d, reason, null, IsTest: false));
                 }
                 continue;
             }
@@ -509,7 +512,7 @@ public static class GateLogPaths
                 var msg = lines[i].Trim();
                 if (seen.Add(msg))
                 {
-                    results.Add(new TrxFailure("panic", "Failed", 0d, msg.Length > 240 ? msg[..240] + "…" : msg, null));
+                    results.Add(new TrxFailure("panic", "Failed", 0d, msg.Length > 240 ? msg[..240] + "…" : msg, null, IsTest: false));
                 }
             }
         }

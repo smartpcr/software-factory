@@ -242,7 +242,7 @@ export function toolCallSummary(args: string | null): string {
 }
 
 function gateStatus(kind: string): TrajStatus {
-  if (kind.endsWith('.passed') || kind.endsWith('-passed') || kind.endsWith('.resolved') || kind.endsWith('.flake-recovered')) return 'ok';
+  if (kind.endsWith('.passed') || kind.endsWith('-passed') || kind.endsWith('.resolved') || kind.endsWith('.flake-recovered') || kind.endsWith('.flake-tolerated')) return 'ok';
   if (kind.endsWith('.skipped')) return 'skipped';
   if (kind.endsWith('-started')) return 'running';
   return 'error';
