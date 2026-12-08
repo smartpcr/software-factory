@@ -1,7 +1,7 @@
-import { useMemo } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { useTaskLive, type TaskTranscriptEvent } from '@/realtime/useTaskLiveStore';
-import { isBuildEvent } from '@/views/conversation/filters';
 import { LogAttachmentChip } from '@/views/conversation/TranscriptLine';
+import { pairBuildEvents, rowKey, TOOL_CALL_KINDS, TOOL_RESULT_KINDS } from './buildRows';
 
 interface Props {
   /**
@@ -41,59 +41,38 @@ interface Props {
  * conversation panes branch when <c>filter === 'build'</c> and render
  * this component inline instead of the regular transcript list.
  */
-const TOOL_CALL_KINDS = new Set(['task.tool-call', 'task.toolcall']);
-const TOOL_RESULT_KINDS = new Set(['task.tool-result', 'task.toolresult']);
 
-/** One build row: a Forge gate event, OR an agent build tool-call paired with
- *  its matching tool-result (by invocationId) so the command and its output
- *  render together. */
-interface BuildRow {
-  event: TaskTranscriptEvent;
-  result?: TaskTranscriptEvent | null;
-}
+/** Which cards show their detail body. `all` / `none` come from the
+ *  Expand all / Collapse all buttons; `default` opens failures only. A
+ *  card the operator toggles by hand keeps that choice until the next
+ *  Expand all / Collapse all. */
+type OpenMode = 'default' | 'all' | 'none';
 
-/**
- * Pair agent build tool-calls with their tool-results (matched on
- * invocationId) so the Build tab shows each command's OUTPUT inline. The
- * result is looked up from ALL tool-results in the transcript — not just
- * build-matched ones — because a `dotnet build` result whose stdout is
- * "Build succeeded" doesn't itself match the build-command regex and would
- * otherwise be dropped by isBuildEvent, leaving the command with no output.
- */
-function pairBuildEvents(transcript: TaskTranscriptEvent[]): BuildRow[] {
-  const resultByInv = new Map<string, TaskTranscriptEvent>();
-  for (const e of transcript) {
-    if (!TOOL_RESULT_KINDS.has(e.kind)) continue;
-    const inv = (e.payload as Record<string, unknown> | null)?.invocationId;
-    if (typeof inv === 'string') resultByInv.set(inv, e);
-  }
-
-  const foldedInv = new Set<string>();
-  const rows: BuildRow[] = [];
-  for (const e of transcript) {
-    if (!isBuildEvent(e)) continue;
-    if (TOOL_CALL_KINDS.has(e.kind)) {
-      const inv = (e.payload as Record<string, unknown> | null)?.invocationId;
-      const result = typeof inv === 'string' ? resultByInv.get(inv) ?? null : null;
-      if (typeof inv === 'string' && result) foldedInv.add(inv);
-      rows.push({ event: e, result });
-    } else if (TOOL_RESULT_KINDS.has(e.kind)) {
-      const inv = (e.payload as Record<string, unknown> | null)?.invocationId;
-      // Skip a result already folded into its call card above.
-      if (typeof inv === 'string' && foldedInv.has(inv)) continue;
-      rows.push({ event: e });
-    } else {
-      rows.push({ event: e }); // Forge gate event
-    }
-  }
-  return rows;
-}
+const toolbarBtn: React.CSSProperties = {
+  font: 'inherit',
+  fontSize: 11,
+  color: 'var(--sc-text, currentColor)',
+  background: 'transparent',
+  border: '1px solid var(--sc-hairline, rgba(255, 255, 255, 0.16))',
+  borderRadius: 3,
+  padding: '2px 8px',
+  cursor: 'pointer',
+};
 
 export function BuildPane({ workItemId }: Props) {
   const live = useTaskLive(workItemId);
   const transcript = live?.transcript ?? [];
 
   const rows = useMemo(() => pairBuildEvents(transcript), [transcript]);
+  const [openMode, setOpenMode] = useState<OpenMode>('default');
+  const [openOverrides, setOpenOverrides] = useState<Record<string, boolean>>({});
+  const setAll = useCallback((mode: OpenMode) => {
+    setOpenMode(mode);
+    setOpenOverrides({});
+  }, []);
+  const setOne = useCallback((key: string, open: boolean) => {
+    setOpenOverrides((prev) => (prev[key] === open ? prev : { ...prev, [key]: open }));
+  }, []);
 
   if (!workItemId) {
     return (
@@ -122,13 +101,35 @@ export function BuildPane({ workItemId }: Props) {
 
   return (
     <div className="build-pane" style={{ padding: 6, overflow: 'auto' }}>
-      {rows.map((row) => (
-        <BuildEventCard
-          key={`${row.event.id}-${row.event.kind}`}
-          event={row.event}
-          result={row.result ?? null}
-        />
-      ))}
+      <div
+        role="toolbar"
+        aria-label="Build runs"
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 6,
+          marginBottom: 6,
+          fontFamily: 'var(--sc-font-mono, monospace)',
+          fontSize: 11,
+          color: 'var(--sc-text, currentColor)',
+        }}
+      >
+        <button type="button" style={toolbarBtn} onClick={() => setAll('all')}>Expand all</button>
+        <button type="button" style={toolbarBtn} onClick={() => setAll('none')}>Collapse all</button>
+        <span style={{ marginLeft: 'auto' }}>{rows.length} run{rows.length === 1 ? '' : 's'} · newest first</span>
+      </div>
+      {rows.map((row) => {
+        const key = rowKey(row);
+        return (
+          <BuildEventCard
+            key={key}
+            event={row.event}
+            result={row.result ?? null}
+            openOverride={openOverrides[key] ?? (openMode === 'all' ? true : openMode === 'none' ? false : null)}
+            onOpenChange={(open) => setOne(key, open)}
+          />
+        );
+      })}
     </div>
   );
 }
@@ -138,6 +139,10 @@ interface EventCardProps {
   /** For an agent build tool-call, the matching tool-result (by invocationId).
    *  Supplies the exit code + output the call event itself doesn't carry. */
   result?: TaskTranscriptEvent | null;
+  /** Whether the detail body is open; null keeps the default (failures open). */
+  openOverride?: boolean | null;
+  /** Called when the operator opens or closes this card's detail body. */
+  onOpenChange?: (open: boolean) => void;
 }
 
 /**
@@ -161,7 +166,7 @@ interface EventCardProps {
  *   - <c>build-failed.detected</c>                            → amber
  *     (per-iter warning, hasn't aborted yet)
  */
-function BuildEventCard({ event, result = null }: EventCardProps) {
+function BuildEventCard({ event, result = null, openOverride = null, onOpenChange }: EventCardProps) {
   const p = (event.payload as Record<string, unknown> | null) ?? {};
   const rp = (result?.payload as Record<string, unknown> | null) ?? null;
   const isAgentCall = TOOL_CALL_KINDS.has(event.kind);
@@ -314,7 +319,14 @@ function BuildEventCard({ event, result = null }: EventCardProps) {
       )}
 
       {detailBody && (
-        <details style={{ marginTop: 2 }} open={classification.tone === 'red'}>
+        <details
+          style={{ marginTop: 2 }}
+          open={openOverride ?? classification.tone === 'red'}
+          onToggle={(e) => {
+            const open = e.currentTarget.open;
+            if (open !== (openOverride ?? classification.tone === 'red')) onOpenChange?.(open);
+          }}
+        >
           <summary
             style={{
               cursor: 'pointer',
