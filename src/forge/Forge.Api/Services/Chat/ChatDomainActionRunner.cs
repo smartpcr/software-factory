@@ -61,7 +61,13 @@ public sealed class ChatDomainActionRunner(ProductDbContext db, ControlDbContext
             var revision = await ChatDomainRevision.ReadAsync(db, target, ct);
             var expected = ChatActionIntent.ExpectedRevision ?? revision;
             var key = ChatEventCatalog.Hash(JsonSerializer.Serialize(new { action, targetId, expected }));
-            var previous = await db.ChatActionReceipts.AsNoTracking().SingleOrDefaultAsync(r => r.ProductId == productId && r.ActionKey == key, ct);
+            var previous = await db.ChatActionReceipts.SingleOrDefaultAsync(r => r.ProductId == productId && r.ActionKey == key, ct);
+            // A refused action changed nothing, so the target keeps its revision; once the operator fixes the cause the
+            // same action must run, not be answered "already-resolved" (harness:IMPLEMENT-E2E-USING 2.1, 2026-12-08).
+            if (previous is { State: "completed", Result: "rejected" })
+            {
+                db.ChatActionReceipts.Remove(previous); await budget.SaveAsync(db, ct); previous = null;
+            }
             if (previous is not null) return repeat(previous.State == "completed" ? "already-resolved" : "operation-needs-repair");
             if (revision != expected) return repeat("stale-revision");
             if (await db.ChatActionReceipts.AnyAsync(r => r.ProductId == productId && r.TargetId == targetId && (r.State == "executing" || r.State == "uncertain"), ct))

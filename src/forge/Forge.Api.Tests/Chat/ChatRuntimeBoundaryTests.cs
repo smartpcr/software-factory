@@ -179,4 +179,26 @@ public sealed class ChatRuntimeBoundaryTests
             () => { effects++; return Task.FromResult(1); }, _ => -1, value => value == 1, default));
         Assert.Equal(-1, repeated); Assert.Equal(1, effects);
     }
+
+    /// <summary>
+    /// A refused action changed nothing, so the target's revision is the same when the
+    /// operator tries again after fixing the cause; the repeat must run, not be answered
+    /// "already-resolved". An accepted action still is not repeated. Regression for
+    /// harness:IMPLEMENT-E2E-USING 2.1 (2026-12-08): a Retry refused for having no
+    /// deliverable blocked every later Retry of the stage.
+    /// </summary>
+    [Fact]
+    public async Task A_rejected_action_can_be_tried_again_but_an_accepted_one_is_not_repeated()
+    {
+        await using var f = new ChatRuntimeTestFactory(); await f.SetupAsync();
+        using var actor = ForgeActorScope.Push(await f.ProviderActorAsync("123", "owner-p"), "p");
+        using var product = ProductDbContextFactory.PushAsyncLocalSlug("p"); var runs = 0;
+        Task<int> Run(int outcome) => f.ReadAsync(sp => sp.GetRequiredService<ChatDomainActionRunner>().RunAsync("spawn.pause", new(SpawnId: "shared"),
+            () => { runs++; return Task.FromResult(outcome); }, _ => -1, value => value == 1, default));
+
+        Assert.Equal(0, await Run(0));
+        Assert.Equal(1, await Run(1));
+        Assert.Equal(-1, await Run(1));
+        Assert.Equal(2, runs);
+    }
 }
