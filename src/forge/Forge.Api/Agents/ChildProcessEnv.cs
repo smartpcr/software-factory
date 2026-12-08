@@ -163,13 +163,62 @@ public static class ChildProcessEnv
     /// session order); REG_EXPAND_SZ values are expanded. Best-effort: a
     /// registry read failure leaves the existing (baseline-captured) value
     /// in place rather than throwing.</para>
+    ///
+    /// <para><c>Path</c> keeps the directories the child already had (the
+    /// launching shell's PATH) after the registry ones; see
+    /// <see cref="MergePath"/>. A shell can add tools that the registry never
+    /// lists. cmder, for example, puts its bundled git on the session PATH
+    /// only. Replacing <c>Path</c> outright hid that git from every gate, so
+    /// harness:DSH-M5 stage 1.1 failed 13 git-dependent tests on every run and
+    /// stalled three times (2026-12-07), while the same tests passed in the
+    /// operator's shell. <c>PSModulePath</c> is still replaced, so a stale
+    /// module path cannot make a build load the wrong PowerShell modules.</para>
     /// </summary>
     public static void OverlayLiveRegistryPath(ProcessStartInfo psi)
     {
         var path = ReadRegistryComposed("Path");
-        if (!string.IsNullOrEmpty(path)) psi.Environment["Path"] = path;
+        if (!string.IsNullOrEmpty(path))
+        {
+            var existing = psi.Environment.TryGetValue("Path", out var p) ? p : null;
+            psi.Environment["Path"] = MergePath(path, existing);
+        }
+
         var psModulePath = ReadRegistryComposed("PSModulePath");
         if (!string.IsNullOrEmpty(psModulePath)) psi.Environment["PSModulePath"] = psModulePath;
+    }
+
+    /// <summary>
+    /// Returns <paramref name="registryPath"/> followed by each directory of
+    /// <paramref name="existingPath"/> that it does not already contain. The
+    /// registry directories come first, so a tool installed after Forge.Api
+    /// started still wins. Directories that only the launching shell added
+    /// (such as cmder's git) stay resolvable after them. Directories compare
+    /// without case and without a trailing slash. Filesystem-free so it can be
+    /// unit tested.
+    /// </summary>
+    public static string MergePath(string registryPath, string? existingPath)
+    {
+        static string Key(string dir) => dir.Trim().TrimEnd('\\', '/');
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var dir in registryPath.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            seen.Add(Key(dir));
+        }
+
+        var extra = new List<string>();
+        foreach (var dir in (existingPath ?? string.Empty).Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var key = Key(dir);
+            if (key.Length > 0 && seen.Add(key))
+            {
+                extra.Add(dir.Trim());
+            }
+        }
+
+        return extra.Count == 0
+            ? registryPath
+            : registryPath.TrimEnd(';') + ";" + string.Join(";", extra);
     }
 
     private static string? ReadRegistryComposed(string name)

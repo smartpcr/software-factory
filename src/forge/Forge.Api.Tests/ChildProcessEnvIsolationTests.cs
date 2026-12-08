@@ -122,7 +122,7 @@ public class ChildProcessEnvIsolationTests
     /// each child launch — the same way a NEW interactive shell would.
     /// </summary>
     [Fact]
-    public void OverlayLiveRegistryPath_replaces_stale_psi_path_with_live_machine_plus_user()
+    public void OverlayLiveRegistryPath_puts_live_machine_plus_user_ahead_of_baseline_path()
     {
         var machine = Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.Machine);
         if (string.IsNullOrEmpty(machine))
@@ -142,16 +142,51 @@ public class ChildProcessEnvIsolationTests
         Assert.True(psi.Environment.TryGetValue("Path", out var path));
         Assert.False(string.IsNullOrEmpty(path));
 
-        // The stale baseline value must have been replaced (not appended to).
-        Assert.DoesNotContain(@"C:\stale\baseline\path", path!, StringComparison.OrdinalIgnoreCase);
-
-        // The first segment of the live Machine PATH (after %SystemRoot%
-        // expansion) must be present — proves we sourced from the live
-        // registry, not the captured baseline.
+        // The live Machine PATH leads (after %SystemRoot% expansion) — proves
+        // we sourced from the live registry, not the captured baseline.
         var firstMachineSegment = Environment.ExpandEnvironmentVariables(machine)
             .Split(';', StringSplitOptions.RemoveEmptyEntries)
             .First();
-        Assert.Contains(firstMachineSegment, path!, StringComparison.OrdinalIgnoreCase);
+        Assert.StartsWith(firstMachineSegment, path!, StringComparison.OrdinalIgnoreCase);
+
+        // The baseline-only directory is kept, after the registry ones.
+        Assert.EndsWith(@";C:\stale\baseline\path", path!, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Regression for harness:DSH-M5 stage 1.1 (2026-12-07): git came only
+    /// from cmder's session PATH, the gate replaced PATH with the registry
+    /// value, and 13 git-dependent tests failed on every gate run until the
+    /// workstream stalled. Directories only the launching shell had must
+    /// survive the overlay.
+    /// </summary>
+    [Fact]
+    public void MergePath_keeps_session_only_directories_after_registry_ones()
+    {
+        var merged = ChildProcessEnv.MergePath(
+            @"C:\WINDOWS\system32;C:\Program Files\Go\bin",
+            @"C:\cmder\vendor\git-for-windows\cmd;C:\WINDOWS\system32");
+
+        Assert.Equal(
+            @"C:\WINDOWS\system32;C:\Program Files\Go\bin;C:\cmder\vendor\git-for-windows\cmd",
+            merged);
+    }
+
+    [Fact]
+    public void MergePath_dedups_without_case_or_trailing_slash_and_skips_empty_entries()
+    {
+        var merged = ChildProcessEnv.MergePath(
+            @"C:\Tools\bin\;C:\Other;",
+            @"c:\tools\BIN;;  ;C:\Other\;C:\New\ ");
+
+        Assert.Equal(@"C:\Tools\bin\;C:\Other;C:\New\", merged);
+    }
+
+    [Fact]
+    public void MergePath_returns_registry_path_unchanged_when_nothing_is_extra()
+    {
+        Assert.Equal(@"C:\A;C:\B", ChildProcessEnv.MergePath(@"C:\A;C:\B", null));
+        Assert.Equal(@"C:\A;C:\B", ChildProcessEnv.MergePath(@"C:\A;C:\B", @"C:\b"));
     }
 
     [Fact]
