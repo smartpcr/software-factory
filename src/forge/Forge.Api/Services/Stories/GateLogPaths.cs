@@ -337,7 +337,9 @@ public static class GateLogPaths
     /// except <see cref="TestName"/> are best-effort: malformed XML or
     /// non-standard loggers may leave them empty. <see cref="IsTest"/> is false
     /// for a row that names no test: a Go package that failed to build or set
-    /// up, or a panic that aborted a package's run.
+    /// up, or a panic that aborted a package's run. <see cref="Source"/> says
+    /// where the test lives when the output names it: the Go package's import
+    /// path, or the test assembly's path from the TRX.
     /// </summary>
     public sealed record TrxFailure(
         string TestName,
@@ -345,7 +347,8 @@ public static class GateLogPaths
         double DurationSec,
         string? Message,
         string? StackTrace,
-        bool IsTest = true);
+        bool IsTest = true,
+        string? Source = null);
 
     /// <summary>
     /// Parse failed <c>UnitTestResult</c> nodes from a VSTest-schema TRX file.
@@ -374,8 +377,19 @@ public static class GateLogPaths
                 var outcome = e.Attribute("outcome")?.Value;
                 return string.Equals(outcome, "Failed", StringComparison.OrdinalIgnoreCase);
             });
+
+        // UnitTest/@storage is the test assembly a result's testId belongs to.
+        var storageById = doc.Descendants()
+            .Where(e => string.Equals(e.Name.LocalName, "UnitTest", StringComparison.Ordinal))
+            .Select(e => (Id: e.Attribute("id")?.Value, Storage: e.Attribute("storage")?.Value))
+            .Where(x => !string.IsNullOrEmpty(x.Id) && !string.IsNullOrEmpty(x.Storage))
+            .GroupBy(x => x.Id!, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First().Storage!, StringComparer.OrdinalIgnoreCase);
+
         foreach (var r in failedResults)
         {
+            var testId = r.Attribute("testId")?.Value;
+            var storage = testId is not null && storageById.TryGetValue(testId, out var s) ? s : null;
             var testName = r.Attribute("testName")?.Value ?? r.Attribute("testId")?.Value ?? "(unnamed test)";
             var outcome = r.Attribute("outcome")?.Value ?? "Failed";
             var durationStr = r.Attribute("duration")?.Value;
@@ -384,7 +398,7 @@ public static class GateLogPaths
             var errorInfo = output?.Elements().FirstOrDefault(c => string.Equals(c.Name.LocalName, "ErrorInfo", StringComparison.Ordinal));
             var message = errorInfo?.Elements().FirstOrDefault(c => string.Equals(c.Name.LocalName, "Message", StringComparison.Ordinal))?.Value;
             var stack = errorInfo?.Elements().FirstOrDefault(c => string.Equals(c.Name.LocalName, "StackTrace", StringComparison.Ordinal))?.Value;
-            results.Add(new TrxFailure(testName, outcome, durationSec, message, stack));
+            results.Add(new TrxFailure(testName, outcome, durationSec, message, stack, Source: storage));
         }
         return results;
     }
@@ -471,8 +485,20 @@ public static class GateLogPaths
         if (string.IsNullOrWhiteSpace(text)) return results;
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var lines = text.Replace("\r\n", "\n").Split('\n');
+        // Tests whose package summary line has not come yet: go test prints a
+        // package's `--- FAIL` lines, then `FAIL\t<import path>\t<dur>`.
+        var awaitingPackage = new List<int>();
         for (var i = 0; i < lines.Length && results.Count < 50; i++)
         {
+            var packageDone = GoPackageSummaryLine.Match(lines[i]);
+            if (packageDone.Success)
+            {
+                var pkg = packageDone.Groups[1].Value;
+                foreach (var idx in awaitingPackage) results[idx] = results[idx] with { Source = pkg };
+                awaitingPackage.Clear();
+                continue;
+            }
+
             // `--- FAIL: TestName (0.12s)` — the per-test failure header
             // (optionally indented for subtests like `--- FAIL: TestX/case`).
             var fail = GoTestFailedLine.Match(lines[i]);
@@ -488,6 +514,7 @@ public static class GateLogPaths
                     if (GoTestFailedLine.IsMatch(lines[j])) break;
                     if (GoSourceLocationLine.IsMatch(lines[j])) { message = lines[j].Trim(); break; }
                 }
+                awaitingPackage.Add(results.Count);
                 results.Add(new TrxFailure(name, "Failed", ParseGoDuration(fail.Groups[2].Value), message, null));
                 continue;
             }
@@ -523,6 +550,12 @@ public static class GateLogPaths
     // test name (incl. `Parent/Sub` subtest paths), group 2 the duration body.
     private static readonly Regex GoTestFailedLine = new(
         @"^\s*--- FAIL:\s+(\S+)\s+\(([^)]*)\)\s*$",
+        RegexOptions.Compiled);
+
+    // `FAIL\tgithub.com/x/y\t1.23s` — the summary of a package whose tests ran
+    // and failed. Group 1 is the import path.
+    private static readonly Regex GoPackageSummaryLine = new(
+        @"^FAIL\s+(\S+)\s+\d+(?:\.\d+)?s\s*$",
         RegexOptions.Compiled);
 
     // `FAIL\tgithub.com/x/y [build failed]` — package-level failure with reason.

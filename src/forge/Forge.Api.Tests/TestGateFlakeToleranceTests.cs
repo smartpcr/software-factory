@@ -8,6 +8,7 @@ namespace Forge.Api.Tests;
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using Forge.Api.Services.Stories;
 using Xunit;
@@ -128,6 +129,111 @@ public sealed class TestGateFlakeToleranceTests
     public void IsAbortedRunLine_spots_runs_that_stopped_early(string line, bool expected)
     {
         Assert.Equal(expected, StoryBuildRunner.IsAbortedRunLine(line));
+    }
+
+    [Fact]
+    public void Go_failures_carry_their_package_import_path()
+    {
+        var failures = GateLogPaths.ParseGoTestFailuresFromText(Attempt1Output);
+
+        Assert.Equal(
+            "github.com/smartpcr/agent-plugin/src/harness/internal/world/fs/local",
+            failures.Single(f => f.TestName == "TestFenceHoldsThroughASwappedLink").Source);
+        Assert.Equal(
+            "github.com/smartpcr/agent-plugin/src/harness/internal/ui/preview",
+            failures.Single(f => f.TestName == "TestSwitchingPreviewsFollowsOnlyTheShownFile").Source);
+    }
+
+    [Fact]
+    public void FailedTestDirs_places_go_packages_under_the_module_folder()
+    {
+        var module = Directory.CreateTempSubdirectory("forge-gomod-");
+        try
+        {
+            File.WriteAllText(Path.Combine(module.FullName, "go.mod"),
+                "// harness\nmodule github.com/smartpcr/agent-plugin/src/harness\n\ngo 1.24\n");
+            var failures = GateLogPaths.ParseGoTestFailuresFromText(Attempt2Output + Attempt1Output);
+
+            Assert.Equal(
+                new[] { "internal/ui/preview", "internal/util/fsx", "internal/world/fs/local", "internal/world/ssh" },
+                StoryBuildRunner.FailedTestDirs(failures, module.FullName, isGo: true));
+        }
+        finally
+        {
+            module.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void FailedTestDirs_is_null_when_a_go_package_is_outside_the_module_or_unknown()
+    {
+        var module = Directory.CreateTempSubdirectory("forge-gomod-");
+        try
+        {
+            File.WriteAllText(Path.Combine(module.FullName, "go.mod"), "module example.com/other\n");
+            var failures = GateLogPaths.ParseGoTestFailuresFromText(Attempt2Output);
+
+            Assert.Null(StoryBuildRunner.FailedTestDirs(failures, module.FullName, isGo: true));
+            Assert.Null(StoryBuildRunner.FailedTestDirs(
+                new[] { new GateLogPaths.TrxFailure("TestA", "Failed", 0d, null, null) }, module.FullName, isGo: true));
+        }
+        finally
+        {
+            module.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void FailedTestDirs_uses_the_test_project_folder_of_a_trx_assembly()
+    {
+        var workspace = Path.Combine(Path.GetTempPath(), "forge-ws");
+        var failures = new[]
+        {
+            new GateLogPaths.TrxFailure("Foo.Tests.A", "Failed", 0d, null, null,
+                Source: Path.Combine(workspace, "src", "Foo.Tests", "bin", "Debug", "net8.0", "Foo.Tests.dll")),
+        };
+
+        Assert.Equal(new[] { "src/Foo.Tests" }, StoryBuildRunner.FailedTestDirs(failures, workspace, isGo: false));
+    }
+
+    /// <summary>
+    /// The 2026-12-08 08:13 pre-merge run of PR #625: every failing package is
+    /// in src/harness, and after the revert the PR changes nothing there.
+    /// </summary>
+    [Fact]
+    public void Failures_only_in_packages_the_branch_does_not_change_are_outside_it()
+    {
+        var failedDirs = new[]
+        {
+            "src/harness/internal/session/store/sqlite",
+            "src/harness/internal/ui/preview",
+            "src/harness/internal/world/shellexec/tools",
+        };
+        var changed = new[]
+        {
+            "tools/harness-gate/m5entry.go",
+            "tools/harness-gate/m5stage_test.go",
+            "docs/harness/m5.md",
+        };
+
+        Assert.True(CrewStoryArtifactStrategy.FailuresOutsideChange(failedDirs, changed));
+    }
+
+    [Fact]
+    public void A_failure_in_a_package_the_branch_changes_is_not_outside_it()
+    {
+        var failedDirs = new[] { "tools/harness-gate", "src/harness/internal/ui/preview" };
+        var changed = new[] { "tools/harness-gate/m5entry.go" };
+
+        Assert.False(CrewStoryArtifactStrategy.FailuresOutsideChange(failedDirs, changed));
+    }
+
+    [Fact]
+    public void Unknown_or_root_locations_and_an_empty_diff_are_never_outside()
+    {
+        Assert.False(CrewStoryArtifactStrategy.FailuresOutsideChange(null, new[] { "a/b.go" }));
+        Assert.False(CrewStoryArtifactStrategy.FailuresOutsideChange(new[] { string.Empty }, new[] { "a/b.go" }));
+        Assert.False(CrewStoryArtifactStrategy.FailuresOutsideChange(new[] { "x/y" }, Array.Empty<string>()));
     }
 
     private static IReadOnlyList<string>? Names(string goOutput) =>

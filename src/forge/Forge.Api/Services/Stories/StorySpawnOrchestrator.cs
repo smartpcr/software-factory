@@ -5211,7 +5211,30 @@ public sealed class StorySpawnOrchestrator
             command = result.Command,
             failures,
             max = MaxPreMergeGateFailures,
+            outsideChange = result.FailuresOutsideChange,
+            failedTestDirs = result.FailedTestDirs,
         }, ct);
+
+        // Every failing test lives in a package or project the branch does not
+        // change. The review-fix agent would only chase it by rewriting
+        // unrelated tests or code (harness:DSH-M5 stage 1.1, 2026-12-08: it
+        // disabled budget assertions and added a retry loop to fsx.Open to
+        // quiet load-sensitive tests). The operator decides instead: a flaky
+        // or already-broken test (Retry, or fix it on main), or a real break
+        // the change caused through a dependency (send it back).
+        if (result.FailuresOutsideChange)
+        {
+            var dirs = string.Join(", ", result.FailedTestDirs ?? Array.Empty<string>());
+            w.Status = WorkstreamStatuses.Stalled;
+            w.StallReason =
+                $"The {result.Stage} gate (`{result.Command}`) failed only in tests outside this PR's changes ({dirs}), "
+                + $"so PR {prId} was not merged and the failure was not sent to the review-fix agent. "
+                + "Check whether they are flaky or already failing on the base branch, then Retry; "
+                + "if the change breaks them through a dependency, Restart the workstream.";
+            await db.SaveChangesAsync(ct);
+            await EmitChange(hub, "ws-stalled", spawn, ct);
+            return true;
+        }
 
         if (failures >= MaxPreMergeGateFailures)
         {

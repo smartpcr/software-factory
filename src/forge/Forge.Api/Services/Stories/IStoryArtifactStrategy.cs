@@ -374,6 +374,17 @@ public sealed record PreMergeGateResult(bool Passed, string? Stage = null, strin
 {
     /// <summary>Every gate passed or was skipped.</summary>
     public static readonly PreMergeGateResult Pass = new(true);
+
+    /// <summary>
+    /// True when the test gate failed only in packages or projects that hold
+    /// none of the branch's changed files. The review-fix agent did not cause
+    /// such a failure and must not rewrite unrelated code to chase it, so the
+    /// workstream stalls for the operator instead.
+    /// </summary>
+    public bool FailuresOutsideChange { get; init; }
+
+    /// <summary>The folders of the failing tests' packages or projects, when known.</summary>
+    public IReadOnlyList<string>? FailedTestDirs { get; init; }
 }
 
 /// <summary>

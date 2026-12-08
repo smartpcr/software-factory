@@ -760,6 +760,7 @@ public static class StoryBuildRunner
         // catches compiler errors only, not dotnet-test failures).
         var trxRelPaths = (IReadOnlyList<string>?)null;
         IReadOnlyList<string>? failedTests = null;
+        IReadOnlyList<string>? failedTestDirs = null;
         if (collectTestFailures && proc.ExitCode != 0)
         {
             var trxFailures = new List<GateLogPaths.TrxFailure>();
@@ -837,6 +838,7 @@ public static class StoryBuildRunner
                     && errorCount == 0
                     && (goFailLines is null || goFailLines.Count < GoFailCaptureLimit)
                     && (dotnetFailLines is null || dotnetFailLines.Count < DotnetFailCaptureLimit));
+            failedTestDirs = failedTests is null ? null : FailedTestDirs(trxFailures, workspace, isGoCmd);
 
             if (trxFailures.Count > 0)
             {
@@ -868,7 +870,82 @@ public static class StoryBuildRunner
         {
             NothingToTest = goNothingToTest,
             FailedTests = failedTests,
+            FailedTestDirs = failedTestDirs,
         };
+    }
+
+    /// <summary>
+    /// The folders, relative to <paramref name="workspace"/> with forward
+    /// slashes, that hold the failing tests' packages or projects, or null
+    /// when any failure's location is unknown. A Go failure's
+    /// <see cref="GateLogPaths.TrxFailure.Source"/> is its package import path,
+    /// placed under the folder by the module path in
+    /// <paramref name="workspace"/>'s go.mod ("" is the module root). A TRX
+    /// failure's is its test assembly, whose project folder is the part of the
+    /// path before <c>bin</c>.
+    /// </summary>
+    internal static IReadOnlyList<string>? FailedTestDirs(
+        IReadOnlyList<GateLogPaths.TrxFailure> failures, string workspace, bool isGo)
+    {
+        if (failures.Count == 0) return null;
+        var goModule = isGo ? ReadGoModulePath(workspace) : null;
+        var dirs = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var f in failures)
+        {
+            if (!f.IsTest || string.IsNullOrWhiteSpace(f.Source)) return null;
+            var dir = isGo ? GoPackageDir(f.Source!, goModule) : TestProjectDir(f.Source!, workspace);
+            if (dir is null) return null;
+            dirs.Add(dir);
+        }
+
+        return dirs.ToList();
+    }
+
+    private static string? GoPackageDir(string importPath, string? modulePath)
+    {
+        if (string.IsNullOrEmpty(modulePath)) return null;
+        if (string.Equals(importPath, modulePath, StringComparison.Ordinal)) return string.Empty;
+        return importPath.StartsWith(modulePath + "/", StringComparison.Ordinal)
+            ? importPath[(modulePath.Length + 1)..]
+            : null;
+    }
+
+    private static string? TestProjectDir(string assemblyPath, string workspace)
+    {
+        var path = assemblyPath.Replace('\\', '/');
+        var bin = path.IndexOf("/bin/", StringComparison.OrdinalIgnoreCase);
+        if (bin <= 0) return null;
+        try
+        {
+            var rel = Path.GetRelativePath(workspace, path[..bin]).Replace('\\', '/');
+            if (rel == ".") return string.Empty;
+            return rel.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(rel) ? null : rel;
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The <c>module</c> path in <paramref name="dir"/>'s go.mod, or null.</summary>
+    private static string? ReadGoModulePath(string dir)
+    {
+        try
+        {
+            foreach (var line in File.ReadLines(Path.Combine(dir, "go.mod")))
+            {
+                var t = line.Trim();
+                if (!t.StartsWith("module ", StringComparison.Ordinal)) continue;
+                var module = t["module ".Length..].Trim().Trim('"');
+                var comment = module.IndexOf("//", StringComparison.Ordinal);
+                return (comment >= 0 ? module[..comment] : module).Trim();
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -1087,6 +1164,8 @@ public static class StoryBuildRunner
         // Failed tests across modules; null once any module's failure is not
         // fully explained by named tests (or a module never ran).
         List<string>? failedTests = new();
+        // Their folders, relative to the workspace (module folder + package folder).
+        List<string>? failedTestDirs = new();
 
         for (var i = 0; i < moduleRelDirs.Count; i++)
         {
@@ -1121,6 +1200,7 @@ public static class StoryBuildRunner
                 summaries.Add($"[module {rel}] skipped — workspace gate wall-clock budget ({budget.TotalMinutes:0.0}min) exhausted before this module ran.");
                 if (firstNonZeroExit == 0) firstNonZeroExit = -1;
                 failedTests = null;
+                failedTestDirs = null;
                 continue;
             }
 
@@ -1160,6 +1240,8 @@ public static class StoryBuildRunner
                 if (firstNonZeroExit == 0) firstNonZeroExit = r.ExitCode;
                 if (r.FailedTests is null || r.TimedOut) failedTests = null;
                 else failedTests?.AddRange(r.FailedTests);
+                if (r.FailedTestDirs is null) failedTestDirs = null;
+                else failedTestDirs?.AddRange(r.FailedTestDirs.Select(d => JoinRel(rel, d)));
                 var head = string.IsNullOrWhiteSpace(r.ErrorSummary) ? "(no parsed error lines)" : r.ErrorSummary;
                 summaries.Add($"[module {rel}] {head}");
             }
@@ -1184,7 +1266,18 @@ public static class StoryBuildRunner
             FailedTests = combinedSuccess || anyTimedOut || failedTests is not { Count: > 0 }
                 ? null
                 : failedTests.Distinct(StringComparer.Ordinal).ToList(),
+            FailedTestDirs = combinedSuccess || anyTimedOut || failedTests is not { Count: > 0 } || failedTestDirs is not { Count: > 0 }
+                ? null
+                : failedTestDirs.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
         };
+    }
+
+    /// <summary>Joins a module folder ("." for the root) and a folder under it.</summary>
+    private static string JoinRel(string moduleRel, string dir)
+    {
+        var mod = moduleRel.Replace('\\', '/').Trim('/');
+        if (mod is "." or "") return dir;
+        return dir.Length == 0 ? mod : mod + "/" + dir;
     }
 }
 
@@ -1228,6 +1321,14 @@ public sealed record StoryBuildResult(
     /// retry compares the two attempts' lists.
     /// </summary>
     public IReadOnlyList<string>? FailedTests { get; init; }
+
+    /// <summary>
+    /// The folders (relative to the run's workspace, forward slashes) holding
+    /// the packages or projects of <see cref="FailedTests"/>, or null when any
+    /// failing test's location is unknown. The pre-merge gate compares them
+    /// with the branch's changed files.
+    /// </summary>
+    public IReadOnlyList<string>? FailedTestDirs { get; init; }
 
     /// <summary>
     /// True when this result is a HOST process-init / crash failure (a

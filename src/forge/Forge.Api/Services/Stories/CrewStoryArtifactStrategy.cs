@@ -2005,9 +2005,19 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 // stalls across workstreams. A null result (runner threw →
                 // skipped) is not retried either. Attempt 2 writes to a FRESH log
                 // path + TRX tag so attempt 1's evidence is preserved.
+                //
+                // Exception to the half-budget ceiling: when attempt 1's failure
+                // is fully explained by named tests (FailedTests), it is retried
+                // however long it took, because only a second attempt can show
+                // whether any of those tests fails again (IsUnrepeatedTestFailure).
+                // Without it a long suite never got the flake rule: harness:DSH-M5
+                // stage 1.1's 27-minute pre-merge run failed 13 load-sensitive
+                // tests and went straight to the review-fix agent (2026-12-08).
+                // A real break still fails, after both attempts.
                 var retryBudgetCeiling = TimeSpan.FromTicks(
                     (testTimeout ?? StoryBuildRunner.DefaultTimeout).Ticks / 2);
-                if (t is { Success: false, TimedOut: false } && t.Duration < retryBudgetCeiling)
+                if (t is { Success: false, TimedOut: false }
+                    && (t.Duration < retryBudgetCeiling || t.FailedTests is { Count: > 0 }))
                 {
                     var (retryLogPath, retryLogRel) = GateLogPaths.For(workspace, "test-retry", iter);
                     var retryLogUrl = BuildLogUrl(workItemId, retryLogRel);
@@ -5806,9 +5816,54 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         await this.PersistGateOutcomeAsync(
             workstream.Id, ResolveBuildCommand(repo, workspace), ResolveTestCommand(repo, workspace), failure, ct);
 
-        return failure is null
-            ? PreMergeGateResult.Pass
-            : new PreMergeGateResult(false, failure.Stage, failure.Command, failure.Result.ErrorSummary);
+        if (failure is null) return PreMergeGateResult.Pass;
+
+        var outside = false;
+        var failedDirs = failure.Stage == "test" ? failure.Result.FailedTestDirs : null;
+        if (failedDirs is { Count: > 0 })
+        {
+            try
+            {
+                var changed = await ImpactedTestResolver.DiscoverChangedFilesAsync(workspace, baseBranch, ct);
+                outside = FailuresOutsideChange(failedDirs, changed);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                this.logger?.LogWarning(ex,
+                    "RunPreMergeGatesAsync: could not list {WsId}'s changed files; its test failures go to the review-fix loop.",
+                    workstream.Id);
+            }
+        }
+
+        return new PreMergeGateResult(false, failure.Stage, failure.Command, failure.Result.ErrorSummary)
+        {
+            FailuresOutsideChange = outside,
+            FailedTestDirs = failedDirs,
+        };
+    }
+
+    /// <summary>
+    /// True when no changed file lies in any of <paramref name="failedTestDirs"/>
+    /// (repo-relative folders of the failing tests' packages or projects; ""
+    /// is the repo root, which holds every file). False when either list is
+    /// empty, so an unknown or empty diff never hides a failure from the
+    /// review-fix loop.
+    /// </summary>
+    internal static bool FailuresOutsideChange(IReadOnlyList<string>? failedTestDirs, IReadOnlyList<string>? changedFiles)
+    {
+        if (failedTestDirs is not { Count: > 0 } || changedFiles is not { Count: > 0 }) return false;
+        foreach (var raw in failedTestDirs)
+        {
+            var dir = raw.Replace('\\', '/').Trim('/');
+            if (dir.Length == 0) return false;
+            var prefix = dir + "/";
+            foreach (var file in changedFiles)
+            {
+                if (file.Replace('\\', '/').TrimStart('/').StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>The most files one review fix may commit.</summary>
