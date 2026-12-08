@@ -228,7 +228,7 @@ public class WorkstreamsEndpointsTests : IClassFixture<ForgeWebApplicationFactor
             {
                 db.Workstreams.Add(new Forge.Api.Persistence.WorkstreamRow
                 {
-                    Id = wsId, Name = "retry-test", Branch = "ws/retry-test",
+                    Id = wsId, RepoId = Forge.Api.Persistence.ForgeSeed.DefaultRepoId, Name = "retry-test", Branch = "ws/retry-test",
                     Epic = "EPIC-RETRY", Status = "stalled",
                     StallReason = "Build gate failed at post-pass — operator triage required.",
                 });
@@ -302,7 +302,7 @@ public class WorkstreamsEndpointsTests : IClassFixture<ForgeWebApplicationFactor
             {
                 db.Workstreams.Add(new Forge.Api.Persistence.WorkstreamRow
                 {
-                    Id = wsId, Name = "retry-poisoned-provider-session",
+                    Id = wsId, RepoId = Forge.Api.Persistence.ForgeSeed.DefaultRepoId, Name = "retry-poisoned-provider-session",
                     Branch = "ws/retry-poisoned-provider-session",
                     Epic = "EPIC-RETRY", Status = "stalled",
                     StallReason = "QA E2E producer failed after gen-eval verdict stalled.",
@@ -410,7 +410,7 @@ public class WorkstreamsEndpointsTests : IClassFixture<ForgeWebApplicationFactor
             {
                 db.Workstreams.Add(new Forge.Api.Persistence.WorkstreamRow
                 {
-                    Id = wsId, Name = "retry-merged-sloppy", Branch = "ws/retry-merged-sloppy",
+                    Id = wsId, RepoId = Forge.Api.Persistence.ForgeSeed.DefaultRepoId, Name = "retry-merged-sloppy", Branch = "ws/retry-merged-sloppy",
                     Epic = "EPIC-RETRY", Status = "stalled", PrsJson = "[\"PR #retry-merged-sloppy\"]",
                 });
                 db.WorkItems.Add(new Forge.Api.Persistence.WorkItemRow
@@ -468,7 +468,7 @@ public class WorkstreamsEndpointsTests : IClassFixture<ForgeWebApplicationFactor
             {
                 db.Workstreams.Add(new Forge.Api.Persistence.WorkstreamRow
                 {
-                    Id = wsId, Name = "retry-false-complete", Branch = "ws/retry-false-complete",
+                    Id = wsId, RepoId = Forge.Api.Persistence.ForgeSeed.DefaultRepoId, Name = "retry-false-complete", Branch = "ws/retry-false-complete",
                     Epic = "EPIC-RETRY", Status = "complete", PrsJson = "[]",
                 });
                 db.WorkItems.Add(new Forge.Api.Persistence.WorkItemRow
@@ -526,7 +526,7 @@ public class WorkstreamsEndpointsTests : IClassFixture<ForgeWebApplicationFactor
             {
                 db.Workstreams.Add(new Forge.Api.Persistence.WorkstreamRow
                 {
-                    Id = wsId, Name = "retry-merged-pass", Branch = "ws/retry-merged-pass",
+                    Id = wsId, RepoId = Forge.Api.Persistence.ForgeSeed.DefaultRepoId, Name = "retry-merged-pass", Branch = "ws/retry-merged-pass",
                     Epic = "EPIC-RETRY", Status = "stalled", PrsJson = "[\"PR #retry-merged-pass\"]",
                 });
                 db.WorkItems.Add(new Forge.Api.Persistence.WorkItemRow
@@ -572,7 +572,7 @@ public class WorkstreamsEndpointsTests : IClassFixture<ForgeWebApplicationFactor
         Assert.DoesNotContain("OPERATOR RECOVERY", deliverable.Notes);
     }
 
-    /// <summary>Retry against workstream with no deliverables → 400.</summary>
+    /// <summary>Retry against a workstream that has not stalled and has no deliverables → 400.</summary>
     [Fact]
     public async Task RetryWorkstream_NoDeliverables_Returns400()
     {
@@ -584,8 +584,8 @@ public class WorkstreamsEndpointsTests : IClassFixture<ForgeWebApplicationFactor
             {
                 db.Workstreams.Add(new Forge.Api.Persistence.WorkstreamRow
                 {
-                    Id = wsId, Name = "empty", Branch = "ws/empty",
-                    Epic = "EPIC-RETRY", Status = "stalled",
+                    Id = wsId, RepoId = Forge.Api.Persistence.ForgeSeed.DefaultRepoId, Name = "empty", Branch = "ws/empty",
+                    Epic = "EPIC-RETRY", Status = "planning",
                 });
                 await db.SaveChangesAsync();
             }
@@ -595,6 +595,48 @@ public class WorkstreamsEndpointsTests : IClassFixture<ForgeWebApplicationFactor
         client.DefaultRequestHeaders.Add("X-Forge-User", "test@forge.local");
         var resp = await client.PostAsync($"/api/workstreams/{wsId}/retry", content: null);
         Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+    }
+
+    /// <summary>
+    /// A stage that stalled before its first iteration was scored (its gate timed out
+    /// on iteration 1) has no deliverable. Retry resumes it on its existing branch
+    /// instead of sending the operator to Restart, which would discard that work.
+    /// Regression for harness:IMPLEMENT-E2E-USING stage 2.1 (2026-12-08).
+    /// </summary>
+    [Fact]
+    public async Task RetryWorkstream_StalledBeforeFirstScore_Activates()
+    {
+        const string wsId = "ws-retry-stalled-unscored";
+        using (var scope = this.factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<Forge.Api.Persistence.ProductDbContext>();
+            if (!await db.Workstreams.AnyAsync(w => w.Id == wsId))
+            {
+                db.Workstreams.Add(new Forge.Api.Persistence.WorkstreamRow
+                {
+                    Id = wsId, RepoId = Forge.Api.Persistence.ForgeSeed.DefaultRepoId, Name = "unscored", Branch = "ws/unscored",
+                    Epic = "EPIC-RETRY", Status = "stalled",
+                    StallReason = "Gate (test) rejected pass after recovery attempts exhausted (through iter 1, exit -1).",
+                });
+                await db.SaveChangesAsync();
+            }
+        }
+
+        using var client = this.factory.CreateClient();
+        client.DefaultRequestHeaders.Add("X-Forge-User", "test@forge.local");
+        var resp = await client.PostAsync($"/api/workstreams/{wsId}/retry", content: null);
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+
+        var body = JsonDocument.Parse(await resp.Content.ReadAsStringAsync()).RootElement;
+        Assert.Equal("active", body.GetProperty("status").GetString());
+        Assert.Equal(JsonValueKind.Null, body.GetProperty("priorIter").ValueKind);
+
+        using var verifyScope = this.factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<Forge.Api.Persistence.ProductDbContext>();
+        var ws = await verifyDb.Workstreams.AsNoTracking().FirstAsync(w => w.Id == wsId);
+        Assert.Equal("active", ws.Status);
+        Assert.Null(ws.StallReason);
+        Assert.Equal("ws/unscored", ws.Branch);
     }
 
     /// <summary>Retry against terminal status → 409.</summary>
@@ -609,7 +651,7 @@ public class WorkstreamsEndpointsTests : IClassFixture<ForgeWebApplicationFactor
             {
                 db.Workstreams.Add(new Forge.Api.Persistence.WorkstreamRow
                 {
-                    Id = wsId, Name = "terminal", Branch = "ws/terminal",
+                    Id = wsId, RepoId = Forge.Api.Persistence.ForgeSeed.DefaultRepoId, Name = "terminal", Branch = "ws/terminal",
                     Epic = "EPIC-RETRY", Status = "complete",
                 });
                 await db.SaveChangesAsync();
@@ -634,7 +676,7 @@ public class WorkstreamsEndpointsTests : IClassFixture<ForgeWebApplicationFactor
             {
                 db.Workstreams.Add(new Forge.Api.Persistence.WorkstreamRow
                 {
-                    Id = wsId, Name = "idempotent", Branch = "ws/idempotent",
+                    Id = wsId, RepoId = Forge.Api.Persistence.ForgeSeed.DefaultRepoId, Name = "idempotent", Branch = "ws/idempotent",
                     Epic = "EPIC-RETRY", Status = "stalled",
                 });
                 db.WorkItems.Add(new Forge.Api.Persistence.WorkItemRow

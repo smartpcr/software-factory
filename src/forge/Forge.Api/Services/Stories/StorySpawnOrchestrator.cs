@@ -1840,12 +1840,34 @@ public sealed class StorySpawnOrchestrator
             }
         }
 
+        // The reconciler writes through its own context. Rows this context already
+        // holds (FinishAsync loaded the story's workstreams) keep their pre-revision
+        // DepsJson for the rest of the tick, because a tracking query does not
+        // overwrite a tracked row, so the implement drive below would start a stage
+        // the revision just made wait for a new one (harness:IMPLEMENT-E2E-USING 1.7,
+        // 2026-12-08 22:07:38: claimed 15 s before its edge to "H0 Gate Recovery — E2E").
+        await ReloadTrackedWorkstreamsAsync(db, ct);
+
         this.logger?.LogInformation(
             "Spawn {SpawnId} ({StoryId}): revised implementation-plan.md merged ({PrId}); resumed {Resumed}, notified {Notified}.",
             spawn.Id, spawn.StoryId, entry.PrId, string.Join(", ", finish.Resumed), string.Join(", ", finish.Notified));
         var done = await db.StorySpawns.AsNoTracking().FirstAsync(s => s.Id == spawn.Id, ct);
         await EmitChange(hub, "plan-revised", done, ct);
         return true;
+    }
+
+    /// <summary>
+    /// Re-reads every workstream <paramref name="db"/> tracks, so a change another
+    /// context saved (the plan reconciler's DepsJson, names, statuses) is what later
+    /// drives in this tick see. Call only with no unsaved workstream changes; a
+    /// reload discards them.
+    /// </summary>
+    internal static async Task ReloadTrackedWorkstreamsAsync(ProductDbContext db, CancellationToken ct)
+    {
+        foreach (var tracked in db.ChangeTracker.Entries<WorkstreamRow>().ToList())
+        {
+            await tracked.ReloadAsync(ct);
+        }
     }
 
     /// <summary>

@@ -343,7 +343,12 @@ public sealed partial class OperatorActionService : IOperatorActionService
                 "Use the Cancel/Restart actions instead, or open a new workstream.");
         }
 
-        if (lastDel is null)
+        // A stage stalled before its first iteration was scored (its gate timed out
+        // or failed before the evaluator ran) has no deliverable but does have its
+        // branch and worktree. Retry resumes it on that work; Restart would throw it
+        // away. (harness:IMPLEMENT-E2E-USING 2.1, 2026-12-08: the test gate hit the
+        // 8-minute default on iteration 1, and only Restart was offered.)
+        if (lastDel is null && !string.Equals(ws.Status, WorkstreamStatuses.Stalled, StringComparison.Ordinal))
         {
             return OperatorActionOutcome.Problem(
                 400, "retry.no-deliverables",
@@ -399,7 +404,7 @@ public sealed partial class OperatorActionService : IOperatorActionService
                 workstreamId = id,
                 status = ws.Status,
                 kind = "retry-promoted-complete",
-                priorVerdict = lastDel.Verdict,
+                priorVerdict = lastDel?.Verdict,
                 prMerged = true,
                 passClass = latestPassClass.ToString(),
             }, ct);
@@ -407,11 +412,11 @@ public sealed partial class OperatorActionService : IOperatorActionService
             return OperatorActionOutcome.Success(new
             {
                 workstreamId = id,
-                priorVerdict = lastDel.Verdict,
-                newVerdict = lastDel.Verdict,
+                priorVerdict = lastDel?.Verdict,
+                newVerdict = lastDel?.Verdict,
                 demoted = false,
-                priorIter = lastDel.Iter,
-                priorScore = lastDel.Score,
+                priorIter = lastDel?.Iter,
+                priorScore = lastDel?.Score,
                 status = ws.Status,
             });
         }
@@ -469,18 +474,18 @@ public sealed partial class OperatorActionService : IOperatorActionService
             status = ws.Status,
             kind = "retry",
             priorVerdict,
-            newVerdict = lastDel.Verdict,
-            iter = lastDel.Iter,
+            newVerdict = lastDel?.Verdict,
+            iter = lastDel?.Iter,
         }, ct);
 
         return OperatorActionOutcome.Success(new
         {
             workstreamId = id,
             priorVerdict,
-            newVerdict = lastDel.Verdict,
+            newVerdict = lastDel?.Verdict,
             demoted,
-            priorIter = lastDel.Iter,
-            priorScore = lastDel.Score,
+            priorIter = lastDel?.Iter,
+            priorScore = lastDel?.Score,
             memoryRowsCleaned = memoryDeleted,
             parksReleased = parks.Select(p => p.ExternalId).Distinct().ToList(),
             status = ws.Status,
