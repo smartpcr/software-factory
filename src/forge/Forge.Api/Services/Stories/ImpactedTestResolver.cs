@@ -511,8 +511,10 @@ public static class ImpactedTestResolver
         // iteration with no own commits yet — and falling back would re-inflate
         // exactly the case this fixes. A worktree cut from base always shares
         // history, so the merge-base resolves.)
-        var diffOut = await RunGitCaptureAsync(
-            workspace, ct, "diff", "--name-only", "-z", $"{baseRef}...HEAD");
+        var mergeBase = await ResolveNewestMergeBaseAsync(workspace, baseRef, ct);
+        var diffOut = mergeBase is null
+            ? await RunGitCaptureAsync(workspace, ct, "diff", "--name-only", "-z", $"{baseRef}...HEAD")
+            : await RunGitCaptureAsync(workspace, ct, "diff", "--name-only", "-z", mergeBase, "HEAD");
         AddNonEmptyTokens(paths, diffOut, '\0');
 
         // Uncommitted unstaged + staged WIP vs. HEAD — the engineer
@@ -1264,6 +1266,50 @@ public static class ImpactedTestResolver
             if (string.IsNullOrWhiteSpace(raw)) continue;
             sink.Add(raw.Trim());
         }
+    }
+
+    /// <summary>
+    /// The merge-base of HEAD with <paramref name="baseRef"/> or with its
+    /// remote-tracking ref (<c>origin/{baseRef}</c>), whichever is newer (fewer
+    /// commits from it to HEAD), or null when neither resolves.
+    ///
+    /// <para><b>Why.</b> A worktree's local base branch can lag the remote while
+    /// the workstream branch has already merged the remote base (the pre-merge
+    /// refresh merges <c>origin/main</c>). The merge-base with the stale local
+    /// ref is then too old, and the base commits the branch merged count as
+    /// the workstream's own changes. harness:DSH-M5 stage 1.1 (2026-12-08):
+    /// local <c>main</c> was 3 commits behind <c>origin/main</c>, so the gate
+    /// saw 53 changed files instead of 43, among them main's
+    /// <c>src/harness/go.mod</c> bump, and tested the whole src/harness module
+    /// for a PR that changes nothing in it; its load-sensitive tests then
+    /// failed the PR.</para>
+    /// </summary>
+    internal static async Task<string?> ResolveNewestMergeBaseAsync(
+        string workspace, string baseRef, CancellationToken ct = default)
+    {
+        var candidates = new List<string> { baseRef };
+        if (!baseRef.StartsWith("origin/", StringComparison.Ordinal)
+            && !baseRef.StartsWith("refs/", StringComparison.Ordinal))
+        {
+            candidates.Add("origin/" + baseRef);
+        }
+
+        string? best = null;
+        var bestDistance = long.MaxValue;
+        foreach (var candidate in candidates)
+        {
+            var mergeBase = (await RunGitCaptureAsync(workspace, ct, "merge-base", "HEAD", candidate)).Trim();
+            if (mergeBase.Length == 0) continue;
+            var countText = (await RunGitCaptureAsync(workspace, ct, "rev-list", "--count", $"{mergeBase}..HEAD")).Trim();
+            if (!long.TryParse(countText, out var distance)) continue;
+            if (distance < bestDistance)
+            {
+                best = mergeBase;
+                bestDistance = distance;
+            }
+        }
+
+        return best;
     }
 
     private static async Task<string> RunGitCaptureAsync(
