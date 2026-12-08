@@ -703,9 +703,15 @@ function SpawnErrorBanner(props: {
   // "auto-recovering" banner with no retry button.
   const isPhaseAdvanceBlocked = error.startsWith('Plan docs not all passed');
 
+  // Implementation found a gap the plan does not settle (PlanGaps.RecordAsync):
+  // only that workstream waits while implementation-plan.md is revised; the
+  // others keep going. It clears itself once the revision merges. Any
+  // question goes to the operator from the plan doc.
+  const isPlanReopened = error.startsWith('Plan reopened');
+
   // Umbrella: any soft-block flips the banner from red→blue and hides
   // the (irrelevant) Retry button. Dismiss remains for operator override.
-  const isSoftBlock = isAwaitingAnswers || isPhaseAdvanceBlocked;
+  const isSoftBlock = isAwaitingAnswers || isPhaseAdvanceBlocked || isPlanReopened;
 
   async function handleRetry() {
     setBusy(true);
@@ -738,11 +744,13 @@ function SpawnErrorBanner(props: {
     ? '▌ AWAITING ANSWERS'
     : isPhaseAdvanceBlocked
       ? '▌ AUTO-RECOVERING'
-      : '▌ ORCHESTRATOR HALTED';
+      : isPlanReopened
+        ? '▌ PLAN REOPENED'
+        : '▌ ORCHESTRATOR HALTED';
 
   const dismissTitle = isAwaitingAnswers
     ? 'Dismiss this note (answers still required to resume the loop)'
-    : isPhaseAdvanceBlocked
+    : isPhaseAdvanceBlocked || isPlanReopened
       ? 'Dismiss this note (orchestrator continues auto-recovery regardless)'
       : 'Dismiss this error without retrying';
 

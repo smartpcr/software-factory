@@ -1,0 +1,442 @@
+// -----------------------------------------------------------------------
+// <copyright file="PlanGapTests.cs" company="Microsoft Corp.">
+//     Copyright (c) Microsoft Corp. All rights reserved.
+// </copyright>
+// -----------------------------------------------------------------------
+
+namespace Forge.Api.Tests;
+
+using Forge.Api.Persistence;
+using Forge.Api.Services;
+using Forge.Api.Services.Stories;
+using Forge.Api.Tests.Infrastructure;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Xunit;
+
+/// <summary>
+/// Questions belong to the plan phase. On hci:HUB-E2E and
+/// harness:IMPLEMENT-E2E-USING (2026-12-07) implementation agents asked the
+/// operator about prerequisites the plan should have settled (a lapsed lab
+/// reservation, who lands a patch in another repository, a minimum version),
+/// and "pause until ..." answers added stages to the plan mid-implementation.
+/// Now an implementation agent reports a plan gap instead: the loop stops
+/// before the evaluator, only that workstream waits, the gap becomes a
+/// steering directive on implementation-plan.md, which is revised while the
+/// other workstreams keep going, and once the revision merges the waiting
+/// workstream resumes and the other active ones are told the plan changed.
+/// </summary>
+[Collection("Phase28")]
+public sealed class PlanGapTests
+{
+    private const string Fence = "```";
+
+    [Fact]
+    public void Extractor_Reads_The_Plan_Gaps_Section_And_Habitual_Questions()
+    {
+        var text = """
+            ## Change Summary
+            - wired the probe harness
+
+            ## Plan Gaps
+            - The ro1601 reservation ended on 11/04/26; the plan names no one who renews it.
+            - Stage 4.3 needs record-store path A or B,
+              which waits on HE-0.4 and the plan does not say who runs it.
+
+            ```json open-questions
+            { "openQuestions": [ { "id": "min-version", "text": "Which BddSuite version supports --events?", "type": "open" } ] }
+            ```
+            """;
+
+        var gaps = PlanGapExtractor.Extract(text);
+
+        Assert.Equal(3, gaps.Count);
+        Assert.Equal("The ro1601 reservation ended on 11/04/26; the plan names no one who renews it.", gaps[0]);
+        Assert.Equal("Stage 4.3 needs record-store path A or B, which waits on HE-0.4 and the plan does not say who runs it.", gaps[1]);
+        Assert.Equal("Which BddSuite version supports --events?", gaps[2]);
+    }
+
+    [Theory]
+    [InlineData("## Plan Gaps\n- none\n")]
+    [InlineData("## Plan Gaps\nNo plan gaps found.\n")]
+    [InlineData("## Change Summary\n- edited the runner\n")]
+    [InlineData("")]
+    public void Extractor_Finds_No_Gap_When_None_Is_Reported(string text)
+    {
+        Assert.Empty(PlanGapExtractor.Extract(text));
+    }
+
+    [Fact]
+    public async Task A_Reported_Gap_Ends_The_Run_Before_The_Evaluator_And_Stores_No_Question()
+    {
+        var (f, db, loop) = await SetupAsync("ws-gap-stop");
+        try
+        {
+            var evaluated = 0;
+            var turns = new Queue<string>(new[] { "## Plan Gaps\n- The plan never says who renews the lab reservation.\n" });
+            var result = await loop.RunAsync(
+                Request("ws-gap-stop", turns, new Queue<int>(), () => evaluated++, gapMode: true),
+                CancellationToken.None);
+
+            Assert.Equal(DeliverableLoop.PlanGapVerdict, result.FinalVerdict);
+            Assert.Equal(new[] { "The plan never says who renews the lab reservation." }, result.PlanGaps);
+            Assert.Equal(0, evaluated);
+            var row = await db.Deliverables.AsNoTracking().SingleAsync(d => d.WorkItemId == "ws-gap-stop");
+            Assert.Equal(DeliverableLoop.PlanGapVerdict, row.Verdict);
+            Assert.Contains("who renews the lab reservation", row.Notes);
+            Assert.False(await db.DeliverableQuestions.AnyAsync(q => q.WorkItemId == "ws-gap-stop"));
+        }
+        finally { f.Dispose(); }
+    }
+
+    [Fact]
+    public void Extractor_Reads_Operator_Steps_Apart_From_Plan_Gaps()
+    {
+        var text = """
+            ## Change Summary
+            - deploy config writer done locally
+
+            ## Waiting On Operator
+            - Renew the ro1601 reservation (implementation-plan.md Stage 2.1): Test-HubLabReservation returns ok=False, reservedUntil 11/04/26.
+            """;
+
+        Assert.Equal(
+            new[] { "Renew the ro1601 reservation (implementation-plan.md Stage 2.1): Test-HubLabReservation returns ok=False, reservedUntil 11/04/26." },
+            PlanGapExtractor.ExtractOperatorWaits(text));
+        Assert.Empty(PlanGapExtractor.Extract(text));
+    }
+
+    [Fact]
+    public async Task An_Undone_Operator_Step_Stops_The_Run_Without_A_Plan_Gap_And_Retry_Resumes_It()
+    {
+        var (f, db, loop) = await SetupAsync("ws-op-wait");
+        try
+        {
+            var evaluated = 0;
+            var result = await loop.RunAsync(
+                Request("ws-op-wait", new Queue<string>(new[] { "## Waiting On Operator\n- Renew the ro1601 reservation (Stage 2.1).\n" }), new Queue<int>(), () => evaluated++, gapMode: true),
+                CancellationToken.None);
+
+            Assert.Equal(DeliverableLoop.OperatorWaitVerdict, result.FinalVerdict);
+            Assert.Equal(new[] { "Renew the ro1601 reservation (Stage 2.1)." }, result.OperatorWaits);
+            Assert.Null(result.PlanGaps);
+            Assert.Equal(0, evaluated);
+
+            var resumed = await loop.RunAsync(
+                Request("ws-op-wait", new Queue<string>(new[] { "rolled out on the renewed lab" }), new Queue<int>(new[] { 95 }), () => evaluated++, gapMode: true),
+                CancellationToken.None);
+            Assert.Equal("pass", resumed.FinalVerdict);
+            Assert.Equal(2, resumed.Iterations);
+        }
+        finally { f.Dispose(); }
+    }
+
+    [Fact]
+    public async Task A_Plan_Gap_Reported_With_An_Operator_Step_Wins_And_Carries_The_Step()
+    {
+        var (f, _, loop) = await SetupAsync("ws-op-and-gap");
+        try
+        {
+            var result = await loop.RunAsync(
+                Request(
+                    "ws-op-and-gap",
+                    new Queue<string>(new[] { "## Plan Gaps\n- Record-store path A or B is undecided.\n\n## Waiting On Operator\n- Renew ro1601.\n" }),
+                    new Queue<int>(),
+                    () => { },
+                    gapMode: true),
+                CancellationToken.None);
+
+            Assert.Equal(DeliverableLoop.PlanGapVerdict, result.FinalVerdict);
+            Assert.Equal(new[] { "Record-store path A or B is undecided.", "Operator step not done: Renew ro1601." }, result.PlanGaps);
+        }
+        finally { f.Dispose(); }
+    }
+
+    [Fact]
+    public async Task After_The_Plan_Returns_The_Work_Resumes_At_The_Next_Iteration()
+    {
+        var (f, db, loop) = await SetupAsync("ws-gap-resume");
+        try
+        {
+            var evaluated = 0;
+            await loop.RunAsync(
+                Request("ws-gap-resume", new Queue<string>(new[] { "## Plan Gaps\n- Undecided record-store path.\n" }), new Queue<int>(), () => evaluated++, gapMode: true),
+                CancellationToken.None);
+
+            var resumed = await loop.RunAsync(
+                Request("ws-gap-resume", new Queue<string>(new[] { "implemented path A as the revised plan says" }), new Queue<int>(new[] { 95 }), () => evaluated++, gapMode: true),
+                CancellationToken.None);
+
+            Assert.Equal("pass", resumed.FinalVerdict);
+            Assert.Equal(2, resumed.Iterations);
+            Assert.Equal(1, evaluated);
+        }
+        finally { f.Dispose(); }
+    }
+
+    [Fact]
+    public async Task Questions_Left_Unanswered_By_An_Earlier_Build_Do_Not_Hold_Implementation()
+    {
+        var (f, db, loop) = await SetupAsync("ws-gap-legacy-q");
+        try
+        {
+            db.DeliverableQuestions.Add(new DeliverableQuestionRow
+            {
+                ExternalId = "who-lands-the-patch",
+                WorkItemId = "ws-gap-legacy-q",
+                Iter = 1,
+                Text = "Who lands the patch in the other repository?",
+                Kind = "choice",
+                CreatedAt = DateTimeOffset.UtcNow,
+            });
+            await db.SaveChangesAsync();
+
+            var result = await loop.RunAsync(
+                Request("ws-gap-legacy-q", new Queue<string>(new[] { "done" }), new Queue<int>(new[] { 95 }), () => { }, gapMode: true),
+                CancellationToken.None);
+
+            Assert.Equal("pass", result.FinalVerdict);
+        }
+        finally { f.Dispose(); }
+    }
+
+    [Fact]
+    public async Task A_Passed_Doc_Replays_Its_Pass_Unless_Reopened_Then_Iterates_After_It()
+    {
+        var (f, db, loop) = await SetupAsync("plan-doc:spawn-x:implementation-plan.md");
+        try
+        {
+            db.Deliverables.Add(new DeliverableRow
+            {
+                WorkItemId = "plan-doc:spawn-x:implementation-plan.md",
+                CrewId = "crew-x",
+                GeneratorAgentId = "gen-1",
+                EvaluatorAgentId = "eval-1",
+                Iter = 4,
+                PairAttempt = 1,
+                Score = 93,
+                DimsJson = "{}",
+                Verdict = "pass",
+                Notes = "passed",
+                CreatedAt = DateTimeOffset.UtcNow,
+            });
+            await db.SaveChangesAsync();
+
+            var evaluated = 0;
+            var replay = await loop.RunAsync(
+                Request("plan-doc:spawn-x:implementation-plan.md", new Queue<string>(new[] { "unused" }), new Queue<int>(new[] { 95 }), () => evaluated++),
+                CancellationToken.None);
+            Assert.True(replay.ReplayedFromHistory);
+            Assert.Equal(0, evaluated);
+
+            var reopened = await loop.RunAsync(
+                Request("plan-doc:spawn-x:implementation-plan.md", new Queue<string>(new[] { "settled the gap" }), new Queue<int>(new[] { 95 }), () => evaluated++, reopen: true),
+                CancellationToken.None);
+            Assert.False(reopened.ReplayedFromHistory);
+            Assert.Equal("pass", reopened.FinalVerdict);
+            Assert.Equal(5, reopened.Iterations);
+            Assert.Equal(1, evaluated);
+        }
+        finally { f.Dispose(); }
+    }
+
+    [Fact]
+    public async Task A_Gap_Pauses_Only_Its_Workstream_And_Finishing_Resumes_It_And_Notifies_The_Others()
+    {
+        using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot + apply migrations */ }
+        using var scope = f.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        const string SpawnId = "spawn-WI-gap";
+        db.StorySpawns.Add(new StorySpawnRow
+        {
+            Id = SpawnId,
+            StoryId = "WI-gap",
+            StoryTitle = "gap",
+            Phase = StorySpawnPhases.Implement,
+            DecompositionApproved = true,
+            PlanDocPrsJson = """[{"key":"architecture","branch":null,"prId":"PR #1"},{"key":"implementation-plan","branch":null,"prId":"PR #3"}]""",
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow,
+        });
+        db.Workstreams.AddRange(
+            Ws(SpawnId, "ws-reporter", "active", "phase-a/stage-probes"),
+            Ws(SpawnId, "ws-running", "active", "phase-a/stage-runner"),
+            Ws(SpawnId, "ws-in-review", "review", "phase-a/stage-review"),
+            Ws(SpawnId, "ws-not-started", "planning", "phase-a/stage-next"),
+            Ws(SpawnId, "ws-done", "complete", "phase-a/stage-done"),
+            Ws(SpawnId, "ws-operator-paused", "paused", "phase-a/stage-held"));
+        db.TaskQueue.Add(new TaskQueueRow
+        {
+            WorkItemId = "ws-reporter",
+            TargetId = "crew-x",
+            State = TaskQueueStates.PickedUp,
+            EnqueuedAt = DateTimeOffset.UtcNow,
+            LastUpdatedAt = DateTimeOffset.UtcNow,
+        });
+        await db.SaveChangesAsync();
+
+        var result = await PlanGaps.RecordAsync(db, SpawnId, "ws-reporter", new[] { "The plan never says who renews the ro1601 reservation." }, default);
+
+        Assert.True(result.Recorded);
+        Assert.True(await PlanGaps.HasOpenAsync(db, SpawnId, default));
+        var spawn = await db.StorySpawns.AsNoTracking().FirstAsync(s => s.Id == SpawnId);
+        Assert.Equal(StorySpawnPhases.Implement, spawn.Phase);
+        Assert.StartsWith(PlanGaps.SpawnNotePrefix, spawn.LastError);
+        Assert.Null(PlanDocStateHelpers.GetEntry(spawn, "implementation-plan").PrId);
+        Assert.Equal("PR #1", PlanDocStateHelpers.GetEntry(spawn, "architecture").PrId);
+
+        var gap = await db.OperatorPrompts.AsNoTracking().SingleAsync();
+        Assert.Equal(PlanGaps.DocWorkItemId(SpawnId), gap.WorkstreamId);
+        Assert.Equal(PlanGaps.Author, gap.CreatedBy);
+        Assert.Contains("who renews the ro1601 reservation", gap.Body);
+        Assert.Contains("phase-a/stage-probes", gap.Body);
+        Assert.True(await PlanGaps.OpenSinceAsync(db, PlanGaps.DocWorkItemId(SpawnId), gap.CreatedAt.AddSeconds(-1), default));
+        Assert.False(await PlanGaps.OpenSinceAsync(db, PlanGaps.DocWorkItemId(SpawnId), gap.CreatedAt.AddSeconds(1), default));
+
+        var rows = await db.Workstreams.AsNoTracking().Where(w => w.StorySpawnId == SpawnId).ToDictionaryAsync(w => w.Id);
+        Assert.Equal("paused", rows["ws-reporter"].Status);
+        Assert.Equal("active", rows["ws-reporter"].PausedFromStatus);
+        Assert.StartsWith(PlanGaps.WaitingReasonPrefix, rows["ws-reporter"].StallReason);
+        Assert.Equal("active", rows["ws-running"].Status);
+        Assert.Equal("review", rows["ws-in-review"].Status);
+        Assert.Equal("planning", rows["ws-not-started"].Status);
+        Assert.Equal(TaskQueueStates.Cancelled, (await db.TaskQueue.AsNoTracking().SingleAsync(q => q.WorkItemId == "ws-reporter")).State);
+
+        db.ChangeTracker.Clear();
+        var finish = await PlanGaps.FinishAsync(db, SpawnId, "PR #9", default);
+
+        Assert.Equal(new[] { "ws-reporter" }, finish.Resumed);
+        Assert.Equal(new[] { "ws-in-review", "ws-running" }, finish.Notified.OrderBy(x => x, StringComparer.Ordinal));
+        rows = await db.Workstreams.AsNoTracking().Where(w => w.StorySpawnId == SpawnId).ToDictionaryAsync(w => w.Id);
+        Assert.Equal("active", rows["ws-reporter"].Status);
+        Assert.Null(rows["ws-reporter"].StallReason);
+        Assert.Equal("paused", rows["ws-operator-paused"].Status);
+        Assert.False(await PlanGaps.HasOpenAsync(db, SpawnId, default));
+        var notices = await db.OperatorPrompts.AsNoTracking().Where(p => p.CreatedBy == PlanGaps.RevisedAuthor).ToListAsync();
+        Assert.Equal(2, notices.Count);
+        Assert.All(notices, n =>
+        {
+            Assert.Null(n.DismissedAt);
+            Assert.StartsWith("PLAN REVISED", n.Body);
+            Assert.Contains("PR #9", n.Body);
+            Assert.Contains("who renews the ro1601 reservation", n.Body);
+        });
+        Assert.Null((await db.StorySpawns.AsNoTracking().FirstAsync(s => s.Id == SpawnId)).LastError);
+
+        // A second revision replaces the earlier notice instead of stacking it.
+        db.ChangeTracker.Clear();
+        await PlanGaps.RecordAsync(db, SpawnId, "ws-not-started", new[] { "Undecided minimum version." }, default);
+        db.ChangeTracker.Clear();
+        await PlanGaps.FinishAsync(db, SpawnId, "PR #10", default);
+        var live = await db.OperatorPrompts.AsNoTracking()
+            .Where(p => p.WorkstreamId == "ws-running" && p.CreatedBy == PlanGaps.RevisedAuthor && p.DismissedAt == null)
+            .ToListAsync();
+        Assert.Contains("PR #10", Assert.Single(live).Body);
+        Assert.Empty((await PlanGaps.FinishAsync(db, SpawnId, null, default)).Resumed);
+    }
+
+    [Fact]
+    public async Task A_Plan_Revised_Notice_Expires_After_The_Iteration_That_Read_It()
+    {
+        using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot + apply migrations */ }
+        using var scope = f.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        var read = DateTimeOffset.UtcNow;
+        db.OperatorPrompts.AddRange(
+            new OperatorPromptRow { WorkstreamId = "ws-n", Body = "PLAN REVISED: seen", CreatedBy = PlanGaps.RevisedAuthor, CreatedAt = read.AddMinutes(-5) },
+            new OperatorPromptRow { WorkstreamId = "ws-n", Body = "PLAN REVISED: arrived mid-turn", CreatedBy = PlanGaps.RevisedAuthor, CreatedAt = read.AddMinutes(1) },
+            new OperatorPromptRow { WorkstreamId = "ws-n", Body = "use the v2 API", CreatedBy = "operator", CreatedAt = read.AddMinutes(-5) });
+        await db.SaveChangesAsync();
+
+        Assert.Equal(1, await PlanGaps.ExpireNoticesAsync(db, "ws-n", read, default));
+
+        var live = await db.OperatorPrompts.AsNoTracking().Where(p => p.DismissedAt == null).Select(p => p.Body).ToListAsync();
+        Assert.Equal(new[] { "PLAN REVISED: arrived mid-turn", "use the v2 API" }, live.OrderBy(b => b, StringComparer.Ordinal));
+        Assert.Equal(0, await PlanGaps.ExpireNoticesAsync(db, "ws-n", read, default));
+    }
+
+    [Fact]
+    public async Task A_Legacy_Single_Branch_Plan_Records_No_Gap()
+    {
+        using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot + apply migrations */ }
+        using var scope = f.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        db.StorySpawns.Add(new StorySpawnRow
+        {
+            Id = "spawn-WI-legacy",
+            StoryId = "WI-legacy",
+            StoryTitle = "legacy",
+            Phase = StorySpawnPhases.Implement,
+            PlanDocPrsJson = null,
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow,
+        });
+        db.Workstreams.Add(Ws("spawn-WI-legacy", "ws-legacy", "active", "phase-a/stage-a"));
+        await db.SaveChangesAsync();
+
+        var result = await PlanGaps.RecordAsync(db, "spawn-WI-legacy", "ws-legacy", new[] { "gap" }, default);
+
+        Assert.False(result.Recorded);
+        Assert.Equal("active", (await db.Workstreams.AsNoTracking().SingleAsync(w => w.Id == "ws-legacy")).Status);
+        Assert.False(await db.OperatorPrompts.AnyAsync());
+    }
+
+    private static WorkstreamRow Ws(string spawnId, string id, string status, string anchor) => new()
+    {
+        Id = id,
+        Name = id,
+        Branch = $"ws/{id}",
+        Base = "main",
+        Epic = "WI-gap",
+        Status = status,
+        WorktreeJson = "[]",
+        AgentsJson = "[]",
+        PrsJson = "[]",
+        CardsJson = "[]",
+        Summary = id,
+        StorySpawnId = spawnId,
+        PlanAnchor = anchor,
+    };
+
+    private static async Task<(ForgeWebApplicationFactory f, ProductDbContext db, DeliverableLoop loop)> SetupAsync(string workItemId)
+    {
+        var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* triggers boot */ }
+        var scope = f.Services.CreateScope();
+        var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        db.WorkItems.Add(new WorkItemRow
+        {
+            Id = workItemId,
+            Type = "step",
+            State = "active",
+            Title = "T",
+            PairAttemptCount = 1,
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow,
+        });
+        await control.SaveChangesAsync(); await db.SaveChangesAsync();
+        return (f, db, new DeliverableLoop(control, db));
+    }
+
+    private static DeliverableLoopRequest Request(
+        string workItemId,
+        Queue<string> turns,
+        Queue<int> scores,
+        Action onEvaluate,
+        bool gapMode = false,
+        bool reopen = false) => new(
+            workItemId, "crew-x", "gen-1", "eval-1",
+            Generator: (_, _, _) => Task.FromResult(new GeneratorRunOutput(turns.Dequeue(), 1m, 100, 50)),
+            Evaluator: (_, _, _) =>
+            {
+                onEvaluate();
+                return Task.FromResult(new EvaluatorRunOutput(Fence + "json\n{ \"score\": " + scores.Dequeue() + " }\n" + Fence, 0.5m));
+            },
+            MaxIterations: 6,
+            PlanGapsInsteadOfQuestions: gapMode,
+            ReopenAfterPass: reopen);
+}

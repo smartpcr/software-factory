@@ -124,7 +124,22 @@ public sealed record DeliverableLoopRequest(
     /// Throwing from the callback is non-fatal — the loop logs and
     /// continues; the iter row stays without commit metadata.
     /// </summary>
-    Func<int, long, CancellationToken, Task<IterCommitInfo?>>? OnIterationCommit = null);
+    Func<int, long, CancellationToken, Task<IterCommitInfo?>>? OnIterationCommit = null,
+    /// <summary>
+    /// Questions belong to the plan phase. When true (implementation work), the
+    /// generator cannot ask the operator anything: a reported plan gap, or an
+    /// open question, ends the run with <see cref="DeliverableLoop.PlanGapVerdict"/>
+    /// before the evaluator runs, and the caller reopens the plan to settle it.
+    /// Open questions are not stored and unanswered ones do not hold the verdict.
+    /// </summary>
+    bool PlanGapsInsteadOfQuestions = false,
+    /// <summary>
+    /// Iterate again on work whose last verdict was <c>pass</c>, instead of
+    /// replaying that pass: the plan was reopened for a gap found during
+    /// implementation. Numbering continues after the pass, with a fresh
+    /// iteration budget.
+    /// </summary>
+    bool ReopenAfterPass = false);
 
 /// <summary>
 /// Phase 24 Q24.12 — well-known values for <see cref="DeliverableLoopRequest.Kind"/>.
@@ -571,7 +586,17 @@ public sealed record DeliverableLoopResult(
     /// </summary>
     bool ReplayedFromHistory = false,
     /// <summary>The iteration cap in force for this run (set on replays).</summary>
-    int? IterationCap = null);
+    int? IterationCap = null,
+    /// <summary>
+    /// When <see cref="FinalVerdict"/> is <see cref="DeliverableLoop.PlanGapVerdict"/>,
+    /// the gaps the generator reported, in its words. Null on any other verdict.
+    /// </summary>
+    IReadOnlyList<string>? PlanGaps = null,
+    /// <summary>
+    /// When <see cref="FinalVerdict"/> is <see cref="DeliverableLoop.OperatorWaitVerdict"/>,
+    /// the operator steps the generator found not done, in its words. Null otherwise.
+    /// </summary>
+    IReadOnlyList<string>? OperatorWaits = null);
 
 /// <inheritdoc cref="IDeliverableLoop"/>
 public sealed class DeliverableLoop : IDeliverableLoop
@@ -593,6 +618,22 @@ public sealed class DeliverableLoop : IDeliverableLoop
     /// an iteration that ended because no independent evaluator could run.
     /// </summary>
     public const string EvaluatorUnavailableKind = "evaluator-unavailable";
+
+    /// <summary>
+    /// Verdict of an implementation iteration that stopped because the plan does
+    /// not settle something the work needs (<see cref="DeliverableLoopRequest.PlanGapsInsteadOfQuestions"/>).
+    /// Not a failure: the plan is reopened, and the work resumes at the next
+    /// iteration once the revised plan merges.
+    /// </summary>
+    public const string PlanGapVerdict = "plan-gap";
+
+    /// <summary>
+    /// Verdict of an implementation iteration that stopped because a step the plan
+    /// names as the operator's has not been done (a lab reservation renewed, a patch
+    /// landed in another repository). Not a plan gap and not a failure: only that
+    /// workstream waits, and resumes at the next iteration when the operator clicks Retry.
+    /// </summary>
+    public const string OperatorWaitVerdict = "waiting-operator";
 
     private readonly ControlDbContext control;
     private readonly ProductDbContext db;
@@ -1044,7 +1085,26 @@ public sealed class DeliverableLoop : IDeliverableLoop
         // Mirror the original side effects (TrySetWorkItemStateAsync) so a
         // replay of pass/reject still leaves WorkItem state consistent if a
         // crash had skipped them last round.
-        if (lastPersisted is not null)
+        // The plan was reopened for a gap found during implementation: iterate on
+        // the passed doc again, after its last iteration and with a fresh budget,
+        // instead of replaying the pass below.
+        var reopening = request.ReopenAfterPass
+            && lastPersisted is not null
+            && string.Equals(lastPersisted.Verdict, "pass", StringComparison.OrdinalIgnoreCase);
+        if (reopening)
+        {
+            iter = lastPersisted!.Iter;
+            maxIter = lastPersisted.Iter + maxIter;
+            await this.EmitAsync(request.WorkItemId, "task.iteration.reopened", new
+            {
+                afterIter = iter,
+                nextIter = iter + 1,
+                priorScore = lastPersisted.Score,
+                maxIter,
+            }, ct);
+        }
+
+        if (lastPersisted is not null && !reopening)
         {
             var persistedTerminal =
                 lastPersisted.Verdict is "pass" or "reject" or "stalled-budget"
@@ -1080,8 +1140,12 @@ public sealed class DeliverableLoop : IDeliverableLoop
             }
         }
 
+        // A plan-gap row resumes like the others once the revised plan merged, and a
+        // waiting-operator row once the operator did the step and clicked Retry; they
+        // carry no evaluator review, so they are not part of the seeded chain.
         if (lastPersisted is not null
-            && lastPersisted.Verdict is "iterate" or "stalled" or "stalled-budget" or "sloppy" or "stalled-questions"
+            && !reopening
+            && lastPersisted.Verdict is "iterate" or "stalled" or "stalled-budget" or "sloppy" or "stalled-questions" or PlanGapVerdict or OperatorWaitVerdict
             && lastPersisted.Iter < maxIter)
         {
             iter = lastPersisted.Iter;
@@ -1429,6 +1493,96 @@ public sealed class DeliverableLoop : IDeliverableLoop
                     SloppyReasons.AgentRefusal);
             }
 
+            // Questions belong to the plan phase. An implementation agent that
+            // reports a plan gap (or asks a question) stops here, before the
+            // evaluator spends a turn on work that waits for the plan: the caller
+            // reopens the plan, and this work resumes after the revised plan merges.
+            //
+            // A step the plan already names as the operator's that is not done yet is
+            // reported apart (## Waiting On Operator): the plan is right, so only this
+            // work waits for the operator. A plan gap reported with it wins and carries
+            // the step along.
+            var operatorWaits = request.PlanGapsInsteadOfQuestions
+                ? PlanGapExtractor.ExtractOperatorWaits(gen.OutputText)
+                : Array.Empty<string>();
+            var planGaps = request.PlanGapsInsteadOfQuestions
+                ? PlanGapExtractor.Extract(gen.OutputText)
+                : Array.Empty<string>();
+            if (planGaps.Count > 0 && operatorWaits.Count > 0)
+            {
+                planGaps = planGaps.Concat(operatorWaits.Select(w => $"Operator step not done: {w}")).ToList();
+            }
+
+            if (planGaps.Count > 0 || operatorWaits.Count > 0)
+            {
+                var isGap = planGaps.Count > 0;
+                var stopVerdict = isGap ? PlanGapVerdict : OperatorWaitVerdict;
+                var stopItems = isGap ? planGaps : operatorWaits;
+                totalCost += gen.CostUsd;
+                var gapNote = (isGap
+                        ? "PLAN GAP: the plan does not settle what this work needs, so implementation "
+                            + "stopped and the plan is reopened to settle it. The work resumes at the next "
+                            + "iteration once the revised plan merges."
+                        : "WAITING ON THE OPERATOR: a step the plan names as the operator's has not been "
+                            + "done, so this work stopped. It resumes at the next iteration when the operator "
+                            + "has done it and clicks Retry.")
+                    + "\n\n"
+                    + string.Join("\n", stopItems.Select((g, i) => $"{i + 1}. {g}"));
+                var gapRow = new DeliverableRow
+                {
+                    WorkItemId = request.WorkItemId,
+                    CrewId = request.CrewId,
+                    GeneratorAgentId = request.GeneratorAgentId,
+                    EvaluatorAgentId = pinnedEvaluator,
+                    Iter = iter,
+                    PairAttempt = workItemRow?.PairAttemptCount ?? 1,
+                    Score = lastScore?.Score ?? 0,
+                    DimsJson = "{}",
+                    Verdict = stopVerdict,
+                    Notes = gapNote,
+                    GeneratorSummary = GeneratorSummaryExtractor.Extract(gen.OutputText ?? string.Empty),
+                    ReasoningText = gen.ReasoningText,
+                    GenCostUsd = gen.CostUsd,
+                    EvalCostUsd = 0m,
+                    CreatedAt = DateTimeOffset.UtcNow,
+                };
+                this.db.Deliverables.Add(gapRow);
+                await this.control.SaveChangesAsync(ct); await this.db.SaveChangesAsync(ct);
+                rowIds.Add(gapRow.Id);
+
+                await this.UpdatePairAssignmentTotalsAsync(
+                    pairAssignmentId,
+                    iter,
+                    gen.InputTokens,
+                    gen.OutputTokens,
+                    gen.CostUsd,
+                    latestScore: gapRow.Score,
+                    ct);
+                await this.StampPairAssignmentAsync(
+                    pairAssignmentId,
+                    AgentPairAssignmentOutcomes.Cancelled,
+                    sloppyReason: null,
+                    finalScore: gapRow.Score,
+                    ct);
+                await this.EmitAsync(request.WorkItemId, isGap ? "task.iteration.plan-gap" : "task.iteration.waiting-operator", new
+                {
+                    iter,
+                    gaps = isGap ? stopItems : null,
+                    operatorSteps = isGap ? null : stopItems,
+                    generatorAgentId = request.GeneratorAgentId,
+                    genCostUsd = gen.CostUsd,
+                }, ct);
+
+                return new DeliverableLoopResult(
+                    stopVerdict,
+                    iter,
+                    gapRow.Score,
+                    rowIds,
+                    totalCost,
+                    PlanGaps: isGap ? stopItems : null,
+                    OperatorWaits: isGap ? null : stopItems);
+            }
+
             // (b) evaluator
             var eval = await request.Evaluator(iter, gen.OutputText, ct);
             if (!string.IsNullOrWhiteSpace(eval.UnavailableReason))
@@ -1724,7 +1878,11 @@ public sealed class DeliverableLoop : IDeliverableLoop
             // because the carry-forward inherited the prior answer onto
             // the new row) won't flip the gate back to blocking. See
             // CountUnansweredQuestionsAsync for the full rationale.
-            var unansweredCount = await CountUnansweredQuestionsAsync(this.control, this.db, request.WorkItemId, ct);
+            // Implementation work asks no questions (PlanGapsInsteadOfQuestions), so
+            // questions an earlier build left unanswered on it hold nothing.
+            var unansweredCount = request.PlanGapsInsteadOfQuestions
+                ? 0
+                : await CountUnansweredQuestionsAsync(this.control, this.db, request.WorkItemId, ct);
 
             // Phase 95 (Phase 4) — alert the operator over chat that this work
             // item is now parked on open questions. Best-effort; guarded so a

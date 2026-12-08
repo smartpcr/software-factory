@@ -43,6 +43,26 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// without options. <see cref="QuestionOptions"/> enforces it server-side for agents
     /// that ignore this.
     /// </summary>
+    /// <summary>
+    /// Plan-doc rule: what only the operator can commit to is asked, never written as
+    /// settled. hci:HUB-E2E implementation-plan.md (2026-12-08) settled an expired lab
+    /// reservation with "the operator renews ro1601 to 12/31/26 5:00PM PST", a date taken
+    /// from the deploy skill's examples, and its evaluator passed it at 94.
+    /// </summary>
+    internal const string OperatorCommitmentRule = """
+        ## Never commit the operator to anything
+        Only the operator can say what they will do, by when, or with what value: renew
+        a lab reservation or lease (and until when), land or release a change in another
+        repository, provide a credential, sign off a decision. Write such a fact as
+        settled ONLY when an operator answer or decision pin above states it, and cite
+        that answer. Otherwise ask it as an Open Question with concrete options; never
+        fill it in from examples, defaults, sample values in docs or tests, or what seems
+        likely. Naming WHICH step is the operator's ("the operator renews the
+        reservation in Stage 2.1") is fine; inventing whether, when or what is not. A
+        status line must say what is true now (e.g. "expired 11/04/26; renewal not yet
+        confirmed"), not what is planned.
+        """;
+
     internal const string QuestionOptionsRule = """
         - EVERY question MUST be `type: "choice"` with 2-5 concrete, mutually
           exclusive `choices`. Never emit `type: "open"` and never ask a
@@ -52,32 +72,6 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         - For "who", "when" or "which value" questions, list the concrete
           candidates (e.g. "The operator runs it now", "Defer it to a
           follow-up PR", "Drop the requirement") instead of asking open-ended.
-        """;
-
-    /// <summary>
-    /// Workstream (impl) prompts only: how an agent marks a choice that stops the work
-    /// to wait for something outside it. Forge acts on it (<see cref="ParkedByAnswerException"/>),
-    /// so an answer like "pause until the repair merges" really parks the workstream.
-    /// </summary>
-    internal const string QuestionParkRule = """
-        - If a choice means this workstream must STOP and wait for something
-          outside it (another PR or workstream merging, an external fix, a
-          person acting), list that choice verbatim in the question's
-          `parks` array, e.g. `"parks": ["Pause until the repair merges"]`.
-          When the operator picks it, Forge parks the workstream: no further
-          iterations until the operator clicks Retry. Never offer a choice
-          that keeps iterating while waiting on something outside the work.
-        - If a park choice waits for product work that no existing stage or
-          workstream owns (code this stage's scenarios need but nothing in the
-          plan builds), add a `parkStage` object to the question describing that
-          stage, e.g. `"parkStage": {"choice": "Pause until a product stage wires
-          it", "title": "Zone Data Source in Host Status", "steps": ["What to
-          build, where, and its local tests"], "scenarios": ["Scenario: ... --
-          Given ..., When ..., Then ... [proof: ...; deps: ...]"]}`. `choice` is
-          the park choice verbatim. When the operator picks it, Forge adds the
-          stage to the implementation plan, makes this stage depend on it, and
-          retries this workstream once that stage and its E2E complete. Omit
-          `parkStage` when the wait is for an existing PR, workstream or person.
         """;
 
     /// <summary>
@@ -436,6 +430,18 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                   (a live DB, a DSN env-var, "byte-identical"/"same rows" of persisted data) MUST use
                   `golden` or `service:<name>` — NEVER `in-process` — and name the service + how the
                   gate provides it.
+                - Readiness: implementation agents CANNOT ask the operator questions. Every question
+                  about this story is asked NOW, in the plan phase. Put a `# Prerequisites and Decisions`
+                  section BEFORE `# Phase 1` (it is not a phase; the parser skips it) that lists:
+                  every prerequisite the stages need that this repository's code does not provide (lab
+                  reservations and leases, changes or releases in other repositories and who lands them,
+                  credentials, external services, minimum versions), and every choice a stage depends on
+                  (a value, a path, an option that waits on a probe result). Give each its settled answer:
+                  whose step it is, which stage does it, or the decision and why, plus its status as it is
+                  now. Anything you cannot settle from the story, the sibling docs and the code -- including
+                  whether and by when the operator will act -- is an Open Question for the operator now;
+                  never fill it in from examples or defaults, and never leave it for implementation to
+                  discover. A plan with an unsettled prerequisite or choice is not ready to pass.
                 """,
                 $"{docDir}/implementation-plan.md"),
 
@@ -679,28 +685,6 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// (global rules / pins) is honoured only on plan-doc + qa-e2e prompts;
     /// impl-path prompts silently drop the operator's pinned decisions.</para>
     /// </summary>
-    /// <summary>
-    /// The questions of <paramref name="workItemId"/> whose answers park the work and have
-    /// not been applied yet (<see cref="QuestionOptions.FindParksInForce"/>), all stamped as
-    /// applied together so the next Retry resumes the work; empty when none.
-    /// </summary>
-    internal static async Task<IReadOnlyList<DeliverableQuestionRow>> ApplyParkAnswersAsync(IServiceScopeFactory scopeFactory, string workItemId, CancellationToken ct)
-    {
-        if (string.IsNullOrEmpty(workItemId)) return Array.Empty<DeliverableQuestionRow>();
-        using var scope = scopeFactory.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
-        var rows = await db.DeliverableQuestions.Where(q => q.WorkItemId == workItemId).ToListAsync(ct);
-        var parks = QuestionOptions.FindParksInForce(rows);
-        if (parks.Count == 0) return parks;
-        var now = DateTimeOffset.UtcNow;
-        foreach (var park in parks)
-        {
-            park.ExplanationJson = QuestionOptions.WithParkApplied(park.ExplanationJson, now);
-        }
-        await db.SaveChangesAsync(ct);
-        return parks;
-    }
-
     /// <summary>
     /// The operator's binding directives for one iteration of
     /// <paramref name="workItemId"/>: the story spawn's decision pins, then
@@ -3066,11 +3050,22 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 .ToListAsync(ct);
         }
 
-        if (!forceResume)
+        // A passed doc runs again when implementation reported a plan gap after
+        // its pass (PlanGaps.OpenSinceAsync): the gap reaches the agents as an
+        // operator steering directive, and the loop iterates after the pass.
+        var latestDeliverable = existingDeliverables.OrderByDescending(d => d.CreatedAt).FirstOrDefault();
+        var reopenForGaps = false;
+        if (latestDeliverable is not null
+            && string.Equals(latestDeliverable.Verdict, "pass", StringComparison.OrdinalIgnoreCase))
         {
-            var latestVerdict = existingDeliverables
-                .OrderByDescending(d => d.CreatedAt)
-                .FirstOrDefault()?.Verdict;
+            using var gapScope = this.scopeFactory.CreateScope();
+            var gapDb = gapScope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            reopenForGaps = await PlanGaps.OpenSinceAsync(gapDb, docWorkItemId, latestDeliverable.CreatedAt, ct);
+        }
+
+        if (!forceResume && !reopenForGaps)
+        {
+            var latestVerdict = latestDeliverable?.Verdict;
             if (string.Equals(latestVerdict, "pass", StringComparison.OrdinalIgnoreCase))
             {
                 var cachedFromDisk = File.Exists(diskPath)
@@ -3535,6 +3530,8 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             "Explain" popup (rendered as a pros/cons table), so make them
             self-contained — do not assume the operator has read the diff.
 
+            {{OperatorCommitmentRule}}
+
             Rules:
             {{QuestionOptionsRule}}
             - Re-emit the same `id` if a previous answer wasn't sufficient.
@@ -3723,6 +3720,17 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                box-drawing / corrupted sequences with ASCII equivalents.`
             This is a quality gate — do NOT pass a doc with garbled text.
 
+            ## Operator commitments need the operator's answer
+            Check every statement that the operator will do something, by a
+            date, or with a value only they know (a reservation renewed until
+            a date, a patch landed in another repository, a credential
+            provided). If no operator answer or decision pin above states it,
+            it is invented: list it under `Still needs improvement` as
+            `- [ ] N. INVENTED OPERATOR COMMITMENT -- <quote> has no operator
+            answer behind it; ask it as an Open Question.` and return
+            `iterate`, whatever the rest of the doc scores. Values copied from
+            examples or sample data in docs and tests are never an answer.
+
             ## Open-questions hard gate
             If the generator surfaced open questions in its
             `## Open Questions` JSON block AND the operator hasn't answered
@@ -3791,6 +3799,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             disallowedTools: ArchitectDisallowedTools,
             // Phase 41 -- restore from snapshot if the generator destroys the file.
             protectedFile: diskPath,
+            reopenAfterPass: reopenForGaps,
             // Phase 42 -- commit the doc per iteration so the Worktree tab
             // shows real progress. CommitPathInWorktreeAsync is no-op when
             // content didn't change since last commit. Per-branch lock
@@ -4149,8 +4158,6 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // on its per-doc branch `story/{id}/plan-implementation-plan`,
         // not the legacy shared `plan` branch. FindDocBranch returns the
         // right branch for both sequential and legacy modes.
-        var planBranch = PlanDocStateHelpers.FindDocBranch(spawn, "implementation-plan");
-
         RepoRow? repo = null;
         if (!string.IsNullOrEmpty(spawn.RepoId))
         {
@@ -4159,192 +4166,84 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             var db = lookup.ServiceProvider.GetRequiredService<ProductDbContext>();
             repo = await db.Repos.AsNoTracking().FirstOrDefaultAsync(r => r.Id == spawn.RepoId, ct);
         }
-        var planPath = $"{StoryPaths.PlanDocDir(repo?.PlanDocBaseDir, spawn.StoryId)}/implementation-plan.md";
 
-        string? planMd = null;
-        if (repo is not null)
-        {
-            try { planMd = await this.git.ReadFileAsync(repo, planBranch, planPath, ct); }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                this.logger?.LogWarning(ex,
-                    "ProduceDecomposition: failed to read {Path} from {Branch}; falling back to LLM-only path.",
-                    planPath, planBranch);
-            }
-        }
+        // The plan is read from its plan branch, or from the spawn's base branch
+        // once the plan PR merged and Forge deleted that branch. Decomposition only
+        // runs after the plan landed on the base, so before this fallback every
+        // merged plan read as missing here: hci:HUB-E2E and harness:IMPLEMENT-E2E-USING
+        // got six invented workstreams each, which started work and were then
+        // cancelled once the reconciler read the real plan (2026-12-07).
+        var (planMd, planSource) = await this.ReadImplementationPlanAsync(spawn, repo, ct);
 
         var canonical = PlanParser.Parse(planMd);
         var stages = canonical.AllStages().ToList();
 
-        if (stages.Count > 0)
+        // Workstreams come only from the plan's stages. A plan that is missing or
+        // has no stages is a plan defect for the plan phase to fix, never a reason
+        // to have an agent make up a decomposition the plan does not contain.
+        if (stages.Count == 0)
         {
-            // Phase 46 -- refuse decomposition when the parser surfaced a
-            // structural violation (subsection order, duplicate title).
-            // The orchestrator's exception handler captures this in the
-            // spawn's LastError so the operator sees the concrete code.
-            if (canonical.ParseErrors.Count > 0)
-            {
-                throw new InvalidOperationException(
-                    $"Plan refused at decomposition: {string.Join(", ", canonical.ParseErrors)}");
-            }
-
-            // Phase 46 -- resolve every stage's dep refs (explicit stage
-            // anchors + phase-anchor cross-product expansion + title
-            // fallback) into a flat set of upstream titles. Cycles in the
-            // effective DAG throw plan.dep_cycle, surfaced by the caller
-            // as the spawn's LastError.
-            var resolved = DecompositionDepsResolver.ResolveAll(canonical);
-
-            // Operator gate (default on): make each impl stage wait for the
-            // prior stage's e2e (not just its impl PR) by rewriting impl deps
-            // D → "D — E2E". The PlanReconciler applies the same post-pass so
-            // re-derived DepsJson stays in lockstep. Off-switch:
-            // Forge:Stories:GateImplOnPriorStageE2e=false (legacy Phase 58
-            // parallel behaviour, e2e trails and gates only story completion).
-            if (this.config.GetValue<bool?>("Forge:Stories:GateImplOnPriorStageE2e") ?? true)
-            {
-                resolved = DecompositionDepsResolver.GateImplDepsOnPriorStageE2e(canonical, resolved);
-            }
-
-            return BuildDecompositionFromPlan(canonical, resolved);
+            throw new InvalidOperationException(planMd is null
+                ? $"Plan refused at decomposition: implementation-plan.md could not be read from the plan branch or the base branch '{(string.IsNullOrEmpty(spawn.BaseBranch) ? "main" : spawn.BaseBranch)}'."
+                : $"Plan refused at decomposition: implementation-plan.md (read from '{planSource}') has no Phase/Stage sections to decompose.");
         }
 
-        // Fallback -- plan file is missing or unparseable. Keep the original
-        // LLM prompt path so the orchestrator still makes forward progress
-        // (the reconciler will re-align the rows once the plan lands).
-        // Phase 46 -- artefact is workstreams.yaml; legacy workstreams.json
-        // files in the same workspace are migrated in place on first read.
-        var workspace = this.PrepareWorkspace(spawn.Id, "decompose");
-        var prompt = $$"""
-            You are the Architect agent decomposing story `{{spawn.StoryId}}`
-            into parallel-executable workstreams.
-
-            ## Story title
-            {{story.Title}}
-
-            ## Story description
-            {{NonEmpty(spawn.StoryDescription, story.DescriptionMd)}}
-
-            ## Your task
-            Split the work into 2–6 concrete workstreams that can be assigned to
-            independent engineers. Each workstream must be small enough to land
-            as one PR. Set `deps` only when a workstream literally cannot start
-            until another's PR has merged.
-
-            ## How to deliver
-            Use your filesystem tools to write a SINGLE file named
-            `workstreams.yaml` inside your working directory. Its content must
-            be a YAML sequence of mappings conforming exactly to this schema
-            (camelCase keys, no nested objects beyond the top-level array):
-
-            - title: "short imperative title"
-              description: "1-3 sentences of scope"
-              acceptanceCriteria:
-                - "bullet"
-              deps:
-                - "title of upstream workstream"
-              deliverables:
-                - "file or artifact"
-              timeline: "e.g. day 1-2"
-              estimatedEffort: "e.g. S | M | L or hours"
-
-            Do NOT write any other files. Do NOT create subdirectories. Reply
-            `DONE` after writing the file and stop.
-            """;
-
-        await this.InvokeAsync("Architect", spawn.Id, "decompose", prompt, workspace,
-            BudgetForPhase(spawn.StoryPoints, "decompose"), ct,
-            maxTurns: spawn.StoryPoints > 0 ? spawn.StoryPoints * 30 : null);
-
-        var yamlPath = Path.Combine(workspace, "workstreams.yaml");
-        var legacyJsonPath = Path.Combine(workspace, "workstreams.json");
-
-        // Phase 46 -- legacy migration. If the architect (or a previous run)
-        // wrote workstreams.json, read it once, write the YAML equivalent
-        // alongside, and use that going forward. Idempotent: a subsequent
-        // run sees the YAML and skips JSON entirely.
-        if (!File.Exists(yamlPath) && File.Exists(legacyJsonPath))
-        {
-            await MigrateLegacyJsonToYamlAsync(legacyJsonPath, yamlPath, spawn.Id, ct);
-        }
-
-        if (!File.Exists(yamlPath))
+        // Phase 46 -- refuse decomposition when the parser surfaced a
+        // structural violation (subsection order, duplicate title).
+        // The orchestrator's exception handler captures this in the
+        // spawn's LastError so the operator sees the concrete code.
+        if (canonical.ParseErrors.Count > 0)
         {
             throw new InvalidOperationException(
-                $"Architect did not write workstreams.yaml. Workspace: {workspace}");
+                $"Plan refused at decomposition: {string.Join(", ", canonical.ParseErrors)}");
         }
-        var yamlText = await File.ReadAllTextAsync(yamlPath, ct);
-        try
+
+        // Phase 46 -- resolve every stage's dep refs (explicit stage
+        // anchors + phase-anchor cross-product expansion + title
+        // fallback) into a flat set of upstream titles. Cycles in the
+        // effective DAG throw plan.dep_cycle, surfaced by the caller
+        // as the spawn's LastError.
+        var resolved = DecompositionDepsResolver.ResolveAll(canonical);
+
+        // Operator gate (default on): make each impl stage wait for the
+        // prior stage's e2e (not just its impl PR) by rewriting impl deps
+        // D → "D — E2E". The PlanReconciler applies the same post-pass so
+        // re-derived DepsJson stays in lockstep. Off-switch:
+        // Forge:Stories:GateImplOnPriorStageE2e=false (legacy Phase 58
+        // parallel behaviour, e2e trails and gates only story completion).
+        if (this.config.GetValue<bool?>("Forge:Stories:GateImplOnPriorStageE2e") ?? true)
         {
-            var rows = DecompositionYamlSerializer.Deserialize(yamlText);
-            if (rows is null || rows.Count == 0)
-            {
-                throw new InvalidOperationException("Architect produced an empty decomposition.");
-            }
-            return rows.Select(r => new DecompositionWorkstream(
-                Title: NonEmpty(r.Title, "untitled"),
-                Description: r.Description ?? string.Empty,
-                AcceptanceCriteria: (IReadOnlyList<string>)(r.AcceptanceCriteria ?? new List<string>()),
-                Deps: (IReadOnlyList<string>)(r.Deps ?? new List<string>()),
-                Deliverables: (IReadOnlyList<string>)(r.Deliverables ?? new List<string>()),
-                Timeline: r.Timeline ?? string.Empty,
-                EstimatedEffort: r.EstimatedEffort ?? string.Empty,
-                // docs/forge/e2e.md Stage 1.2 — honour the architect-emitted
-                // `category: qa-e2e` on the YAML row; null / impl / unknown
-                // collapses to the default (impl) via CategoryFromYaml.
-                // Stage 3.1 will add the trailing-qa-e2e emission to the
-                // plan-anchored path above; this LLM-fallback path inherits
-                // whatever the architect put in the YAML.
-                Category: DecompositionYamlSerializer.CategoryFromYaml(r.Category))).ToList();
+            resolved = DecompositionDepsResolver.GateImplDepsOnPriorStageE2e(canonical, resolved);
         }
-        catch (Exception ex) when (ex is YamlDotNet.Core.YamlException or InvalidOperationException)
-        {
-            throw new InvalidOperationException(
-                $"Architect workstreams.yaml failed to parse: {ex.Message}. Workspace: {workspace}", ex);
-        }
+
+        return BuildDecompositionFromPlan(canonical, resolved);
     }
 
     /// <summary>
-    /// Phase 46 -- read a legacy <c>workstreams.json</c> and emit the
-    /// equivalent <c>workstreams.yaml</c>. Records an audit row so the
-    /// migration is visible in <c>/audit</c>. Best-effort: a parse
-    /// failure leaves both files in place and the caller throws on the
-    /// missing YAML check.
+    /// Read the story's <c>implementation-plan.md</c>: from its plan branch while
+    /// the plan PR is open, else from the spawn's base branch, where the plan lives
+    /// once that PR merged and Forge deleted the plan branch. Returns the text and
+    /// the branch it came from, or (null, null) when neither branch has it.
     /// </summary>
-    private async Task MigrateLegacyJsonToYamlAsync(
-        string legacyJsonPath, string yamlPath, string spawnId, CancellationToken ct)
+    private async Task<(string? PlanMd, string? Branch)> ReadImplementationPlanAsync(
+        StorySpawnRow spawn, RepoRow? repo, CancellationToken ct)
     {
-        try
+        if (repo is null) return (null, null);
+        var planPath = $"{StoryPaths.PlanDocDir(repo.PlanDocBaseDir, spawn.StoryId)}/implementation-plan.md";
+        foreach (var branch in new[] { PlanDocStateHelpers.FindDocBranch(spawn, "implementation-plan"), string.IsNullOrEmpty(spawn.BaseBranch) ? "main" : spawn.BaseBranch })
         {
-            var json = await File.ReadAllTextAsync(legacyJsonPath, ct);
-            var rows = JsonSerializer.Deserialize<List<DecomposeJsonRow>>(json, JsonOpts);
-            if (rows is null || rows.Count == 0) return;
-
-            var yaml = DecompositionYamlSerializer.Serialize(rows);
-            await File.WriteAllTextAsync(yamlPath, yaml, ct);
-
-            using var scope = this.scopeFactory.CreateScope();
-            var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
-            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
-            control.Audit.Add(new AuditRow
+            try
             {
-                At = DateTimeOffset.UtcNow,
-                User = "system",
-                Method = "MIGRATE",
-                Path = $"/spawn/{spawnId}/decompose/migrate-workstreams-yaml",
-                Status = 200,
-                RequestBodySnippet = JsonSerializer.Serialize(
-                    new { spawnId, rowCount = rows.Count, legacyJsonPath },
-                    JsonOpts),
-            });
-            await control.SaveChangesAsync(ct); await db.SaveChangesAsync(ct);
+                var md = await this.git.ReadFileAsync(repo, branch, planPath, ct);
+                if (!string.IsNullOrEmpty(md)) return (md, branch);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                this.logger?.LogDebug(ex, "Reading {Path} from {Branch} failed.", planPath, branch);
+            }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            this.logger?.LogWarning(ex,
-                "Phase 46 -- failed to migrate legacy workstreams.json at {Path}; the YAML check that follows will throw if the architect didn't write the YAML.",
-                legacyJsonPath);
-        }
+
+        return (null, null);
     }
 
     public async Task<IReadOnlyDictionary<string, string>> ProduceWorkstreamChangesAsync(
@@ -4529,522 +4428,524 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         var testScopeSection = BuildTestScopeSection(
             implBudget, ResolveBuildCommand(repo, workspace), ResolveTestCommand(repo, workspace));
 
-        var generatorPrompt = $$"""
-            You are the Engineer agent implementing workstream `{{workstream.Id}}`
-            for story `{{spawn.StoryId}}`.
+        // The briefs are built from the stage text, so the loop can rebuild them when a
+        // plan revision changes the stage while the loop runs (refreshPrompts below).
+        (string Generator, string Evaluator) BuildImplBriefs(string stageDescription, string stageName, string? stageSummary)
+        {
+            var generatorPrompt = $$"""
+                You are the Engineer agent implementing workstream `{{workstream.Id}}`
+                for story `{{spawn.StoryId}}`.
 
-            ## Story
-            {{spawn.StoryTitle}}
+                ## Story
+                {{spawn.StoryTitle}}
 
-            ## Story description
-            {{NonEmpty(spawn.StoryDescription)}}
+                ## Story description
+                {{NonEmpty(spawn.StoryDescription)}}
 
-            ## Workstream
-            **{{workstream.Name}}** -- {{workstream.Summary}}
-            Branch: `{{workstream.Branch}}` (branched from `{{baseBranch}}`)
+                ## Workstream
+                **{{stageName}}** -- {{stageSummary}}
+                Branch: `{{workstream.Branch}}` (branched from `{{baseBranch}}`)
 
-            ## Detailed requirements
-            {{workItemDescription}}
-            {{attachmentPromptSection}}
-            ## Target files (start here)
-            These are the repo-relative paths the workstream's brief and the
-            implementation-plan stage explicitly call out. Open them first;
-            only branch out to other files when the implementation genuinely
-            requires it.
+                ## Detailed requirements
+                {{stageDescription}}
+                {{attachmentPromptSection}}
+                ## Target files (start here)
+                These are the repo-relative paths the workstream's brief and the
+                implementation-plan stage explicitly call out. Open them first;
+                only branch out to other files when the implementation genuinely
+                requires it.
 
-            {{targetsBlock}}
+                {{targetsBlock}}
 
-            ## Repository context -- IMPORTANT
-            Your working directory IS a git worktree of the actual repo, on
-            branch `{{workstream.Branch}}`. You can READ AND WRITE ANY FILE in
-            this repo using your filesystem tools, AND you have a real shell
-            via `bash` / `run_command`. To implement this workstream:
-              - **Edit existing source files in place** at the target paths
-                listed above. If the workstream is "Stop body buffering in
-                HttpMetricsHandler", open `HttpMetricsHandler.cs` and modify
-                it directly -- do not scaffold a parallel copy.
-              - Read the merged plan artifacts under
-                `docs/stories/{{StoryPaths.Safe(spawn.StoryId)}}/` for context
-                (architecture / tech-spec / implementation-plan / e2e-scenarios).
-              - Use `grep -r 'symbol' src/` (via your shell) to locate
-                additional files when the targets list isn't sufficient --
-                this is far faster than walking the tree with `ls`.
-              - Add new files only when the implementation genuinely needs
-                a new file (e.g. a new test class, a new helper).
-              - Run real builds (`dotnet build {project}.csproj`) and the
-                tests that cover what you changed (`dotnet test
-                {testproj}.csproj`, `go test ./path/to/pkg/...`) via your
-                shell to verify your changes. Keep each run short -- see
-                "Running tests" below.
+                ## Repository context -- IMPORTANT
+                Your working directory IS a git worktree of the actual repo, on
+                branch `{{workstream.Branch}}`. You can READ AND WRITE ANY FILE in
+                this repo using your filesystem tools, AND you have a real shell
+                via `bash` / `run_command`. To implement this workstream:
+                  - **Edit existing source files in place** at the target paths
+                    listed above. If the workstream is "Stop body buffering in
+                    HttpMetricsHandler", open `HttpMetricsHandler.cs` and modify
+                    it directly -- do not scaffold a parallel copy.
+                  - Read the merged plan artifacts under
+                    `docs/stories/{{StoryPaths.Safe(spawn.StoryId)}}/` for context
+                    (architecture / tech-spec / implementation-plan / e2e-scenarios).
+                  - Use `grep -r 'symbol' src/` (via your shell) to locate
+                    additional files when the targets list isn't sufficient --
+                    this is far faster than walking the tree with `ls`.
+                  - Add new files only when the implementation genuinely needs
+                    a new file (e.g. a new test class, a new helper).
+                  - Run real builds (`dotnet build {project}.csproj`) and the
+                    tests that cover what you changed (`dotnet test
+                    {testproj}.csproj`, `go test ./path/to/pkg/...`) via your
+                    shell to verify your changes. Keep each run short -- see
+                    "Running tests" below.
 
-            DO NOT scaffold a sandbox copy under `src/.story-artifacts/` --
-            the previous version of this prompt did that and the changes
-            never landed against the real codebase. Edit real files at
-            their real paths.
+                DO NOT scaffold a sandbox copy under `src/.story-artifacts/` --
+                the previous version of this prompt did that and the changes
+                never landed against the real codebase. Edit real files at
+                their real paths.
 
-            ## DO NOT DELETE PRODUCTION CODE
-            Files outside this workstream's stated targets MUST NOT be
-            deleted. Forge enforces a hard `dotnet build` gate after every
-            iteration: if your diff fails to compile (including breaks
-            caused by removing types that other code references) the
-            workstream is moved to `blocked` and the operator must triage.
-            Three consecutive broken-build iters trips the gate early.
+                ## DO NOT DELETE PRODUCTION CODE
+                Files outside this workstream's stated targets MUST NOT be
+                deleted. Forge enforces a hard `dotnet build` gate after every
+                iteration: if your diff fails to compile (including breaks
+                caused by removing types that other code references) the
+                workstream is moved to `blocked` and the operator must triage.
+                Three consecutive broken-build iters trips the gate early.
 
-            Specifically:
-              - DO NOT use `Remove-Item`, `rm`, `del`, `git rm`, or any
-                tool that removes files under `src/`, `src/ast/`, or any
-                production-code path unless the workstream brief
-                **explicitly** says to delete those files.
-              - If you believe an existing file is in your way, raise it
-                as an Open Question at the end of your output and stop --
-                do NOT act unilaterally.
-              - For *integration-test* / *e2e-test* / *qa-test* / *test*
-                workstreams (this one's name contains those words if so),
-                your edits should land **primarily under the test project**
-                (e.g. `src/CodeIntelligence.IntegrationTests/`,
-                `src/*.UnitTests/`, `src/*.IntegrationTests/`). Refactoring
-                production code under `src/ast/` or similar to make a test
-                pass is out of scope -- propose it as a follow-up workstream
-                via Open Questions.
-              - The build gate applies to ALL workstreams, not just test
-                stages: every iter's diff must compile.
+                Specifically:
+                  - DO NOT use `Remove-Item`, `rm`, `del`, `git rm`, or any
+                    tool that removes files under `src/`, `src/ast/`, or any
+                    production-code path unless the workstream brief
+                    **explicitly** says to delete those files.
+                  - If you believe an existing file is in your way and the plan
+                    does not say what to do with it, report it under
+                    `## Plan Gaps` (see below) and stop -- do NOT act unilaterally.
+                  - For *integration-test* / *e2e-test* / *qa-test* / *test*
+                    workstreams (this one's name contains those words if so),
+                    your edits should land **primarily under the test project**
+                    (e.g. `src/CodeIntelligence.IntegrationTests/`,
+                    `src/*.UnitTests/`, `src/*.IntegrationTests/`). Refactoring
+                    production code under `src/ast/` or similar to make a test
+                    pass is out of scope -- report it under `## Plan Gaps` so the
+                    plan adds the stage that owns it.
+                  - The build gate applies to ALL workstreams, not just test
+                    stages: every iter's diff must compile.
 
-            ## Migrating / refactoring an existing file -- EDIT IN PLACE
-            When the task is to migrate, port, refactor, or rewrite a file
-            that ALREADY EXISTS (most "Migrate ..."/"Refactor ..." stages),
-            you MUST transform it in place with targeted `str_replace` edits.
-            **NEVER delete-then-recreate an existing file.** The
-            delete-first pattern is the single biggest cause of lost work
-            here: if the recreate step then fails or gets cut off, the file
-            is gone and the whole iteration is a destructive no-op (observed
-            on `migrate-cachecontrollerintegrationtests`: the 957-line test
-            was deleted, the recreate failed repeatedly, and the iteration
-            ended having only deleted the file).
-              - Keep the original file on disk. Change the class declaration,
-                swap fields, replace inline setup, etc. via successive
-                `str_replace` calls. Each edit is small and lands reliably.
-              - Do NOT `Remove-Item`/`rm`/`git rm` the file first "to start
-                clean". Edit it where it sits.
+                ## Migrating / refactoring an existing file -- EDIT IN PLACE
+                When the task is to migrate, port, refactor, or rewrite a file
+                that ALREADY EXISTS (most "Migrate ..."/"Refactor ..." stages),
+                you MUST transform it in place with targeted `str_replace` edits.
+                **NEVER delete-then-recreate an existing file.** The
+                delete-first pattern is the single biggest cause of lost work
+                here: if the recreate step then fails or gets cut off, the file
+                is gone and the whole iteration is a destructive no-op (observed
+                on `migrate-cachecontrollerintegrationtests`: the 957-line test
+                was deleted, the recreate failed repeatedly, and the iteration
+                ended having only deleted the file).
+                  - Keep the original file on disk. Change the class declaration,
+                    swap fields, replace inline setup, etc. via successive
+                    `str_replace` calls. Each edit is small and lands reliably.
+                  - Do NOT `Remove-Item`/`rm`/`git rm` the file first "to start
+                    clean". Edit it where it sits.
 
-            ## Writing a LARGE file -- you cannot emit it in one call
-            A single tool call cannot carry an entire large file as one
-            argument: the model's per-turn output is capped, so a `create`
-            (or a shell here-string) whose content exceeds the cap is
-            **truncated** -- the content argument is dropped and the write
-            fails with no error you can fix by retrying the same way.
-            If you genuinely must create a NEW large file (no original to
-            edit):
-              1. `create` it with a FIRST CHUNK only (e.g. the header +
-                 first ~150-200 lines), then
-              2. APPEND the remaining sections with successive `str_replace`
-                 / insert edits, ~150-200 lines per call, until complete.
-              Verify with a final read that the file is whole before `DONE`.
-            If a `create`/write tool call ever returns an error or you find
-            the file missing/empty after writing, STOP retrying the
-            identical call -- switch to the chunked approach above (or, for
-            a migration, restore the original via `git checkout -- <path>`
-            and edit it in place).
+                ## Writing a LARGE file -- you cannot emit it in one call
+                A single tool call cannot carry an entire large file as one
+                argument: the model's per-turn output is capped, so a `create`
+                (or a shell here-string) whose content exceeds the cap is
+                **truncated** -- the content argument is dropped and the write
+                fails with no error you can fix by retrying the same way.
+                If you genuinely must create a NEW large file (no original to
+                edit):
+                  1. `create` it with a FIRST CHUNK only (e.g. the header +
+                     first ~150-200 lines), then
+                  2. APPEND the remaining sections with successive `str_replace`
+                     / insert edits, ~150-200 lines per call, until complete.
+                  Verify with a final read that the file is whole before `DONE`.
+                If a `create`/write tool call ever returns an error or you find
+                the file missing/empty after writing, STOP retrying the
+                identical call -- switch to the chunked approach above (or, for
+                a migration, restore the original via `git checkout -- <path>`
+                and edit it in place).
 
-            ## You MUST verify your work compiles before claiming DONE
-            Before replying `DONE`, run `dotnet build --nologo --verbosity minimal`
-            from the worktree root and confirm exit 0. If the build fails,
-            FIX it before responding -- do not claim DONE on broken code.
-            The Forge build gate will reject and block the workstream
-            otherwise.
+                ## You MUST verify your work compiles before claiming DONE
+                Before replying `DONE`, run `dotnet build --nologo --verbosity minimal`
+                from the worktree root and confirm exit 0. If the build fails,
+                FIX it before responding -- do not claim DONE on broken code.
+                The Forge build gate will reject and block the workstream
+                otherwise.
 
-            {{testScopeSection}}
+                {{testScopeSection}}
 
-            ## Don't run git yourself
-            DO NOT run `git add`, `git commit`, `git push`, `git stash`,
-            `git reset`, or any other git command that mutates state.
-            Forge stages, commits, and pushes your changes for you after
-            the evaluator scores the work. Just leave your edits as
-            uncommitted changes in the worktree -- that's all Forge needs.
-            (You may use read-only git commands like `git log`, `git diff`,
-            `git blame` if they help you understand existing code.)
+                ## Don't run git yourself
+                DO NOT run `git add`, `git commit`, `git push`, `git stash`,
+                `git reset`, or any other git command that mutates state.
+                Forge stages, commits, and pushes your changes for you after
+                the evaluator scores the work. Just leave your edits as
+                uncommitted changes in the worktree -- that's all Forge needs.
+                (You may use read-only git commands like `git log`, `git diff`,
+                `git blame` if they help you understand existing code.)
 
-            ## Add a `.gitignore` if this is a from-scratch project
-            If this workstream is bootstrapping a new project (creating
-            `Cargo.toml` / `package.json` / `pyproject.toml` / `*.csproj`
-            in a previously empty repo), also write a `.gitignore` at the
-            repo root covering the toolchain's generated output (e.g.
-            `target/` for Rust, `node_modules/` and `dist/` for Node,
-            `bin/` and `obj/` for .NET, `__pycache__/` and `.venv/` for
-            Python). Forge skips a small builtin list of known artifact
-            dirs as a safety net, but a real `.gitignore` is the source
-            of truth and keeps the PR diff focused on real source.
+                ## Add a `.gitignore` if this is a from-scratch project
+                If this workstream is bootstrapping a new project (creating
+                `Cargo.toml` / `package.json` / `pyproject.toml` / `*.csproj`
+                in a previously empty repo), also write a `.gitignore` at the
+                repo root covering the toolchain's generated output (e.g.
+                `target/` for Rust, `node_modules/` and `dist/` for Node,
+                `bin/` and `obj/` for .NET, `__pycache__/` and `.venv/` for
+                Python). Forge skips a small builtin list of known artifact
+                dirs as a safety net, but a real `.gitignore` is the source
+                of truth and keeps the PR diff focused on real source.
 
-            ## Your task
-            Produce the source-code changes that implement this workstream per
-            the detailed requirements above. Use real implementation -- types,
-            methods, tests -- not placeholders. Follow the repository's
-            existing conventions, naming, and project layout.
+                ## Your task
+                Produce the source-code changes that implement this workstream per
+                the detailed requirements above. Use real implementation -- types,
+                methods, tests -- not placeholders. Follow the repository's
+                existing conventions, naming, and project layout.
 
-            ## How to deliver
-            Edit and create files in place inside your working directory
-            (which is the git worktree root). Forge picks up every changed
-            file via `git status` after you finish, so you don't need to
-            "copy results to a workspace" -- there is no separate workspace.
-            Reply `DONE` when finished.
+                ## How to deliver
+                Edit and create files in place inside your working directory
+                (which is the git worktree root). Forge picks up every changed
+                file via `git status` after you finish, so you don't need to
+                "copy results to a workspace" -- there is no separate workspace.
+                Reply `DONE` when finished.
 
-            {{BackgroundWaitSection}}
+                {{BackgroundWaitSection}}
 
-            ## Working notes -- REQUIRED before `DONE`
-            Before replying `DONE`, write a markdown file at the relative
-            path `.forge/iter-notes.md` capturing THIS iteration's
-            reflection. Each iter runs in a fresh agent session with no
-            memory of what you read, edited, or decided last iter; this
-            file is how you talk to your future self.
+                ## Working notes -- REQUIRED before `DONE`
+                Before replying `DONE`, write a markdown file at the relative
+                path `.forge/iter-notes.md` capturing THIS iteration's
+                reflection. Each iter runs in a fresh agent session with no
+                memory of what you read, edited, or decided last iter; this
+                file is how you talk to your future self.
 
-            **Forge keeps a history for you.** After every iter, Forge
-            archives the current file to `.forge/notes/iter-{N}.md` and
-            on the next iter prepends the FULL HISTORY (newest first,
-            with `### Iteration N` headers, capped at ~16 KB) into your
-            prompt under `## Notes from prior iteration(s)`. You do NOT
-            need to re-paste prior decisions or dead ends into this
-            iter's file -- Forge stitches them in automatically. Just
-            overwrite `.forge/iter-notes.md` with what's NEW or CHANGED
-            this turn; never try to "carry forward" prior content
-            manually (it'll be duplicated by Forge).
+                **Forge keeps a history for you.** After every iter, Forge
+                archives the current file to `.forge/notes/iter-{N}.md` and
+                on the next iter prepends the FULL HISTORY (newest first,
+                with `### Iteration N` headers, capped at ~16 KB) into your
+                prompt under `## Notes from prior iteration(s)`. You do NOT
+                need to re-paste prior decisions or dead ends into this
+                iter's file -- Forge stitches them in automatically. Just
+                overwrite `.forge/iter-notes.md` with what's NEW or CHANGED
+                this turn; never try to "carry forward" prior content
+                manually (it'll be duplicated by Forge).
 
-            Keep it terse, bullets not prose, ~50 lines max. Cover what
-            actually happened THIS iter:
-              - **Files touched this iter**: paths + one-line "what changed".
-              - **Decisions made this iter**: e.g. "chose
-                `Mutex<RaftState>` over `RwLock` because writes dominate";
-                why each non-obvious choice. Reference earlier-iter
-                decisions only when you REVISED them.
-              - **Dead ends tried this iter**: approaches that did not
-                work this turn. (Prior iters' dead ends are visible to
-                you under "Notes from prior iterations" -- don't repeat
-                them; just add new ones.)
-              - **Open questions surfaced this iter**: anything new you
-                needed but could not determine.
-              - **What's still left**: short next-iter to-do list so the
-                next session can pick up where this one ended.
+                Keep it terse, bullets not prose, ~50 lines max. Cover what
+                actually happened THIS iter:
+                  - **Files touched this iter**: paths + one-line "what changed".
+                  - **Decisions made this iter**: e.g. "chose
+                    `Mutex<RaftState>` over `RwLock` because writes dominate";
+                    why each non-obvious choice. Reference earlier-iter
+                    decisions only when you REVISED them.
+                  - **Dead ends tried this iter**: approaches that did not
+                    work this turn. (Prior iters' dead ends are visible to
+                    you under "Notes from prior iterations" -- don't repeat
+                    them; just add new ones.)
+                  - **Plan gaps found this iter**: anything the plan does not
+                    settle (also reported under `## Plan Gaps`).
+                  - **What's still left**: short next-iter to-do list so the
+                    next session can pick up where this one ended.
 
-            The `.forge/` dir is excluded from the worktree's git index --
-            these notes never land in commits.
+                The `.forge/` dir is excluded from the worktree's git index --
+                these notes never land in commits.
 
-            ## How to handle PRIOR EVALUATOR / REVIEW FEEDBACK -- CRITICAL
-            When you're iterating on a workstream (iter ≥ 2), the
-            evaluator's previous `## Still needs improvement` list is
-            prepended to this prompt under "## LATEST evaluator feedback".
-            Each item in that list is formatted as a markdown CHECKBOX
-            (`- [ ] N. <description>`). Score regression and "fix one
-            place, break another" failures most commonly come from
-            localized edits that miss doc-wide blast radius OR from
-            silently skipping items. To avoid both:
+                ## How to handle PRIOR EVALUATOR / REVIEW FEEDBACK -- CRITICAL
+                When you're iterating on a workstream (iter ≥ 2), the
+                evaluator's previous `## Still needs improvement` list is
+                prepended to this prompt under "## LATEST evaluator feedback".
+                Each item in that list is formatted as a markdown CHECKBOX
+                (`- [ ] N. <description>`). Score regression and "fix one
+                place, break another" failures most commonly come from
+                localized edits that miss doc-wide blast radius OR from
+                silently skipping items. To avoid both:
 
-            1. **Copy every checkbox into your Change Summary and check
-               each one off.** Add an explicit `### Prior feedback
-               resolution` subsection in your `## Change Summary` that
-               mirrors EVERY `- [ ]` item from the evaluator's prior
-               list. For each item, replace `- [ ]` with `- [x]` AND
-               append one of:
-                 - `FIXED -- <commit / file:line / test name> -- <one-line description of the fix>`
-                 - `DEFERRED -- <reason it's deferred and which workstream / iter will handle it>`
-                   (only when you genuinely can't fix it this iter)
-               Every checkbox MUST be marked `[x]`. An unchecked `- [ ]`
-               in your summary signals you skipped the item. The
-               evaluator will hold you below pass and the convergence
-               detector exits the loop after 3-5 iters of skipping.
+                1. **Copy every checkbox into your Change Summary and check
+                   each one off.** Add an explicit `### Prior feedback
+                   resolution` subsection in your `## Change Summary` that
+                   mirrors EVERY `- [ ]` item from the evaluator's prior
+                   list. For each item, replace `- [ ]` with `- [x]` AND
+                   append one of:
+                     - `FIXED -- <commit / file:line / test name> -- <one-line description of the fix>`
+                     - `DEFERRED -- <reason it's deferred and which workstream / iter will handle it>`
+                       (only when you genuinely can't fix it this iter)
+                   Every checkbox MUST be marked `[x]`. An unchecked `- [ ]`
+                   in your summary signals you skipped the item. The
+                   evaluator will hold you below pass and the convergence
+                   detector exits the loop after 3-5 iters of skipping.
 
-               Example:
-                 Evaluator said:  `- [ ] 1. HttpMetricsHandler.cs:42 still buffers; should stream`
-                 Your summary:    `- [x] 1. FIXED -- HttpMetricsHandler.cs:42 -- replaced ReadAsync into MemoryStream with CopyToAsync; added test ServerSentEventsStreamingTest.NoBuffering`
+                   Example:
+                     Evaluator said:  `- [ ] 1. HttpMetricsHandler.cs:42 still buffers; should stream`
+                     Your summary:    `- [x] 1. FIXED -- HttpMetricsHandler.cs:42 -- replaced ReadAsync into MemoryStream with CopyToAsync; added test ServerSentEventsStreamingTest.NoBuffering`
 
-            2. **Repo-wide audit with LITERAL grep -- show actual output.**
-               When your edit renames a type, method, field, config key,
-               or feature flag, you MUST verify by running
-               `grep -rnF "<EXACT symbol from the BEFORE state>" src/ tests/`
-               and PASTE THE ACTUAL OUTPUT in your `[x] FIXED` line --
-               NOT a regex pattern you invent, NOT a paraphrase. The
-               literal `grep -F` with the exact pre-edit symbol is the
-               only verification that doesn't produce false positives.
+                2. **Repo-wide audit with LITERAL grep -- show actual output.**
+                   When your edit renames a type, method, field, config key,
+                   or feature flag, you MUST verify by running
+                   `grep -rnF "<EXACT symbol from the BEFORE state>" src/ tests/`
+                   and PASTE THE ACTUAL OUTPUT in your `[x] FIXED` line --
+                   NOT a regex pattern you invent, NOT a paraphrase. The
+                   literal `grep -F` with the exact pre-edit symbol is the
+                   only verification that doesn't produce false positives.
 
-               Required format inside the resolution checklist:
-                 `[x] N. FIXED -- <file:line> -- <description>. Verification:`
-                 ```
-                 $ grep -rnF "OldSymbolName" src/ tests/
-                 (empty -- symbol fully removed)
-                 ```
+                   Required format inside the resolution checklist:
+                     `[x] N. FIXED -- <file:line> -- <description>. Verification:`
+                     ```
+                     $ grep -rnF "OldSymbolName" src/ tests/
+                     (empty -- symbol fully removed)
+                     ```
 
-               When SOME hits remain by design (e.g. a backward-compat
-               adapter), paste them and explain:
-                 ```
-                 $ grep -rnF "OldSymbolName" src/ tests/
-                 src/Compat.cs:23: // legacy alias kept for downstream consumers
-                 ```
+                   When SOME hits remain by design (e.g. a backward-compat
+                   adapter), paste them and explain:
+                     ```
+                     $ grep -rnF "OldSymbolName" src/ tests/
+                     src/Compat.cs:23: // legacy alias kept for downstream consumers
+                     ```
 
-               Rules:
-                 - Use `grep -rnF` (fixed-string, recursive, with line numbers),
-                   never plain `grep` or `grep -E`.
-                 - The symbol/string is the EXACT identifier from the
-                   code BEFORE your edit.
-                 - Paste actual output verbatim. Empty output = `(empty)`.
-                 - The build gate catches compile failures but NOT silent
-                   stale references (e.g. a test asserting the old name
-                   in a string literal, a YAML config still pointing at
-                   the old key) -- only an exhaustive `grep -F` catches those.
+                   Rules:
+                     - Use `grep -rnF` (fixed-string, recursive, with line numbers),
+                       never plain `grep` or `grep -E`.
+                     - The symbol/string is the EXACT identifier from the
+                       code BEFORE your edit.
+                     - Paste actual output verbatim. Empty output = `(empty)`.
+                     - The build gate catches compile failures but NOT silent
+                       stale references (e.g. a test asserting the old name
+                       in a string literal, a YAML config still pointing at
+                       the old key) -- only an exhaustive `grep -F` catches those.
 
-            3. **Verify the tests around your change pass, not just the
-               file you edited.** Before DONE, run the tests of every
-               project / package you changed (`dotnet test
-               {project}.csproj`, `go test ./that/pkg/...`). A change
-               that fixes the immediate ask but breaks a sibling test
-               regresses the workstream's score (and trips the
-               build/test gate). Do NOT run the repository's whole suite
-               for this -- Forge's gates do that after your turn.
+                3. **Verify the tests around your change pass, not just the
+                   file you edited.** Before DONE, run the tests of every
+                   project / package you changed (`dotnet test
+                   {project}.csproj`, `go test ./that/pkg/...`). A change
+                   that fixes the immediate ask but breaks a sibling test
+                   regresses the workstream's score (and trips the
+                   build/test gate). Do NOT run the repository's whole suite
+                   for this -- Forge's gates do that after your turn.
 
-            4. **If a checkbox you marked `[x] FIXED` in iter N re-appears
-               as `- [ ]` in iter N+1's evaluator feedback**, your prior
-               fix did NOT work. Stop trying the same edit shape. Try a
-               structural change instead: split the change across files,
-               raise it as an Open Question for operator clarification,
-               or ask the operator to pin a decision. Three consecutive
-               iters of the same checkbox flipping back to `[ ]` trips
-               the convergence detector and stalls the workstream.
+                4. **If a checkbox you marked `[x] FIXED` in iter N re-appears
+                   as `- [ ]` in iter N+1's evaluator feedback**, your prior
+                   fix did NOT work. Stop trying the same edit shape. Try a
+                   structural change instead: split the change across files,
+                   report it under `## Plan Gaps` when the plan itself is wrong
+                   or silent, or ask the operator to pin a decision. Three consecutive
+                   iters of the same checkbox flipping back to `[ ]` trips
+                   the convergence detector and stalls the workstream.
 
-            ## Open questions -- structured (REQUIRED when you have any)
-            If the workstream brief left ambiguity that forced you to guess
-            (API shape, dependency choice, error-handling convention, naming),
-            emit a fenced JSON block before `DONE` so the operator can answer
-            via the wizard and the next iteration gets a definitive answer:
+                ## You cannot ask questions -- report plan gaps instead
+                Every question about this story was asked in the plan phase, and
+                the operator's decisions are in the plan (the implementation plan's
+                `# Prerequisites and Decisions` section and its stages) and in the
+                decision pins and answers above. Do not ask the operator anything
+                and do not emit an `## Open Questions` block.
 
-            ```json open-questions
-            { "openQuestions": [
-                { "id": "<short-stable-slug>", "text": "<question>", "type": "choice", "choices": ["A","B","C"],
-                  "explanation": "<2-4 sentence plain-language explanation of the question + any domain terms/acronyms>",
-                  "choiceAnalysis": [
-                    { "choice": "A", "pros": ["<short pro>", "..."], "cons": ["<short con>", "..."] },
-                    { "choice": "B", "pros": ["..."], "cons": ["..."] },
-                    { "choice": "C", "pros": ["..."], "cons": ["..."] }
-                  ],
-                  "recommendation": "A",
-                  "recommendationRationale": "<why you recommend A, 1-3 sentences>" }
-            ] }
-            ```
-            For EVERY question ALSO include `explanation` (define the terms — the
-            operator may lack your context), `recommendation` (one of your
-            `choices`, verbatim), `recommendationRationale`, and `choiceAnalysis`
-            — ONE entry per option with concise `pros` and `cons` arrays (one
-            short phrase each, not paragraphs). These power the operator's
-            "Explain" popup (rendered as a pros/cons table), so make them
-            self-contained — do not assume the operator has read the diff.
+                When the plan genuinely does not settle something this stage needs
+                -- a prerequisite nobody in the plan provides (a lab reservation or
+                lease, a change in another repository, a credential), a value or
+                path the plan leaves undecided, a plan constraint the workspace
+                shows is stale, or work this stage depends on that no stage owns --
+                do NOT guess and do NOT work around it. End your output with:
 
-            Rules:
-            {{QuestionOptionsRule}}
-            {{QuestionParkRule}}
-            - The evaluator will hold you below pass while any unanswered
-              question exists for this workstream.
-            """;
+                ## Plan Gaps
+                - <what is missing or undecided; where the plan is silent or wrong
+                  (doc and section); the evidence you found; what the plan must
+                  settle for this stage to finish>
 
-        var evaluatorPrompt = $$"""
-            You are scoring the Engineer agent's implementation of workstream
-            `{{workstream.Id}}` (story `{{spawn.StoryId}}`).
+                Forge then pauses this workstream (only this one), revises the
+                implementation plan with your gaps (the operator answers any
+                questions there), and resumes this workstream once the revised
+                plan merges. Report a gap only for something the plan must decide:
+                a build break, a failing test, or work inside this stage's scope is
+                yours to fix, never a plan gap.
 
-            ## Workstream
-            **{{workstream.Name}}** -- {{workstream.Summary}}
+                ## A step that is the operator's and not done is not a plan gap
+                When the plan already names the step that blocks you as the
+                operator's (renew a lab reservation or lease, land or release a
+                change in another repository, provide a credential) and it simply
+                has not been done, the plan is right and revising it cannot help.
+                Finish and commit everything you can do without it, then end your
+                output with:
 
-            ## Detailed requirements
-            {{workItemDescription}}
-            {{attachmentPromptSection}}
-            ## Story
-            {{spawn.StoryTitle}}
-            {{NonEmpty(spawn.StoryDescription)}}
+                ## Waiting On Operator
+                - <the operator step, where the plan names it (doc and section),
+                  and the evidence it is not done, e.g. the command you ran and
+                  its output>
 
-            ## Your job
-            Read every file the engineer wrote inside the working directory
-            (use your read-only tools -- view, ls, grep). Do NOT modify
-            anything; do NOT commit; do NOT push.
+                Forge stalls only this workstream and shows the operator the step;
+                it resumes at your next iteration when they have done it and click
+                Retry. Never report the same step under `## Plan Gaps`.
+                """;
 
-            Score on:
-            - Real implementation vs placeholder/scaffolding (types, methods,
-              tests must be substantive).
-            - Adherence to the detailed requirements above (language, contracts,
-              naming conventions, deliverables specified).
-            - Coverage of the workstream's stated goals + acceptance criteria.
-            - Internal consistency with the story description and the merged
-              planning artifacts on `main` (architecture.md / implementation-plan.md).
-            - Obvious bugs, missing error paths, untested edge cases.
+            var evaluatorPrompt = $$"""
+                You are scoring the Engineer agent's implementation of workstream
+                `{{workstream.Id}}` (story `{{spawn.StoryId}}`).
 
-            The `.forge/` directory (`iter-notes.md`, `memory/*`) and an empty
-            `.forge-attachments/` are private iteration scratch -- NOT
-            requirements, deliverables, operator artifacts, or workstream state.
-            Never raise a missing-file, missing-artifact, or "state failed"
-            finding from them. Score only the changed source and test files.
+                ## Workstream
+                **{{stageName}}** -- {{stageSummary}}
 
-            ## VERIFY THE GENERATOR'S `[x] FIXED` CLAIMS -- REQUIRED FOR ITER ≥ 2
-            DO NOT TRUST the generator's `### Prior feedback resolution`
-            block at face value. For each `[x] N. FIXED -- … grep -rnF "<phrase>"`
-            claim in the generator's reply, you MUST independently verify
-            against the actual code:
+                ## Detailed requirements
+                {{stageDescription}}
+                {{attachmentPromptSection}}
+                ## Story
+                {{spawn.StoryTitle}}
+                {{NonEmpty(spawn.StoryDescription)}}
 
-            1. Extract the literal phrase from the generator's claim
-               (the quoted string after `grep -rnF`).
-            2. Run `grep -rnF "<phrase>" src/ tests/` (via your shell).
-            3. If your grep returns any hits the generator did NOT
-               explicitly acknowledge, the claim is FALSE-VERIFIED.
-            4. For every falsely-verified `[x]` claim, add a NEW
-               checkbox to your "Still needs improvement" list with the
-               literal grep evidence:
+                ## Your job
+                Read every file the engineer wrote inside the working directory
+                (use your read-only tools -- view, ls, grep). Do NOT modify
+                anything; do NOT commit; do NOT push.
 
-                 `- [ ] N. UNVERIFIED CLAIM -- generator marked item N as
-                  [x] FIXED with grep-checked: "<their pattern>", but
-                  actual grep -rnF "<phrase>" src/ tests/ shows: <paste
-                  the hit line(s)>. Fix the missed reference and re-verify.`
+                Score on:
+                - Real implementation vs placeholder/scaffolding (types, methods,
+                  tests must be substantive).
+                - Adherence to the detailed requirements above (language, contracts,
+                  naming conventions, deliverables specified).
+                - Coverage of the workstream's stated goals + acceptance criteria.
+                - Internal consistency with the story description and the merged
+                  planning artifacts on `main` (architecture.md / implementation-plan.md).
+                - Obvious bugs, missing error paths, untested edge cases.
 
-            The build gate catches compile failures but NOT silent stale
-            references (e.g. a test asserting the old name in a string
-            literal, a YAML config still pointing at the old key). Your
-            independent re-grep is the only way to catch these.
+                The `.forge/` directory (`iter-notes.md`, `memory/*`) and an empty
+                `.forge-attachments/` are private iteration scratch -- NOT
+                requirements, deliverables, operator artifacts, or workstream state.
+                Never raise a missing-file, missing-artifact, or "state failed"
+                finding from them. Score only the changed source and test files.
 
-            ## Open-questions hard gate
-            If the engineer surfaced open questions in their
-            `## Open Questions` JSON block AND the operator hasn't answered
-            them yet, you MUST score below pass and return verdict `iterate`.
-            Server-side gate enforces this regardless; your verdict needs to
-            match so the iteration history reads correctly.
+                ## VERIFY THE GENERATOR'S `[x] FIXED` CLAIMS -- REQUIRED FOR ITER ≥ 2
+                DO NOT TRUST the generator's `### Prior feedback resolution`
+                block at face value. For each `[x] N. FIXED -- … grep -rnF "<phrase>"`
+                claim in the generator's reply, you MUST independently verify
+                against the actual code:
 
-            ## CONSTRAINT FRESHNESS CHECK BEFORE FLAGGING DRIFT
-            Before flagging the impl as "drifts from the plan / spec /
-            requirements", verify the **plan constraint is still consistent
-            with the workspace's current reality**. The plan is a SNAPSHOT
-            in time; sibling stages of the same story may have moved the
-            ground truth past it (new migrations, new ENUM values, new
-            tables) without the plan being updated. When that happens, the
-            engineer cannot satisfy both "honor the literal pin" AND "make
-            real tests pass" — and the right escalation is to stop the
-            iteration and ask the operator, not to keep iterating against
-            a broken contract.
+                1. Extract the literal phrase from the generator's claim
+                   (the quoted string after `grep -rnF`).
+                2. Run `grep -rnF "<phrase>" src/ tests/` (via your shell).
+                3. If your grep returns any hits the generator did NOT
+                   explicitly acknowledge, the claim is FALSE-VERIFIED.
+                4. For every falsely-verified `[x]` claim, add a NEW
+                   checkbox to your "Still needs improvement" list with the
+                   literal grep evidence:
 
-            Apply this check for every plan-derived constraint you would
-            cite as a "Still needs improvement" item:
+                     `- [ ] N. UNVERIFIED CLAIM -- generator marked item N as
+                      [x] FIXED with grep-checked: "<their pattern>", but
+                      actual grep -rnF "<phrase>" src/ tests/ shows: <paste
+                      the hit line(s)>. Fix the missed reference and re-verify.`
 
-            1. **Identify the plan constraint.** Quote it verbatim from
-               the plan doc (e.g. *"`implementation-plan.md` Stage 6.4
-               step 2 — `applies migrations 0001..0034`"*).
-            2. **Verify against workspace reality.** Use your read-only
-               tools to check the actual state. For migration pins:
-               `ls services/*/migrations/ | sort | tail -5` (or the
-               repo-appropriate equivalent). For closed sets / ENUM
-               assertions: grep the actual ENUM declarations. For
-               enumerations ("every `pri_*` knob"): list the actual set
-               in code.
-            3. **If reality EXCEEDS the plan constraint** (e.g. disk has
-               migration `0038` but the pin says `0001..0034`; ENUM has
-               a value the plan's closed-set doesn't list; the actual
-               `pri_*` knob set is larger than the plan enumerates), the
-               constraint is **STALE**. DO NOT add the resulting impl
-               deviation to "Still needs improvement" as if it were the
-               engineer's bug. Instead emit a structured open question
-               so the orchestrator routes it to the operator:
+                The build gate catches compile failures but NOT silent stale
+                references (e.g. a test asserting the old name in a string
+                literal, a YAML config still pointing at the old key). Your
+                independent re-grep is the only way to catch these.
 
-               ```json open-questions
-               { "openQuestions": [
-                   {
-                     "id": "stale-plan-constraint-<short-slug>",
-                     "text": "Plan constraint `<verbatim pin>` in `<doc>` <section> appears stale: workspace evidence shows <counter-evidence with file path>. Should the plan be updated (operator-approved) to <proposed new value>, OR should the impl narrow its scope to honor the original pin?",
-                     "type": "choice",
-                     "choices": ["Update the plan to <proposed value>", "Keep the original pin; narrow the impl"],
-                     "explanation": "<explain the stale pin, the counter-evidence, and what each option means — define any terms the operator may not know>",
-                     "choiceAnalysis": [
-                       { "choice": "Update the plan to <proposed value>", "pros": ["<short pro>"], "cons": ["<short con>"] },
-                       { "choice": "Keep the original pin; narrow the impl", "pros": ["<short pro>"], "cons": ["<short con>"] }
-                     ],
-                     "recommendation": "<the option you recommend, verbatim>",
-                     "recommendationRationale": "<why, citing the evidence>"
-                   }
-               ] }
-               ```
+                ## Plan gaps, not questions
+                The engineer cannot ask the operator questions: when the plan does
+                not settle something the stage needs, they report it under
+                `## Plan Gaps` and Forge reopens the plan before you score. Never
+                call for an operator question in your notes.
 
-               Your verdict in this iteration MUST be `iterate` (not
-               `reject`) and `score` MUST stay ≥ 50 — the engineer is
-               correctly blocked on an external decision and shouldn't
-               be penalised as if they wrote bad code. Once the operator
-               answers, a future iter sees the resolved question and
-               proceeds.
-            4. **If reality MATCHES the plan constraint**, then the impl
-               IS drifting from a valid pin — keep the "Still needs
-               improvement" item and score normally. The engineer is at
-               fault.
+                ## CONSTRAINT FRESHNESS CHECK BEFORE FLAGGING DRIFT
+                Before flagging the impl as "drifts from the plan / spec /
+                requirements", verify the **plan constraint is still consistent
+                with the workspace's current reality**. The plan is a SNAPSHOT
+                in time; sibling stages of the same story may have moved the
+                ground truth past it (new migrations, new ENUM values, new
+                tables) without the plan being updated. When that happens, the
+                engineer cannot satisfy both "honor the literal pin" AND "make
+                real tests pass" — and the right escalation is to have the plan
+                corrected, not to keep iterating against a broken contract.
 
-            This check exists because of the 2026-06-04 pri-postgres
-            stall: `implementation-plan.md` Stage 6.4 pinned migrations
-            at `0001..0034`, but sibling stages of the same story had
-            already added migrations `0035..0038` to the worktree before
-            this workstream started. The engineer extended the gate to
-            head (correct against reality) and the evaluator looped for
-            5+ iterations flagging "contract drift" — which was real
-            against the literal plan text but unsatisfiable because the
-            plan text was stale. With this check, the evaluator would
-            have escalated on iter 1 instead of burning the workstream's
-            budget.
+                Apply this check for every plan-derived constraint you would
+                cite as a "Still needs improvement" item:
 
-            ## Output
+                1. **Identify the plan constraint.** Quote it verbatim from
+                   the plan doc (e.g. *"`implementation-plan.md` Stage 6.4
+                   step 2 — `applies migrations 0001..0034`"*).
+                2. **Verify against workspace reality.** Use your read-only
+                   tools to check the actual state. For migration pins:
+                   `ls services/*/migrations/ | sort | tail -5` (or the
+                   repo-appropriate equivalent). For closed sets / ENUM
+                   assertions: grep the actual ENUM declarations. For
+                   enumerations ("every `pri_*` knob"): list the actual set
+                   in code.
+                3. **If reality EXCEEDS the plan constraint** (e.g. disk has
+                   migration `0038` but the pin says `0001..0034`; ENUM has
+                   a value the plan's closed-set doesn't list; the actual
+                   `pri_*` knob set is larger than the plan enumerates), the
+                   constraint is **STALE**. DO NOT add the resulting impl
+                   deviation to "Still needs improvement" as if it were the
+                   engineer's bug. Instead add this item to "Still needs
+                   improvement", in this form:
 
-            Output **only** a fenced JSON block -- no prose outside it. Put
-            your full technical feedback inside the `notes` field. Structure
-            the `notes` content in this order:
-            1. **Improvements this iteration** -- bullet list. Include any
-               `[x] FIXED` claims you INDEPENDENTLY VERIFIED with your own
-               grep.
-            2. **Still needs improvement** -- emit a markdown CHECKBOX list,
-               one item per line, in this exact shape:
-                 `- [ ] 1. <atomic issue + file:line / function / test ref>`
-                 `- [ ] 2. <atomic issue + file:line / function / test ref>`
-                 `- [ ] 3. …`
-               Each checkbox starts `unchecked` (`[ ]`). The generator
-               echoes these checkboxes into its next-iteration Change
-               Summary and flips each to `[x]` with a FIXED / DEFERRED
-               note. Keep items atomic -- one issue per checkbox -- so the
-               generator can cleanly mark just one of them as fixed
-               without ambiguity.
+                     `- [ ] N. PLAN GAP -- plan constraint `<verbatim pin>` in
+                      `<doc>` <section> is stale: <counter-evidence with file
+                      path>. Report it under `## Plan Gaps` so the plan is
+                      corrected; do not change code to work around it.`
 
-               Include `UNVERIFIED CLAIM` items here whenever your
-               re-grep contradicts the generator's claim. Cite the
-               specific phrase and line(s) where your grep found hits.
+                   Your verdict in this iteration MUST be `iterate` (not
+                   `reject`) and `score` MUST stay ≥ 50 — the engineer is
+                   correctly blocked on the plan and shouldn't be penalised
+                   as if they wrote bad code. Their next turn reports the gap
+                   and Forge reopens the plan to settle it.
+                4. **If reality MATCHES the plan constraint**, then the impl
+                   IS drifting from a valid pin — keep the "Still needs
+                   improvement" item and score normally. The engineer is at
+                   fault.
 
-               When scoring iteration N+1, compare the prior iteration's
-               checkboxes against the actual code/tests as you see them.
-               Items the generator marked `[x] FIXED` but that are STILL
-               broken in the code MUST re-appear unchecked in your new
-               list with a brief evidence citation so the convergence
-               detector can see the regression.
+                This check exists because of the 2026-06-04 pri-postgres
+                stall: `implementation-plan.md` Stage 6.4 pinned migrations
+                at `0001..0034`, but sibling stages of the same story had
+                already added migrations `0035..0038` to the worktree before
+                this workstream started. The engineer extended the gate to
+                head (correct against reality) and the evaluator looped for
+                5+ iterations flagging "contract drift" — which was real
+                against the literal plan text but unsatisfiable because the
+                plan text was stale. With this check, the evaluator would
+                have escalated on iter 1 instead of burning the workstream's
+                budget.
 
-            3. **Why this score** -- two sentences max.
+                ## Output
 
-            Example shape:
+                Output **only** a fenced JSON block -- no prose outside it. Put
+                your full technical feedback inside the `notes` field. Structure
+                the `notes` content in this order:
+                1. **Improvements this iteration** -- bullet list. Include any
+                   `[x] FIXED` claims you INDEPENDENTLY VERIFIED with your own
+                   grep.
+                2. **Still needs improvement** -- emit a markdown CHECKBOX list,
+                   one item per line, in this exact shape:
+                     `- [ ] 1. <atomic issue + file:line / function / test ref>`
+                     `- [ ] 2. <atomic issue + file:line / function / test ref>`
+                     `- [ ] 3. …`
+                   Each checkbox starts `unchecked` (`[ ]`). The generator
+                   echoes these checkboxes into its next-iteration Change
+                   Summary and flips each to `[x]` with a FIXED / DEFERRED
+                   note. Keep items atomic -- one issue per checkbox -- so the
+                   generator can cleanly mark just one of them as fixed
+                   without ambiguity.
 
-            ```json
-            {
-              "score": 87,
-              "dims": { "correctness": 35, "quality": 22, "tests": 13, "scope": 9, "risk": 8 },
-              "verdict": "iterate",
-              "notes": "Improvements this iteration: ...  Still needs improvement: ...  Why this score: ..."
-            }
-            ```
+                   Include `UNVERIFIED CLAIM` items here whenever your
+                   re-grep contradicts the generator's claim. Cite the
+                   specific phrase and line(s) where your grep found hits.
 
-            Dimension caps (each dim must stay within these bounds -- values
-            outside the cap are silently clamped, which signals rubric drift
-            and reduces your authority):
-            - correctness: 0..40
-            - quality:     0..25
-            - tests:       0..15
-            - scope:       0..10
-            - risk:        0..10
-            The five dim caps sum to 100; `score` must equal their sum and
-            stay in 0..100.
+                   When scoring iteration N+1, compare the prior iteration's
+                   checkboxes against the actual code/tests as you see them.
+                   Items the generator marked `[x] FIXED` but that are STILL
+                   broken in the code MUST re-appear unchecked in your new
+                   list with a brief evidence citation so the convergence
+                   detector can see the regression.
 
-            STRICT JSON: double-quoted keys (`"score"`, not `score`), no
-            trailing commas, no `//` or `/* */` comments. If your JSON is
-            malformed your entire review is discarded and the iteration is
-            wasted.
+                3. **Why this score** -- two sentences max.
 
-            score >= 90 = pass, 70-89 = iterate (be specific in notes),
-            < 70 = reject.
-            """;
+                Example shape:
+
+                ```json
+                {
+                  "score": 87,
+                  "dims": { "correctness": 35, "quality": 22, "tests": 13, "scope": 9, "risk": 8 },
+                  "verdict": "iterate",
+                  "notes": "Improvements this iteration: ...  Still needs improvement: ...  Why this score: ..."
+                }
+                ```
+
+                Dimension caps (each dim must stay within these bounds -- values
+                outside the cap are silently clamped, which signals rubric drift
+                and reduces your authority):
+                - correctness: 0..40
+                - quality:     0..25
+                - tests:       0..15
+                - scope:       0..10
+                - risk:        0..10
+                The five dim caps sum to 100; `score` must equal their sum and
+                stay in 0..100.
+
+                STRICT JSON: double-quoted keys (`"score"`, not `score`), no
+                trailing commas, no `//` or `/* */` comments. If your JSON is
+                malformed your entire review is discarded and the iteration is
+                wasted.
+
+                score >= 90 = pass, 70-89 = iterate (be specific in notes),
+                < 70 = reject.
+                """;
+            return (generatorPrompt, evaluatorPrompt);
+        }
+
+        var (generatorPrompt, evaluatorPrompt) = BuildImplBriefs(workItemDescription, workstream.Name, workstream.Summary);
 
         // Phase 49 follow-up -- read the agent pair the orchestrator picked
         // at claim time (StorySpawnOrchestrator.ResolveImplPairAsync ran
@@ -5071,6 +4972,21 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             phaseTag: $"impl:{workstream.Id}",
             generatorPrompt: generatorPrompt,
             evaluatorPrompt: evaluatorPrompt,
+            // A plan revision merged while this loop runs (PlanGaps) is reconciled
+            // into the work item; the next iteration's generator and evaluator are
+            // briefed with the revised stage instead of the text the loop began with.
+            refreshPrompts: async rct =>
+            {
+                using var rscope = this.scopeFactory.CreateScope();
+                var rdb = rscope.ServiceProvider.GetRequiredService<ProductDbContext>();
+                var freshWi = await rdb.WorkItems.AsNoTracking().FirstOrDefaultAsync(w => w.Id == workstream.Id, rct);
+                var freshWs = await rdb.Workstreams.AsNoTracking().FirstOrDefaultAsync(w => w.Id == workstream.Id, rct);
+                var freshSummary = freshWs?.Summary ?? workstream.Summary;
+                var freshDescription = !string.IsNullOrEmpty(freshWi?.DescriptionMd)
+                    ? freshWi!.DescriptionMd
+                    : freshSummary ?? string.Empty;
+                return BuildImplBriefs(freshDescription, freshWs?.Name ?? workstream.Name, freshSummary);
+            },
             workspace: workspace,
             budget: implBudget,
             storyPoints: wsPoints,
@@ -8224,6 +8140,9 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // ceiling chasing an out-of-scope gate. Null (plan-doc / qa / review-fix
         // callers, or no resolvable targets) = guard disabled (fail-open).
         IReadOnlyList<string>? declaredTargets = null,
+        // Iterate again on a plan doc whose last verdict was pass: the plan was
+        // reopened for a gap implementation found (DeliverableLoopRequest.ReopenAfterPass).
+        bool reopenAfterPass = false,
         CancellationToken ct = default)
     {
         var prefix = CrewIdPrefix(team);
@@ -8606,20 +8525,16 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             }
         }
 
+        // When this iteration's generator read the steering directives: a "plan
+        // revised" notice it saw expires once the iteration's evaluator ran with it too.
+        DateTimeOffset? steeringReadAt = null;
+
         async Task<GeneratorRunOutput> GeneratorDelegate(int iter, string evalNotes, CancellationToken iterCt)
         {
             // 2026-06-23 — prove iter-to-iter progress to any contending drive so
             // a long-but-healthy multi-iter plan-doc run isn't mistaken for a
             // hang and force-recovered. No-op for non-plan-doc work items.
             RefreshPlanDocLockHeartbeat(workItemId);
-
-            // An answer that parks the work ("pause until the repair merges") stops
-            // the loop before any agent runs; the orchestrator stalls the workstream
-            // with the answer as its reason, and Retry resumes it.
-            if (isImplPhase && await ApplyParkAnswersAsync(this.scopeFactory, workItemId, iterCt) is { Count: > 0 } parks)
-            {
-                throw new ParkedByAnswerException(parks.Select(p => (p.ExternalId, p.Answer!.Trim())).ToList());
-            }
 
             // The briefs were built when the loop started; a plan edit since then
             // (the reconciler rewrites the work item) reaches the loop here, for
@@ -8775,9 +8690,9 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                             {
                                 "  1. Read the error output above. The compiler tells you the exact file, line, and reason.",
                                 "  2. Open the file at the line indicated and make the targeted fix.",
-                                "  3. If the error is in a file OUTSIDE your workstream's target list, it is STILL your responsibility to make the workspace build. NEVER raise an Open Question for a compile/build break -- fix it yourself.",
+                                "  3. If the error is in a file OUTSIDE your workstream's target list, it is STILL your responsibility to make the workspace build. NEVER report a plan gap for a compile/build break -- fix it yourself.",
                                 "  3a. If it is your own code (or a shared file you legitimately own), edit it (don't delete it) and fix it properly. If it is a SIBLING test/file owned by ANOTHER workstream that references a symbol a later impl removed or renamed (a stale contract), do NOT fabricate a stub of the missing symbol -- quarantine that file with a top-of-file `//go:build ignore` plus a comment naming the owning workstream that must re-author it, so the shared package compiles and sibling stages can run.",
-                                "  3b. Open Questions are ONLY for genuine design/scope DECISIONS an operator must make (e.g. 'absorb a future stage's feature here vs defer it'), never for unblocking a build.",
+                                "  3b. `## Plan Gaps` are ONLY for things the plan must decide (e.g. 'absorb a future stage's feature here vs defer it'), never for unblocking a build.",
                                 $"  4. Run `{gf.Command}` yourself before responding to confirm exit 0.",
                             }),
                     };
@@ -8822,6 +8737,10 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 }
                 if (hasEvalFeedback)
                 {
+                    // Only plan docs ask the operator; other work reports plan gaps.
+                    var escalation = workItemId.StartsWith("plan-doc:", StringComparison.Ordinal)
+                        ? "raised as an Open Question"
+                        : "reported under `## Plan Gaps`";
                     sb.AppendLine("╔══════════════════════════════════════════════════════════╗");
                     sb.AppendLine("║  EVALUATOR FEEDBACK -- STRICT PER-ITEM ATTENTION REQUIRED ║");
                     sb.AppendLine("╚══════════════════════════════════════════════════════════╝");
@@ -8849,12 +8768,12 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     sb.AppendLine("3. After your edits, write a `### Prior feedback resolution` block");
                     sb.AppendLine("   in your Iteration Summary listing EVERY numbered item:");
                     sb.AppendLine("     `1. FIXED -- added §X.Y field table; grep-checked no orphan refs`");
-                    sb.AppendLine("     `2. DEFERRED -- requires tech-spec edit; raised as Open Question`");
+                    sb.AppendLine($"     `2. DEFERRED -- requires tech-spec edit; {escalation}`");
                     sb.AppendLine("4. If a previously-FIXED item re-appears in the next iter's feedback,");
                     sb.AppendLine("   your fix was insufficient -- try a STRUCTURAL change (re-split the");
                     sb.AppendLine("   table, move the section, escalate as a pin) instead of another");
                     sb.AppendLine("   word-tweak. Repeating the same edit shape three times is a strong");
-                    sb.AppendLine("   signal you should defer with an Open Question.");
+                    sb.AppendLine($"   signal you should defer: {escalation}.");
                     sb.AppendLine();
                     sb.AppendLine("Iterations that lack a `### Prior feedback resolution` block, or that");
                     sb.AppendLine("silently skip numbered items, are wasting tokens. The evaluator can see");
@@ -8903,6 +8822,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             // next turn; a dismissed one drops out. Goes ABOVE everything else
             // (decision pins / gate feedback / brief) because it is the live
             // human supervisor's binding instruction.
+            steeringReadAt = DateTimeOffset.UtcNow;
             var operatorSteeringBlock = await BuildOperatorSteeringBlockAsync(this.scopeFactory, workItemId, iterCt);
             if (!string.IsNullOrEmpty(operatorSteeringBlock))
             {
@@ -10670,6 +10590,23 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     this.logger, workItemId, iter);
             }
 
+            // Both agents of this iteration have read any "plan revised" notice;
+            // it has done its job and leaves later prompts (PlanGaps.ExpireNoticesAsync).
+            if (steeringReadAt is { } readAt)
+            {
+                steeringReadAt = null;
+                try
+                {
+                    using var noticeScope = this.scopeFactory.CreateScope();
+                    var noticeDb = noticeScope.ServiceProvider.GetRequiredService<ProductDbContext>();
+                    await PlanGaps.ExpireNoticesAsync(noticeDb, workItemId, readAt, iterCt);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    this.logger?.LogWarning(ex, "{WorkItemId} iter {Iter}: could not expire the plan-revised notice; it shows once more.", workItemId, iter);
+                }
+            }
+
             return new EvaluatorRunOutput(
                 output.ToString(),
                 cost,
@@ -10908,7 +10845,11 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 EvaluatorCrewId: evalCrewId,
                 WorkItemPoints: storyPoints,
                 OnPassValidate: onPassValidate,
-                OnIterationCommit: onIterationCommit), ct);
+                OnIterationCommit: onIterationCommit,
+                // Questions belong to the plan phase: only plan docs may ask the
+                // operator; implementation and E2E work report plan gaps instead.
+                PlanGapsInsteadOfQuestions: !workItemId.StartsWith("plan-doc:", StringComparison.Ordinal),
+                ReopenAfterPass: reopenAfterPass), ct);
         }
         finally
         {
@@ -10954,6 +10895,26 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // operator answers via the conversation-tab wizard, the answer
         // endpoint fire-and-forgets a resume; the next call to RunAsync
         // sees unansweredCount == 0 and continues at iter N+1.
+        // The work found something the plan does not settle. The orchestrator
+        // reopens the plan and pauses the story's implementation until it merges.
+        if (string.Equals(result.FinalVerdict, DeliverableLoop.PlanGapVerdict, StringComparison.Ordinal))
+        {
+            this.logger?.LogInformation(
+                "{Phase} reported {Count} plan gap(s) at iter {Iter}; the plan is reopened to settle them.",
+                phaseTag, result.PlanGaps?.Count ?? 0, result.Iterations);
+            throw new PlanGapException(workItemId, result.PlanGaps ?? Array.Empty<string>());
+        }
+
+        // A step the plan names as the operator's is not done: only this workstream
+        // waits for the operator; the plan is not revised.
+        if (string.Equals(result.FinalVerdict, DeliverableLoop.OperatorWaitVerdict, StringComparison.Ordinal))
+        {
+            this.logger?.LogInformation(
+                "{Phase} waits on {Count} operator step(s) at iter {Iter}.",
+                phaseTag, result.OperatorWaits?.Count ?? 0, result.Iterations);
+            throw new OperatorStepPendingException(workItemId, result.OperatorWaits ?? Array.Empty<string>());
+        }
+
         if (string.Equals(result.FinalVerdict, "stalled-questions", StringComparison.OrdinalIgnoreCase))
         {
             this.logger?.LogInformation(
@@ -11458,23 +11419,9 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     {
         if (string.IsNullOrEmpty(workstream.PlanAnchor)) return string.Empty;
         var repo = await this.LookupRepoAsync(spawn.RepoId, ct);
-        // Phase 62 — read implementation-plan.md from its canonical
-        // per-doc branch in sequential mode (legacy shared `plan` branch
-        // in legacy mode). Matches ProduceDecompositionAsync above.
-        var planBranch = PlanDocStateHelpers.FindDocBranch(spawn, "implementation-plan");
-        var planPath = $"{StoryPaths.PlanDocDir(repo?.PlanDocBaseDir, spawn.StoryId)}/implementation-plan.md";
-        string? planMd;
-        try
-        {
-            planMd = await this.git.ReadFileAsync(repo, planBranch, planPath, ct);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            this.logger?.LogDebug(ex,
-                "Could not read implementation-plan.md for workstream {WsId}; skipping plan-stage extraction.",
-                workstream.Id);
-            return string.Empty;
-        }
+        // The plan branch while the plan PR is open, the base branch after it
+        // merged (the plan branch is deleted then). Same read as decomposition.
+        var (planMd, _) = await this.ReadImplementationPlanAsync(spawn, repo, ct);
         if (string.IsNullOrEmpty(planMd)) return string.Empty;
 
         // Stage anchors are written as `<a id="phase-X/stage-Y"></a>` (or

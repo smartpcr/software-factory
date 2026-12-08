@@ -1,0 +1,121 @@
+// -----------------------------------------------------------------------
+// <copyright file="PlanGapExtractor.cs" company="Microsoft Corp.">
+//     Copyright (c) Microsoft Corp. All rights reserved.
+// </copyright>
+// -----------------------------------------------------------------------
+
+namespace Forge.Api.Services;
+
+using System.Text.RegularExpressions;
+
+/// <summary>
+/// Reads the plan gaps an implementation agent reported. Questions belong to the
+/// plan phase: once implementation starts an agent cannot ask the operator, so
+/// when the plan does not settle something the stage needs (a prerequisite
+/// nobody owns, an undecided value or path), the agent reports it under a
+/// <c>## Plan Gaps</c> heading and Forge reopens the plan to settle it.
+///
+/// <para>An agent that writes <c>## Open Questions</c> out of habit is reporting
+/// the same thing, so those count as gaps too.</para>
+///
+/// <para>A step the plan already names as the operator's (renew a lab reservation,
+/// land a patch in another repository) that simply has not been done is not a plan
+/// gap: the agent reports it under <c>## Waiting On Operator</c>
+/// (<see cref="ExtractOperatorWaits"/>), and only that workstream stalls until the
+/// operator does it and clicks Retry. Revising the plan cannot do an operator's
+/// step; hci:HUB-E2E (2026-12-08) revised the plan for an expired reservation and
+/// the revision invented the renewal.</para>
+/// </summary>
+public static class PlanGapExtractor
+{
+    /// <summary>Longest gap text kept; the rest of a runaway bullet is cut.</summary>
+    internal const int MaxGapChars = 1500;
+
+    private static readonly Regex GapsHeading = new(
+        @"^#{1,6}\s*Plan\s+Gaps?\s*:?\s*$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Multiline);
+
+    private static readonly Regex OperatorWaitHeading = new(
+        @"^#{1,6}\s*Waiting\s+On\s+(?:The\s+)?Operator\s*:?\s*$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Multiline);
+
+    /// <summary>Where the gaps section ends: the next heading or a code fence.</summary>
+    private static readonly Regex NextHeading = new(
+        @"^(?:#{1,6}\s+\S|\s*```)",
+        RegexOptions.Compiled | RegexOptions.Multiline);
+
+    private static readonly Regex ListItem = new(
+        @"^\s*(?:\d{1,3}[\.\)]|[-*+])\s+",
+        RegexOptions.Compiled | RegexOptions.Multiline);
+
+    private static readonly Regex NoGap = new(
+        @"^(?:none|n/?a|no(?:ne)?\s+(?:plan\s+)?gaps?(?:\s+found)?|nothing(?:\s+to\s+report)?)[\s\.!_\-]*$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    /// <summary>
+    /// The gaps in <paramref name="generatorText"/>, one string each, in the order
+    /// written. Empty when the agent reported none.
+    /// </summary>
+    public static IReadOnlyList<string> Extract(string? generatorText)
+    {
+        if (string.IsNullOrWhiteSpace(generatorText)) return Array.Empty<string>();
+
+        var gaps = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var gap in FromSection(generatorText, GapsHeading))
+        {
+            if (seen.Add(gap)) gaps.Add(gap);
+        }
+
+        foreach (var question in OpenQuestionsExtractor.Extract(generatorText))
+        {
+            var text = Clean(question.Text);
+            if (text.Length > 0 && seen.Add(text)) gaps.Add(text);
+        }
+
+        return gaps;
+    }
+
+    /// <summary>
+    /// The operator steps <paramref name="generatorText"/> reports as named by the plan
+    /// but not done yet, one string each, in the order written. Empty when none.
+    /// </summary>
+    public static IReadOnlyList<string> ExtractOperatorWaits(string? generatorText)
+    {
+        if (string.IsNullOrWhiteSpace(generatorText)) return Array.Empty<string>();
+        return FromSection(generatorText, OperatorWaitHeading).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private static IEnumerable<string> FromSection(string text, Regex headingPattern)
+    {
+        var heading = headingPattern.Match(text);
+        if (!heading.Success) yield break;
+
+        var start = heading.Index + heading.Length;
+        var next = NextHeading.Match(text, start);
+        var body = text[start..(next.Success ? next.Index : text.Length)];
+
+        var items = ListItem.Matches(body);
+        if (items.Count == 0)
+        {
+            var whole = Clean(body);
+            if (whole.Length > 0) yield return whole;
+            yield break;
+        }
+
+        for (var i = 0; i < items.Count; i++)
+        {
+            var from = items[i].Index + items[i].Length;
+            var to = i + 1 < items.Count ? items[i + 1].Index : body.Length;
+            var item = Clean(body[from..to]);
+            if (item.Length > 0) yield return item;
+        }
+    }
+
+    private static string Clean(string raw)
+    {
+        var text = Regex.Replace(raw, @"\s+", " ").Trim();
+        if (text.Length == 0 || NoGap.IsMatch(text)) return string.Empty;
+        return text.Length > MaxGapChars ? text[..MaxGapChars].TrimEnd() + "…" : text;
+    }
+}

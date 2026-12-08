@@ -1,0 +1,260 @@
+// -----------------------------------------------------------------------
+// <copyright file="PlanGaps.cs" company="Microsoft Corp.">
+//     Copyright (c) Microsoft Corp. All rights reserved.
+// </copyright>
+// -----------------------------------------------------------------------
+
+namespace Forge.Api.Services.Stories;
+
+using Forge.Api.Persistence;
+using Microsoft.EntityFrameworkCore;
+
+/// <summary>
+/// Settles, in the implementation plan, what implementation finds the plan does not
+/// settle. Questions belong to the plan phase: implementation agents cannot ask the
+/// operator, so a gap one reports (<see cref="PlanGapException"/>) goes to
+/// implementation-plan.md instead of becoming a question or a stage added mid-run.
+///
+/// <para>Only the workstream that found the gap waits. <see cref="RecordAsync"/>
+/// records each gap as a steering directive on the implementation plan's work item
+/// (an <see cref="OperatorPromptRow"/> by <see cref="Author"/>, which both plan agents
+/// read on every iteration and the evaluator scores against), pauses that workstream,
+/// and clears the plan's PR so the orchestrator revises the doc while every other
+/// workstream keeps going. The plan agents may ask the operator questions there.</para>
+///
+/// <para>When the revision merged into the base branch, <see cref="FinishAsync"/>
+/// dismisses the gaps, resumes the waiting workstreams, and leaves each other active
+/// workstream a "plan revised" notice (by <see cref="RevisedAuthor"/>) in its next
+/// prompt, which <see cref="ExpireNoticesAsync"/> removes once one iteration's generator
+/// and evaluator have both read it. At the start of their next iteration those
+/// workstreams also merge the base into their branch and rebuild their brief from the
+/// reconciled stage, so the revision reaches them without disturbing a turn in progress.</para>
+/// </summary>
+public static class PlanGaps
+{
+    /// <summary><see cref="OperatorPromptRow.CreatedBy"/> of a plan gap.</summary>
+    public const string Author = "forge:plan-gap";
+
+    /// <summary><see cref="OperatorPromptRow.CreatedBy"/> of the notice that the plan was revised.</summary>
+    public const string RevisedAuthor = "forge:plan-revised";
+
+    /// <summary>Start of the stall reason on a workstream waiting for the plan; marks it for <see cref="FinishAsync"/>.</summary>
+    public const string WaitingReasonPrefix = "Waiting for the plan";
+
+    /// <summary>Start of the spawn's LastError while a gap is open; the swarm banner shows it as a soft block.</summary>
+    public const string SpawnNotePrefix = "Plan reopened";
+
+    /// <summary>The implementation plan's work item: where gaps are recorded and which plan doc is revised.</summary>
+    public static string DocWorkItemId(string spawnId) => $"plan-doc:{spawnId}:implementation-plan.md";
+
+    /// <summary>What <see cref="RecordAsync"/> did.</summary>
+    /// <param name="Recorded">False when the story's plan cannot be revised this way (a legacy single-branch plan).</param>
+    public sealed record RecordResult(bool Recorded);
+
+    /// <summary>What <see cref="FinishAsync"/> did.</summary>
+    /// <param name="Resumed">The workstreams that were waiting for the plan.</param>
+    /// <param name="Notified">The other active workstreams told the plan changed.</param>
+    public sealed record FinishResult(IReadOnlyList<string> Resumed, IReadOnlyList<string> Notified);
+
+    /// <summary>True when <paramref name="spawnId"/> has a gap not yet settled.</summary>
+    public static Task<bool> HasOpenAsync(ProductDbContext db, string spawnId, CancellationToken ct)
+    {
+        var docId = DocWorkItemId(spawnId);
+        return db.OperatorPrompts.AnyAsync(p => p.WorkstreamId == docId && p.CreatedBy == Author && p.DismissedAt == null, ct);
+    }
+
+    /// <summary>
+    /// True when <paramref name="docWorkItemId"/> has a plan gap, not yet dismissed,
+    /// recorded after <paramref name="since"/> (its last passing iteration).
+    /// </summary>
+    public static async Task<bool> OpenSinceAsync(ProductDbContext db, string docWorkItemId, DateTimeOffset since, CancellationToken ct)
+    {
+        // SQLite cannot compare DateTimeOffset in SQL; a doc has few prompts.
+        var open = await db.OperatorPrompts.AsNoTracking()
+            .Where(p => p.WorkstreamId == docWorkItemId && p.CreatedBy == Author && p.DismissedAt == null)
+            .Select(p => p.CreatedAt)
+            .ToListAsync(ct);
+        return open.Any(at => at > since);
+    }
+
+    /// <summary>The steering text a plan agent reads for one gap.</summary>
+    public static string Body(string workstreamName, string? planAnchor, string gap) =>
+        $"PLAN GAP found during implementation of stage \"{workstreamName}\""
+        + (string.IsNullOrEmpty(planAnchor) ? string.Empty : $" ({planAnchor})")
+        + $": {gap}\n"
+        + "That stage waits until this revision merges; the other stages keep going. Settle the gap in "
+        + "implementation-plan.md: record the decision or the prerequisite and whose step it is under "
+        + "`# Prerequisites and Decisions`, correct the stage, or add the stage that does the missing work. "
+        + "Change only what the gap needs, because stages in progress follow the revised plan. Whatever only "
+        + "the operator can settle (whether or when they act, a value only they know) is an Open Question "
+        + "now, never filled in by you; implementation cannot ask.";
+
+    /// <summary>
+    /// Record <paramref name="gaps"/> reported by <paramref name="workstreamId"/> and pause
+    /// that workstream until the revised plan merges. Saves the changes. Another gap while
+    /// a revision is under way joins it: the revision picks up the new directive.
+    /// </summary>
+    public static async Task<RecordResult> RecordAsync(
+        ProductDbContext db, string spawnId, string workstreamId, IReadOnlyList<string> gaps, CancellationToken ct)
+    {
+        var spawn = await db.StorySpawns.FirstAsync(s => s.Id == spawnId, ct);
+        if (!PlanDocStateHelpers.IsSequentialMode(spawn))
+        {
+            return new RecordResult(false);
+        }
+
+        var reporter = await db.Workstreams.FirstOrDefaultAsync(w => w.Id == workstreamId, ct);
+        var reporterName = reporter?.Name ?? workstreamId;
+        var now = DateTimeOffset.UtcNow;
+        var docId = DocWorkItemId(spawn.Id);
+        foreach (var gap in gaps.Where(g => !string.IsNullOrWhiteSpace(g)))
+        {
+            db.OperatorPrompts.Add(new OperatorPromptRow
+            {
+                WorkstreamId = docId,
+                Body = Body(reporterName, reporter?.PlanAnchor, gap.Trim()),
+                CreatedAt = now,
+                CreatedBy = Author,
+            });
+        }
+
+        var firstGap = gaps.FirstOrDefault(g => !string.IsNullOrWhiteSpace(g))?.Trim() ?? "(no detail)";
+        if (reporter is not null && reporter.Status is not ("cancelled" or "complete" or "merging" or "paused" or WorkstreamStatuses.Historic))
+        {
+            reporter.PausedFromStatus = reporter.Status;
+            reporter.Status = "paused";
+            reporter.StallReason = $"{WaitingReasonPrefix}: implementation-plan.md is being revised to settle a gap this "
+                + $"stage found: {Shorten(firstGap, 300)} It resumes when the revision merges.";
+
+            var queueRows = await db.TaskQueue
+                .Where(q => q.WorkItemId == reporter.Id && q.State != TaskQueueStates.Completed && q.State != TaskQueueStates.Cancelled)
+                .ToListAsync(ct);
+            foreach (var q in queueRows)
+            {
+                q.State = TaskQueueStates.Cancelled;
+                q.CompletedAt = now;
+                q.LastUpdatedAt = now;
+                q.LastError = "Waiting for the plan to settle a gap this stage found.";
+            }
+
+            var wi = await db.WorkItems.FirstOrDefaultAsync(w => w.Id == reporter.Id, ct);
+            if (wi is not null && wi.ExecutionStatus is not (ExecutionStatuses.Cancelled or ExecutionStatuses.Completed))
+            {
+                wi.ExecutionStatus = ExecutionStatuses.Idle;
+                wi.UpdatedAt = now;
+            }
+        }
+
+        // A cleared PR makes the orchestrator drive implementation-plan again. An open
+        // revision PR is found again by its branch, so a gap arriving mid-revision only
+        // adds its directive.
+        var states = PlanDocStateHelpers.GetPlanDocStates(spawn).ToList();
+        var idx = states.FindIndex(e => string.Equals(e.Key, "implementation-plan", StringComparison.OrdinalIgnoreCase));
+        var reset = new PlanDocPrEntry("implementation-plan", PlanDocStateHelpers.CanonicalDocBranch(spawn.StoryId, "implementation-plan"), PrId: null);
+        if (idx >= 0) states[idx] = reset;
+        else states.Add(reset);
+        PlanDocStateHelpers.SetPlanDocStates(spawn, states);
+
+        spawn.LastError = $"{SpawnNotePrefix}: \"{reporterName}\" found a gap the plan does not settle: {Shorten(firstGap, 500)} "
+            + "implementation-plan.md is being revised; only that stage waits, the others continue.";
+        spawn.LastErrorAt = now;
+        spawn.UpdatedAt = now;
+        await db.SaveChangesAsync(ct);
+        return new RecordResult(true);
+    }
+
+    /// <summary>
+    /// After the revision merged as <paramref name="revisionPrId"/>: dismiss
+    /// <paramref name="spawnId"/>'s open gaps, resume the workstreams waiting for the
+    /// plan, and tell every other active workstream the plan changed (replacing an
+    /// earlier notice). Saves the changes; the caller reconciles the workstreams with
+    /// the revised plan. Does nothing when no gap is open.
+    /// </summary>
+    public static async Task<FinishResult> FinishAsync(ProductDbContext db, string spawnId, string? revisionPrId, CancellationToken ct)
+    {
+        var docId = DocWorkItemId(spawnId);
+        var open = await db.OperatorPrompts
+            .Where(p => p.WorkstreamId == docId && p.CreatedBy == Author && p.DismissedAt == null)
+            .ToListAsync(ct);
+        if (open.Count == 0) return new FinishResult(Array.Empty<string>(), Array.Empty<string>());
+
+        var now = DateTimeOffset.UtcNow;
+        foreach (var p in open) p.DismissedAt = now;
+
+        var workstreams = await db.Workstreams.Where(w => w.StorySpawnId == spawnId).ToListAsync(ct);
+        var resumed = new List<string>();
+        foreach (var w in workstreams.Where(w => w.Status == "paused"
+            && w.StallReason is not null
+            && w.StallReason.StartsWith(WaitingReasonPrefix, StringComparison.Ordinal)))
+        {
+            w.Status = string.IsNullOrEmpty(w.PausedFromStatus) ? "planning" : w.PausedFromStatus;
+            w.PausedFromStatus = null;
+            w.StallReason = null;
+            resumed.Add(w.Id);
+        }
+
+        // Active = has work under way that was planned against the old text. A stage not
+        // started yet reads the revised plan when it starts.
+        var notifiedRows = workstreams
+            .Where(w => !resumed.Contains(w.Id) && w.Status is "active" or "review" or "blocked" or WorkstreamStatuses.Stalled)
+            .ToList();
+        var notifiedIds = notifiedRows.Select(w => w.Id).ToList();
+        var earlier = await db.OperatorPrompts
+            .Where(p => notifiedIds.Contains(p.WorkstreamId) && p.CreatedBy == RevisedAuthor && p.DismissedAt == null)
+            .ToListAsync(ct);
+        foreach (var p in earlier) p.DismissedAt = now;
+
+        var settled = string.Join(" ", open.Select(p => p.Body.Split('\n')[0]));
+        var notice = "PLAN REVISED: implementation-plan.md was revised"
+            + (string.IsNullOrEmpty(revisionPrId) ? string.Empty : $" ({revisionPrId})")
+            + $" while this stage was in progress, to settle: {Shorten(settled, 1200)} "
+            + "Forge merges the updated base branch into this branch at the start of the next iteration and "
+            + "rebuilds the brief from the revised stage. Re-read this stage and `# Prerequisites and Decisions` "
+            + "in implementation-plan.md and follow the revised plan where it changed what this stage must do.";
+        foreach (var w in notifiedRows)
+        {
+            db.OperatorPrompts.Add(new OperatorPromptRow
+            {
+                WorkstreamId = w.Id,
+                Body = notice,
+                CreatedAt = now,
+                CreatedBy = RevisedAuthor,
+            });
+        }
+
+        var spawn = await db.StorySpawns.FirstOrDefaultAsync(s => s.Id == spawnId, ct);
+        if (spawn?.LastError is not null && spawn.LastError.StartsWith(SpawnNotePrefix, StringComparison.Ordinal))
+        {
+            spawn.LastError = null;
+            spawn.LastErrorAt = null;
+            spawn.UpdatedAt = now;
+        }
+
+        await db.SaveChangesAsync(ct);
+        return new FinishResult(resumed, notifiedIds);
+    }
+
+    /// <summary>
+    /// Dismiss <paramref name="workItemId"/>'s "plan revised" notices created at or before
+    /// <paramref name="seenBy"/>: an iteration whose generator and evaluator both read them
+    /// has finished, so they leave later prompts. A notice added after that iteration began
+    /// stays for the next one. Returns how many were dismissed.
+    /// </summary>
+    public static async Task<int> ExpireNoticesAsync(ProductDbContext db, string workItemId, DateTimeOffset seenBy, CancellationToken ct)
+    {
+        // SQLite cannot compare DateTimeOffset in SQL; a workstream has few notices.
+        var notices = (await db.OperatorPrompts
+                .Where(p => p.WorkstreamId == workItemId && p.CreatedBy == RevisedAuthor && p.DismissedAt == null)
+                .ToListAsync(ct))
+            .Where(p => p.CreatedAt <= seenBy)
+            .ToList();
+        if (notices.Count == 0) return 0;
+        var now = DateTimeOffset.UtcNow;
+        foreach (var p in notices) p.DismissedAt = now;
+        await db.SaveChangesAsync(ct);
+        return notices.Count;
+    }
+
+    private static string Shorten(string text, int max) =>
+        text.Length <= max ? text : text[..max].TrimEnd() + "…";
+}

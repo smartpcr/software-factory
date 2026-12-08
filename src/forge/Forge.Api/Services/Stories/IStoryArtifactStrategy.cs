@@ -412,47 +412,50 @@ public sealed class NoProgressException : Exception
 }
 
 /// <summary>
-/// Thrown by <see cref="IStoryArtifactStrategy.ProduceWorkstreamChangesAsync"/> before
-/// an iteration starts when the operator answered an open question with a choice the
-/// agent marked as parking the work ("pause until the repair merges"). The orchestrator
-/// stalls the workstream with that answer as the reason; Retry resumes it. Without this
-/// the answer was only text: observed 2026-11-24 on harness:DSH-M2 stage 2.8, where
-/// six more iterations each reported "still paused" until the no-progress guard fired.
+/// Thrown by <see cref="IStoryArtifactStrategy.ProduceWorkstreamChangesAsync"/> and the
+/// stage E2E producer when the agent reported a plan gap: the plan does not settle
+/// something the work needs. Questions belong to the plan phase, so implementation
+/// never asks the operator; the orchestrator reopens the plan with the gaps, pauses
+/// the story's implementation, and resumes it once the revised plan merges. Before
+/// this, impl agents asked questions whose "pause until ..." answers added stages to
+/// the plan mid-implementation (hci:HUB-E2E, harness:IMPLEMENT-E2E-USING, 2026-12-07).
 /// </summary>
-public sealed class ParkedByAnswerException : Exception
+public sealed class PlanGapException : Exception
 {
-    public ParkedByAnswerException(string questionId, string answer)
-        : this(new[] { (questionId, answer) })
+    public PlanGapException(string workItemId, IReadOnlyList<string> gaps)
+        : base($"Plan gap in {workItemId}: {string.Join(" | ", gaps)}")
     {
+        this.WorkItemId = workItemId;
+        this.Gaps = gaps;
     }
 
-    /// <summary>Every answer that parks the work at once, so one Retry resumes it.</summary>
-    public ParkedByAnswerException(IReadOnlyList<(string QuestionId, string Answer)> parks)
-        : base(Describe(parks, "Parked by the answer to ", "Parked by the answers to ", quote: false))
+    /// <summary>The workstream whose agent reported the gaps.</summary>
+    public string WorkItemId { get; }
+
+    /// <summary>The gaps, in the agent's words, in the order it wrote them.</summary>
+    public IReadOnlyList<string> Gaps { get; }
+}
+
+/// <summary>
+/// Thrown when the agent found that a step the plan names as the operator's has not
+/// been done (renew a lab reservation, land a patch in another repository, provide a
+/// credential). The plan is right, so it is not revised: the orchestrator stalls only
+/// this workstream with the steps as its reason, and the operator's Retry resumes it.
+/// </summary>
+public sealed class OperatorStepPendingException : Exception
+{
+    public OperatorStepPendingException(string workItemId, IReadOnlyList<string> steps)
+        : base($"Waiting on the operator in {workItemId}: {string.Join(" | ", steps)}")
     {
-        if (parks.Count == 0) throw new ArgumentException("At least one park is required.", nameof(parks));
-        this.Parks = parks;
-        this.QuestionId = parks[0].QuestionId;
-        this.Answer = parks[0].Answer;
+        this.WorkItemId = workItemId;
+        this.Steps = steps;
     }
 
-    /// <summary>The first question's stable id (ExternalId).</summary>
-    public string QuestionId { get; }
+    /// <summary>The workstream whose agent reported the steps.</summary>
+    public string WorkItemId { get; }
 
-    /// <summary>The operator's answer to the first question, one of its park choices.</summary>
-    public string Answer { get; }
-
-    /// <summary>Every parking question and answer, in the order the questions were asked.</summary>
-    public IReadOnlyList<(string QuestionId, string Answer)> Parks { get; }
-
-    /// <summary>The workstream's stall reason, addressed to the operator.</summary>
-    public string StallReason =>
-        Describe(this.Parks, "Parked by your answer to ", "Parked by your answers to ", quote: true)
-        + ". It will not iterate until you click Retry.";
-
-    private static string Describe(IReadOnlyList<(string QuestionId, string Answer)> parks, string one, string many, bool quote) =>
-        (parks.Count == 1 ? one : many)
-        + string.Join("; ", parks.Select(p => $"'{p.QuestionId}': {(quote ? $"\"{p.Answer}\"" : p.Answer)}"));
+    /// <summary>The operator steps not done yet, in the agent's words.</summary>
+    public IReadOnlyList<string> Steps { get; }
 }
 
 /// <summary>

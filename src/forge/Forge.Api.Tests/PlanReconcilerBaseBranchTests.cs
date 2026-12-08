@@ -153,6 +153,31 @@ public class PlanReconcilerBaseBranchTests
         Assert.Equal(1, second!.SplitForDelta);
     }
 
+    /// <summary>
+    /// After the decomposition is approved the merged plan on the base is in force. A
+    /// plan branch then holds a revision under way (a plan gap implementation found);
+    /// its draft must not add, change or cancel workstreams until it merges.
+    /// </summary>
+    [Fact]
+    public async Task Approved_ReadsBaseFirst_IgnoringARevisionDraftOnThePlanBranch()
+    {
+        using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot + apply migrations */ }
+        var s = await Seed(f, "WI-base-first", decompositionApproved: true);
+
+        await s.Commit(f, "main", PlanV1);
+        await s.Commit(f, s.PlanBranch, PlanV2);
+
+        var report = await Reconcile(f, s.SpawnId);
+        Assert.NotNull(report);
+        Assert.Equal(1, report!.Added);
+
+        using var scope = f.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        var row = Assert.Single(await db.Workstreams.AsNoTracking().Where(w => w.StorySpawnId == s.SpawnId).ToListAsync());
+        Assert.Equal(SetupAnchor, row.PlanAnchor);
+    }
+
     private static async Task<PlanReconciler.ReconciliationReport?> Reconcile(ForgeWebApplicationFactory f, string spawnId)
     {
         using var scope = f.Services.CreateScope();

@@ -364,8 +364,10 @@ own PR onto the base branch.*
 
 ![Open questions](images/36-story-design-questions.png)
 
-*Questions: structured open questions the agents raised and the answers
-given. An unanswered question is a hard gate for the evaluator.*
+*Questions: structured open questions the plan agents raised and the
+answers given. An unanswered question is a hard gate for the evaluator.
+Every question is asked here, in the plan phase: implementation agents
+cannot ask (see Plan gaps in section 4.4).*
 
 ### 4.4 Impl ⇄ Review
 
@@ -394,6 +396,31 @@ the pair. The ⇄ marker shows where a fresh pair took over.*
 
 *PR: the implementation PR with files, commits, diff size and the Review
 crew's comments, each resolved with a reply before merge.*
+
+**Plan gaps.** Implementation and E2E agents never ask you questions. When
+one finds something the plan does not settle (a prerequisite nobody
+provides, such as a lab reservation or a change in another repository; a
+value or path the plan leaves open; a plan constraint the code shows is
+stale), it reports a plan gap and stops before its evaluator runs. Only
+that workstream waits (it shows as paused, "Waiting for the plan"); every
+other workstream keeps going, and the swarm banner reads **PLAN REOPENED**.
+Forge revises `implementation-plan.md` with the gap as a directive, through
+its own PR; the plan agents may ask you questions there. When the revision
+passes, Forge merges it into the base branch, resumes the waiting
+workstream at its next iteration, and gives every other active workstream
+a "plan revised" notice that its generator and evaluator see for one
+iteration. Each of them also merges the updated base into its branch and
+rebuilds its brief from the revised stage at the start of its next
+iteration, so a turn in progress is never interrupted. Gaps reported
+while a revision is under way join it.
+
+A step the plan already names as yours (renew a lab reservation, land a
+change in another repository, provide a credential) that simply has not
+been done is not a plan gap: revising the plan cannot do it. The agent
+reports it as waiting on the operator, and only that workstream stalls with
+the step as its reason. Do the step, then click **Retry**; the workstream
+resumes at its next iteration. Plan agents never write such a step as
+settled ("the operator renews until ...") unless you said so; they ask.
 
 ### 4.5 Release
 
@@ -443,17 +470,18 @@ a fixed order. From a real iteration-12 prompt on code-intelligence:
 
 1. **Notes from prior iterations**, newest first. Each iteration must end
    by writing `.forge/iter-notes.md` (files touched, decisions, dead ends,
-   open questions, what is left). Forge archives it and prepends the
+   plan gaps, what is left). Forge archives it and prepends the
    history, capped at about 16 KB, so a fresh session inherits its own
    working state instead of re-discovering the repo.
-2. **Operator answers** to open questions.
+2. **Operator answers** to the plan phase's questions that bear on the
+   stage.
 3. **Latest evaluator feedback** and the iteration history.
 4. **Story, description, workstream, detailed requirements, story
    attachments, target files, repository context.**
 5. **Hard rules**: do not delete production code; edit existing files in
    place; write large files in chunks; **verify your work compiles before
    claiming DONE**; do not run git yourself; keep working notes; how to
-   handle prior feedback; report open questions in a structured form.
+   handle prior feedback; report plan gaps instead of asking questions.
 
 ![Evaluator prompt with ground truth](images/52-prompt-user-context.png)
 

@@ -452,14 +452,17 @@ public sealed class StorySpawnOrchestrator
                 // first); test determinism is preserved because every orchestrator
                 // test ticks DriveAsync in a loop until a terminal phase.
                 case StorySpawnPhases.Implement:
+                    advanced |= await this.DrivePlanRevisionAsync(control, db, hub, spawn, repo, ct);
                     advanced |= await this.DriveReviewAsync(control, db, hub, spawn, story, repo, ct);
                     advanced |= await this.DriveImplementAsync(control, db, hub, spawn, story, repo, ct);
                     break;
                 case StorySpawnPhases.Review:
+                    advanced |= await this.DrivePlanRevisionAsync(control, db, hub, spawn, repo, ct);
                     advanced |= await this.DriveReviewAsync(control, db, hub, spawn, story, repo, ct);
                     advanced |= await this.DriveImplementAsync(control, db, hub, spawn, story, repo, ct);
                     break;
                 case StorySpawnPhases.Qa:
+                    advanced |= await this.DrivePlanRevisionAsync(control, db, hub, spawn, repo, ct);
                     advanced |= await this.DriveReviewAsync(control, db, hub, spawn, story, repo, ct);
                     advanced |= await this.DriveQaAsync(control, db, hub, spawn, story, repo, ct);
                     advanced |= await this.DriveImplementAsync(control, db, hub, spawn, story, repo, ct);
@@ -1713,6 +1716,202 @@ public sealed class StorySpawnOrchestrator
         }
     }
 
+    /// <summary>
+    /// <paramref name="workstreamId"/> found a gap the plan does not settle: record it on
+    /// implementation-plan.md and pause only that workstream (<see cref="PlanGaps.RecordAsync"/>);
+    /// <see cref="DrivePlanRevisionAsync"/> revises the plan while the rest of the story keeps
+    /// going. A legacy single-branch plan cannot be revised this way; the workstream stalls
+    /// with the gap instead, for the operator to settle and Retry.
+    /// </summary>
+    private async Task RecordPlanGapAsync(
+        StorySpawnRow spawn, string workstreamId, PlanGapException gap, IHubContext<ForgeHub>? hub)
+    {
+        using var scope = this.services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        var result = await PlanGaps.RecordAsync(db, spawn.Id, workstreamId, gap.Gaps, CancellationToken.None);
+        if (!result.Recorded)
+        {
+            var row = await db.Workstreams.FirstOrDefaultAsync(w => w.Id == workstreamId, CancellationToken.None);
+            if (row is not null && row.Status is not "cancelled" and not "complete" and not "paused")
+            {
+                row.Status = WorkstreamStatuses.Stalled;
+                row.StallReason = $"Plan gap: {string.Join(" | ", gap.Gaps)} This story's plan predates per-doc plan "
+                    + "branches, so Forge cannot revise it: settle the gap in implementation-plan.md, then Retry.";
+                await db.SaveChangesAsync(CancellationToken.None);
+                await EmitChange(hub, "ws-stalled", spawn, CancellationToken.None);
+            }
+            return;
+        }
+
+        this.logger?.LogInformation(
+            "Spawn {SpawnId} ({StoryId}): {WsId} waits for implementation-plan.md to settle {Count} gap(s); other workstreams continue.",
+            spawn.Id, spawn.StoryId, workstreamId, gap.Gaps.Count);
+        var spawnRow = await db.StorySpawns.AsNoTracking().FirstAsync(s => s.Id == spawn.Id, CancellationToken.None);
+        await EmitChange(hub, "plan-gap", spawnRow, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// While a plan gap is open (<see cref="PlanGaps"/>), revise implementation-plan.md
+    /// during implementation: run the doc's gen/eval loop as background work (its agents
+    /// may ask the operator questions), merge its PR into the base branch once it passes
+    /// with no newer gap, then resume the waiting workstreams, notify the other active
+    /// ones, and reconcile the workstreams with the revised plan. Other workstreams keep
+    /// running throughout; they take the revised base at their next iteration.
+    /// </summary>
+    private async Task<bool> DrivePlanRevisionAsync(
+        ControlDbContext control, ProductDbContext db, IHubContext<ForgeHub>? hub,
+        StorySpawnRow spawn, RepoRow? repo, CancellationToken ct)
+    {
+        if (!PlanDocStateHelpers.IsSequentialMode(spawn) || !await PlanGaps.HasOpenAsync(db, spawn.Id, ct))
+        {
+            return false;
+        }
+
+        var docId = PlanGaps.DocWorkItemId(spawn.Id);
+        var fresh = await db.StorySpawns.AsNoTracking().FirstAsync(s => s.Id == spawn.Id, ct);
+        var entry = PlanDocStateHelpers.GetEntry(fresh, "implementation-plan");
+        var docBranch = entry.Branch ?? PlanDocStateHelpers.CanonicalDocBranch(spawn.StoryId, "implementation-plan");
+
+        if (entry.PrId is null)
+        {
+            if (!this.StartWorkstreamRun(docId, "plan revision", () => this.RunPlanRevisionAsync(spawn.Id, docBranch, hub), out var wait))
+            {
+                return false;
+            }
+
+            await wait;
+            return true;
+        }
+
+        var pr = await db.Prs.AsNoTracking().FirstOrDefaultAsync(p => p.Id == entry.PrId, ct);
+        var latest = (await db.Deliverables.AsNoTracking().Where(d => d.WorkItemId == docId).ToListAsync(ct))
+            .OrderByDescending(d => d.CreatedAt)
+            .FirstOrDefault();
+        var passed = latest is not null && string.Equals(latest.Verdict, "pass", StringComparison.OrdinalIgnoreCase);
+        var newerGap = passed && await PlanGaps.OpenSinceAsync(db, docId, latest!.CreatedAt, ct);
+        if (pr is null || newerGap)
+        {
+            // The PR row is gone, or a gap arrived after the revision passed: drive the
+            // doc again (it finds its open PR by branch).
+            var row = await db.StorySpawns.FirstAsync(s => s.Id == spawn.Id, ct);
+            var states = PlanDocStateHelpers.GetPlanDocStates(row).ToList();
+            var idx = states.FindIndex(e => string.Equals(e.Key, "implementation-plan", StringComparison.OrdinalIgnoreCase));
+            if (idx >= 0) states[idx] = new PlanDocPrEntry("implementation-plan", docBranch, PrId: null);
+            PlanDocStateHelpers.SetPlanDocStates(row, states);
+            await db.SaveChangesAsync(ct);
+            return false;
+        }
+
+        if (!passed)
+        {
+            // Still iterating, or parked on the operator's answers (the answer resumes it).
+            return false;
+        }
+
+        if (!string.Equals(pr.Col, "merged", StringComparison.OrdinalIgnoreCase))
+        {
+            var reviewer = this.allocation.ForTeam("Review").FirstOrDefault()?.Id ?? "rev-default";
+            try
+            {
+                await this.ApproveAndMergeAsync(control, db, entry.PrId, docBranch, reviewer, repo, BaseBranchOf(spawn), ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                this.logger?.LogWarning(ex, "Plan revision PR {PrId} for {SpawnId} did not merge.", entry.PrId, spawn.Id);
+                await PersistLastErrorAsync(control, db, spawn.Id,
+                    $"{PlanGaps.SpawnNotePrefix}: the revised implementation-plan.md (PR {entry.PrId}) did not merge: {FlattenMessage(ex)}",
+                    hub, ct);
+                return false;
+            }
+        }
+
+        if (repo is not null)
+        {
+            await this.git.RemoveWorktreeAsync(repo, docBranch, ct);
+            await this.git.DeleteBranchAsync(repo, docBranch, deleteRemote: true, ct);
+        }
+
+        var finish = await PlanGaps.FinishAsync(db, spawn.Id, entry.PrId, ct);
+        using (var rscope = this.services.CreateScope())
+        {
+            if (rscope.ServiceProvider.GetService<PlanReconciler>() is { } reconciler)
+            {
+                await reconciler.ReconcileAsync(spawn.Id, ct);
+            }
+        }
+
+        this.logger?.LogInformation(
+            "Spawn {SpawnId} ({StoryId}): revised implementation-plan.md merged ({PrId}); resumed {Resumed}, notified {Notified}.",
+            spawn.Id, spawn.StoryId, entry.PrId, string.Join(", ", finish.Resumed), string.Join(", ", finish.Notified));
+        var done = await db.StorySpawns.AsNoTracking().FirstAsync(s => s.Id == spawn.Id, ct);
+        await EmitChange(hub, "plan-revised", done, ct);
+        return true;
+    }
+
+    /// <summary>
+    /// <paramref name="workstreamId"/> waits for operator steps the plan names but nobody
+    /// has done (<see cref="OperatorStepPendingException"/>): stall only that workstream
+    /// with the steps as its reason. The plan is right, so it is not revised; the
+    /// operator does the steps and clicks Retry, and the work resumes at its next
+    /// iteration. The scheduler leaves stalled rows alone.
+    /// </summary>
+    private async Task StallForOperatorStepAsync(
+        StorySpawnRow spawn, string workstreamId, OperatorStepPendingException pending, IHubContext<ForgeHub>? hub)
+    {
+        using var scope = this.services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        var row = await db.Workstreams.FirstOrDefaultAsync(w => w.Id == workstreamId, CancellationToken.None);
+        if (row is not null && row.Status is not "cancelled" and not "complete" and not "paused")
+        {
+            row.Status = WorkstreamStatuses.Stalled;
+            row.StallReason = $"Waiting for the operator: {string.Join(" | ", pending.Steps)} "
+                + "Do it, then click Retry; the work resumes at its next iteration.";
+            await db.SaveChangesAsync(CancellationToken.None);
+            await EmitChange(hub, "ws-stalled", spawn, CancellationToken.None);
+        }
+
+        this.logger?.LogInformation(
+            "Workstream {WsId} waits on {Count} operator step(s); stalled for the operator's Retry.",
+            workstreamId, pending.Steps.Count);
+        await this.EmitSpawnEventAsync(workstreamId, ImplSpawnGuard.SpawnFinishedKind, new
+        {
+            wsId = workstreamId,
+            spawnId = spawn.Id,
+            success = false,
+            exceptionType = nameof(OperatorStepPendingException),
+            message = pending.Message,
+            operatorSteps = pending.Steps,
+        }, CancellationToken.None);
+    }
+
+    /// <summary>One run of the implementation plan's revision, in a scope of its own.</summary>
+    private async Task RunPlanRevisionAsync(string spawnId, string docBranch, IHubContext<ForgeHub>? hub)
+    {
+        using var scope = this.services.CreateScope();
+        var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        var spawn = await db.StorySpawns.FirstOrDefaultAsync(s => s.Id == spawnId);
+        if (spawn is null) return;
+        var story = await db.WorkItems.FirstOrDefaultAsync(w => w.Id == spawn.StoryId);
+        if (story is null) return;
+        var repo = spawn.RepoId is null ? null : await db.Repos.AsNoTracking().FirstOrDefaultAsync(r => r.Id == spawn.RepoId);
+        try
+        {
+            await this.RunPlanDocAsync(control, db, hub, spawn, story, repo, BaseBranchOf(spawn),
+                "implementation-plan", docBranch, forceResume: false, CancellationToken.None);
+        }
+        catch (PlanDocInFlightException)
+        {
+            // Another drive owns the doc; a later tick looks again.
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            this.logger?.LogError(ex, "Revising implementation-plan.md for {SpawnId} failed; a later tick retries it.", spawnId);
+            await PersistLastErrorAsync(control, db, spawnId,
+                $"{PlanGaps.SpawnNotePrefix}: revising implementation-plan.md failed: {FlattenMessage(ex)}", hub, CancellationToken.None);
+        }
+    }
+
     private async Task<bool> DriveDecomposeAsync(
         ControlDbContext control, ProductDbContext db, IHubContext<ForgeHub>? hub,
         StorySpawnRow spawn, WorkItemRow story, RepoRow? repo, CancellationToken ct)
@@ -2874,7 +3073,7 @@ public sealed class StorySpawnOrchestrator
                 var noProgDb = noProgScope.ServiceProvider.GetRequiredService<ProductDbContext>();
                 var noProgRow = await noProgDb.Workstreams.FirstOrDefaultAsync(
                     ws => ws.Id == item.ws.Id, CancellationToken.None);
-                if (noProgRow is not null && noProgRow.Status is not "cancelled" and not "complete")
+                if (noProgRow is not null && noProgRow.Status is not "cancelled" and not "complete" and not "paused")
                 {
                     noProgRow.Status = WorkstreamStatuses.Stalled;
                     noProgRow.StallReason =
@@ -2895,51 +3094,25 @@ public sealed class StorySpawnOrchestrator
                     lastIter = npe.LastIteration,
                 }, CancellationToken.None);
             }
-            catch (ParkedByAnswerException pbe)
+            catch (PlanGapException pge)
             {
-                // The operator answered an open question with a choice that parks the
-                // work ("pause until the repair merges"). Stall it with that answer as
-                // the reason: the scheduler leaves stalled rows alone, and Retry resumes.
-                this.logger?.LogInformation(
-                    "Workstream {WsId} parked by the answer to {QuestionId}: {Answer}",
-                    item.ws.Id, pbe.QuestionId, pbe.Answer);
-
-                // A park answer that waits for product work nobody owns adds that
-                // stage to the plan, and the workstream retries itself when it is done.
-                string? parkStageNote = null;
-                if (this.services.GetService<ParkStageService>() is { } parkStages)
-                {
-                    try
-                    {
-                        parkStageNote = await parkStages.LandAsync(item.ws.Id, CancellationToken.None);
-                    }
-                    catch (Exception ex)
-                    {
-                        this.logger?.LogWarning(ex, "Workstream {WsId}: adding the park answer's stage failed.", item.ws.Id);
-                    }
-                }
-
-                using var parkScope = this.services.CreateScope();
-                var parkDb = parkScope.ServiceProvider.GetRequiredService<ProductDbContext>();
-                var parkRow = await parkDb.Workstreams.FirstOrDefaultAsync(
-                    ws => ws.Id == item.ws.Id, CancellationToken.None);
-                if (parkRow is not null && parkRow.Status is not "cancelled" and not "complete")
-                {
-                    parkRow.Status = WorkstreamStatuses.Stalled;
-                    parkRow.StallReason = parkStageNote is null ? pbe.StallReason : $"{pbe.StallReason} {parkStageNote}";
-                    await parkDb.SaveChangesAsync(CancellationToken.None);
-                    await EmitChange(hub, "ws-stalled", spawn, CancellationToken.None);
-                }
-
+                // Questions belong to the plan phase: the agent found something the
+                // plan does not settle. Only this workstream waits while the plan is
+                // revised; the rest of the story keeps going.
+                await this.RecordPlanGapAsync(spawn, item.ws.Id, pge, hub);
                 await this.EmitSpawnEventAsync(item.ws.Id, ImplSpawnGuard.SpawnFinishedKind, new
                 {
                     wsId = item.ws.Id,
                     spawnId = spawn.Id,
                     success = false,
-                    exceptionType = nameof(ParkedByAnswerException),
-                    message = pbe.Message,
-                    questionId = pbe.QuestionId,
+                    exceptionType = nameof(PlanGapException),
+                    message = pge.Message,
+                    planGaps = pge.Gaps,
                 }, CancellationToken.None);
+            }
+            catch (OperatorStepPendingException ospe)
+            {
+                await this.StallForOperatorStepAsync(spawn, item.ws.Id, ospe, hub);
             }
             catch (OffTaskException ote)
             {
@@ -2959,7 +3132,7 @@ public sealed class StorySpawnOrchestrator
                 var offTaskDb = offTaskScope.ServiceProvider.GetRequiredService<ProductDbContext>();
                 var offTaskRow = await offTaskDb.Workstreams.FirstOrDefaultAsync(
                     ws => ws.Id == item.ws.Id, CancellationToken.None);
-                if (offTaskRow is not null && offTaskRow.Status is not "cancelled" and not "complete")
+                if (offTaskRow is not null && offTaskRow.Status is not "cancelled" and not "complete" and not "paused")
                 {
                     offTaskRow.Status = WorkstreamStatuses.Stalled;
                     offTaskRow.StallReason =
@@ -3048,7 +3221,7 @@ public sealed class StorySpawnOrchestrator
                 var buildDb = buildScope.ServiceProvider.GetRequiredService<ProductDbContext>();
                 var buildRow = await buildDb.Workstreams.FirstOrDefaultAsync(
                     ws => ws.Id == item.ws.Id, CancellationToken.None);
-                if (buildRow is not null && buildRow.Status is not "cancelled" and not "complete")
+                if (buildRow is not null && buildRow.Status is not "cancelled" and not "complete" and not "paused")
                 {
                     // Phase 56 -- enrich StallReason with the failing
                     // gate stage + command so the operator can see at a
@@ -3743,22 +3916,12 @@ public sealed class StorySpawnOrchestrator
             // gen↔eval loop at iter N+1.
             if (string.Equals(lastDel.Verdict, "stalled-questions", StringComparison.Ordinal))
             {
-                // A question id is answered when any of its rows is: agents re-ask every
-                // iteration and an answer lands on the newest row only, so the older
-                // rows stay blank and must not keep the stage parked.
-                var hasUnanswered = await DeliverableLoop.CountUnansweredQuestionsAsync(control2, db2, w.Id, ct) > 0;
-                if (hasUnanswered)
-                {
-                    this.logger?.LogInformation(
-                        "DriveOneWorkstreamImpl: ws={WsId} verdict=stalled-questions iter={Iter} — "
-                        + "unanswered questions remain; soft-parking without stalling.",
-                        w.Id, lastDel.Iter);
-                    return;
-                }
-                // All answered — fall through to produce next iteration.
+                // Questions belong to the plan phase: implementation no longer waits
+                // on answers to questions an earlier build let it ask. Resume; an
+                // agent still blocked reports a plan gap, which reopens the plan.
                 this.logger?.LogInformation(
                     "DriveOneWorkstreamImpl: ws={WsId} verdict=stalled-questions iter={Iter} — "
-                    + "all questions answered; resuming gen-eval.",
+                    + "implementation does not wait on questions; resuming gen-eval.",
                     w.Id, lastDel.Iter);
                 files = await this.strategy.ProduceWorkstreamChangesAsync(spawn, w, ct);
                 goto AfterProduce;
@@ -3817,7 +3980,7 @@ public sealed class StorySpawnOrchestrator
                 // workstream stall + reason. Mirror that here as
                 // defense-in-depth in case the reconciler hasn't run yet.
                 var sloppyRow = await db2.Workstreams.FirstOrDefaultAsync(ws => ws.Id == w.Id, ct);
-                if (sloppyRow is not null && sloppyRow.Status is not "cancelled" and not "complete")
+                if (sloppyRow is not null && sloppyRow.Status is not "cancelled" and not "complete" and not "paused")
                 {
                     sloppyRow.Status = WorkstreamStatuses.Stalled;
                     sloppyRow.StallReason =
@@ -3889,7 +4052,7 @@ public sealed class StorySpawnOrchestrator
                 lastDel.FailureKind ?? "(none)", lastDel.FailureReason ?? "(none)");
 
             var blockedRow = await db2.Workstreams.FirstOrDefaultAsync(ws => ws.Id == w.Id, ct);
-            if (blockedRow is not null && blockedRow.Status is not "cancelled" and not "complete")
+            if (blockedRow is not null && blockedRow.Status is not "cancelled" and not "complete" and not "paused")
             {
                 blockedRow.Status = WorkstreamStatuses.Stalled;
                 blockedRow.StallReason = ComposeStallReason(lastDel);
@@ -4007,7 +4170,7 @@ public sealed class StorySpawnOrchestrator
         if (!await this.git.BranchHasChangesVsBaseAsync(repo, w.Branch, baseBranch, ct))
         {
             var emptyRow = await db2.Workstreams.FirstOrDefaultAsync(ws => ws.Id == w.Id, ct);
-            if (emptyRow is not null && emptyRow.Status is not "cancelled" and not "complete")
+            if (emptyRow is not null && emptyRow.Status is not "cancelled" and not "complete" and not "paused")
             {
                 emptyRow.Status = WorkstreamStatuses.Stalled;
                 emptyRow.StallReason = ComposeNothingToDeliverReason(finalDel, w.Branch, baseBranch);
@@ -4139,7 +4302,7 @@ public sealed class StorySpawnOrchestrator
             // will retry on the next tick after the operator clears the
             // stall via Restart/Retry.
             var stalledRow = await db2.Workstreams.FirstOrDefaultAsync(ws => ws.Id == w.Id, ct);
-            if (stalledRow is not null && stalledRow.Status is not "cancelled" and not "complete")
+            if (stalledRow is not null && stalledRow.Status is not "cancelled" and not "complete" and not "paused")
             {
                 stalledRow.Status = WorkstreamStatuses.Stalled;
                 stalledRow.StallReason =
@@ -4350,7 +4513,7 @@ public sealed class StorySpawnOrchestrator
                 if (!alreadyLast) priorPairs.Add(currentPair);
                 liveWi.PriorPairsJson = System.Text.Json.JsonSerializer.Serialize(priorPairs);
             }
-            if (liveWs is not null && liveWs.Status is not "cancelled" and not "complete")
+            if (liveWs is not null && liveWs.Status is not "cancelled" and not "complete" and not "paused")
             {
                 liveWs.Status = WorkstreamStatuses.Stalled;
                 liveWs.StallReason = string.IsNullOrEmpty(ex.SloppyReason)
@@ -4362,6 +4525,27 @@ public sealed class StorySpawnOrchestrator
             await db2.SaveChangesAsync(ct);
 
             await EmitChange(hub, "ws-stalled", spawn, ct);
+            return;
+        }
+        catch (PlanGapException pge)
+        {
+            // The E2E agent found something the plan does not settle: it waits
+            // while the plan is revised (questions belong to the plan phase).
+            await this.RecordPlanGapAsync(spawn, w.Id, pge, hub);
+            await this.EmitSpawnEventAsync(w.Id, ImplSpawnGuard.SpawnFinishedKind, new
+            {
+                wsId = w.Id,
+                spawnId = spawn.Id,
+                success = false,
+                exceptionType = nameof(PlanGapException),
+                message = pge.Message,
+                planGaps = pge.Gaps,
+            }, CancellationToken.None);
+            return;
+        }
+        catch (OperatorStepPendingException ospe)
+        {
+            await this.StallForOperatorStepAsync(spawn, w.Id, ospe, hub);
             return;
         }
         catch (WorkstreamInFlightException ifEx)
@@ -4414,7 +4598,7 @@ public sealed class StorySpawnOrchestrator
             this.logger?.LogWarning(ex,
                 "qa-e2e producer threw for workstream {WsId}; marking stalled.", w.Id);
             var stalledRow = await db2.Workstreams.FirstOrDefaultAsync(ws => ws.Id == w.Id, ct);
-            if (stalledRow is not null && stalledRow.Status is not "cancelled" and not "complete")
+            if (stalledRow is not null && stalledRow.Status is not "cancelled" and not "complete" and not "paused")
             {
                 stalledRow.Status = WorkstreamStatuses.Stalled;
                 stalledRow.StallReason = $"qa-e2e producer failed: {ex.GetType().Name}: {ex.Message}";
@@ -4429,7 +4613,7 @@ public sealed class StorySpawnOrchestrator
             // Producer succeeded but emitted nothing — treat the same as
             // a stall so the operator sees the row needs attention.
             var emptyRow = await db2.Workstreams.FirstOrDefaultAsync(ws => ws.Id == w.Id, ct);
-            if (emptyRow is not null && emptyRow.Status is not "cancelled" and not "complete")
+            if (emptyRow is not null && emptyRow.Status is not "cancelled" and not "complete" and not "paused")
             {
                 emptyRow.Status = WorkstreamStatuses.Stalled;
                 emptyRow.StallReason = "qa-e2e producer emitted zero files; no PR to open.";
@@ -4503,7 +4687,7 @@ public sealed class StorySpawnOrchestrator
                 w.Id, w.Branch, string.Join(", ", ex.IgnoredPaths));
 
             var stalledRow = await db2.Workstreams.FirstOrDefaultAsync(ws => ws.Id == w.Id, ct);
-            if (stalledRow is not null && stalledRow.Status is not "cancelled" and not "complete")
+            if (stalledRow is not null && stalledRow.Status is not "cancelled" and not "complete" and not "paused")
             {
                 stalledRow.Status = WorkstreamStatuses.Stalled;
                 // The exception's message already includes the actionable
@@ -4527,7 +4711,7 @@ public sealed class StorySpawnOrchestrator
         if (!await this.git.BranchHasChangesVsBaseAsync(repo, w.Branch, baseBranch, ct))
         {
             var noChangeRow = await db2.Workstreams.FirstOrDefaultAsync(ws => ws.Id == w.Id, ct);
-            if (noChangeRow is not null && noChangeRow.Status is not "cancelled" and not "complete")
+            if (noChangeRow is not null && noChangeRow.Status is not "cancelled" and not "complete" and not "paused")
             {
                 noChangeRow.Status = WorkstreamStatuses.Stalled;
                 noChangeRow.StallReason =

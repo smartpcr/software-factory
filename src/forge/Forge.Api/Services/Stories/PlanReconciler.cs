@@ -112,14 +112,21 @@ public sealed class PlanReconciler
         // workstreams (2026-12-06). The base is read only once the decomposition
         // is approved, so a story still being planned never reads an older plan
         // that sits on the base branch.
+        //
+        // Once the decomposition is approved, the merged plan on the base is the
+        // one in force and is read first. A plan branch that exists then holds a
+        // revision still under way (PlanGaps: implementation found a gap), and
+        // its draft must not reshape or cancel workstreams that are running; the
+        // revision reaches them when it merges.
         var spawnBase = string.IsNullOrEmpty(spawn.BaseBranch) ? "main" : spawn.BaseBranch;
-        var planMd = await this.SafeReadAsync(repo, planBranch, planPath, ct);
+        string? planMd = null;
         var fromBase = false;
-        if (planMd is null && spawn.DecompositionApproved)
+        if (spawn.DecompositionApproved)
         {
             planMd = await this.SafeReadAsync(repo, spawnBase, planPath, ct);
             fromBase = planMd is not null;
         }
+        planMd ??= await this.SafeReadAsync(repo, planBranch, planPath, ct);
         if (planMd is null)
         {
             this.logger?.LogInformation(
