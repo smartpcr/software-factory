@@ -3737,11 +3737,26 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             onIterationCompleted: async (iter, verdict) =>
             {
                 if (repo is null) return;
+
+                // The commit and the reconcile below run between the verdict
+                // and the next iteration, behind the repo-wide git lock. Each
+                // reports its duration so the trajectory's Forge lane shows
+                // the span instead of an unexplained gap (harness:DSH-M5
+                // implementation-plan.md, 2026-12-07: 6 min 40 s waiting to
+                // commit, then 2 min reconciling, between iterations 1 and 2).
+                var commitWatch = System.Diagnostics.Stopwatch.StartNew();
                 await SafeCommitPlanDocIterAsync(
                     () => this.git.CommitPathInWorktreeAsync(
                         repo, planBranch, spec.RepoPath,
                         $"plan({spec.FileName}): iter {iter} ({verdict})", ct),
                     this.logger, spec.FileName, iter);
+                await this.taskChannel.EmitAsync(docWorkItemId, "task.plan-doc.committed", new
+                {
+                    iter,
+                    step = verdict,
+                    durationMs = (long)commitWatch.Elapsed.TotalMilliseconds,
+                    note = "Committed this iteration's doc to its branch. The time includes any wait for the repository's git lock.",
+                }, ct: ct);
 
                 // Phase 42 -- when the implementation-plan committed, kick the
                 // reconciler so workstream rows + workstreams.json track the
@@ -3756,7 +3771,14 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         var reconciler = rscope.ServiceProvider.GetService<PlanReconciler>();
                         if (reconciler is not null)
                         {
+                            var reconcileWatch = System.Diagnostics.Stopwatch.StartNew();
                             await reconciler.ReconcileAsync(spawn.Id, ct);
+                            await this.taskChannel.EmitAsync(docWorkItemId, "task.plan-doc.reconciled", new
+                            {
+                                iter,
+                                durationMs = (long)reconcileWatch.Elapsed.TotalMilliseconds,
+                                note = "Reconciled the story's workstreams with this iteration's implementation plan.",
+                            }, ct: ct);
                         }
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)

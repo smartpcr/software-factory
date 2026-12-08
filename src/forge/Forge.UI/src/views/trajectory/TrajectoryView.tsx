@@ -37,6 +37,7 @@ const KINDS: Array<{ kind: TrajKind; label: string }> = [
   { kind: 'prompt', label: 'Prompts' },
   { kind: 'context', label: 'Context' },
   { kind: 'gate', label: 'Gates' },
+  { kind: 'bookkeeping', label: 'Bookkeeping' },
   { kind: 'verdict', label: 'Verdicts' },
   { kind: 'event', label: 'Events' },
   { kind: 'worktree', label: 'Worktree ticks' },
@@ -46,7 +47,7 @@ const KINDS: Array<{ kind: TrajKind; label: string }> = [
 export const DEFAULT_HIDDEN_KINDS: readonly TrajKind[] = ['worktree'];
 
 const KIND_TAG: Record<TrajKind, string> = {
-  prompt: 'PROMPT', context: 'CONTEXT', assistant: 'ANSWER', tool: 'TOOL', gate: 'GATE', verdict: 'VERDICT', event: 'EVENT', worktree: 'WORKTREE',
+  prompt: 'PROMPT', context: 'CONTEXT', assistant: 'ANSWER', tool: 'TOOL', gate: 'GATE', bookkeeping: 'FORGE', verdict: 'VERDICT', event: 'EVENT', worktree: 'WORKTREE',
 };
 
 function laneKey(g: TrajGroup): string {

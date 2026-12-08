@@ -19,7 +19,7 @@
 
 import type { TaskTranscriptEvent } from '@/realtime/useTaskLiveStore';
 
-export type TrajKind = 'prompt' | 'context' | 'assistant' | 'tool' | 'gate' | 'verdict' | 'event' | 'worktree';
+export type TrajKind = 'prompt' | 'context' | 'assistant' | 'tool' | 'gate' | 'bookkeeping' | 'verdict' | 'event' | 'worktree';
 export type TrajStatus = 'ok' | 'error' | 'running' | 'skipped';
 
 export interface TrajRecord {
@@ -343,6 +343,9 @@ export const LONG_CALL_MS = 60_000;
  * build run, which stay unlabelled.
  */
 export function barLabel(r: TrajRecord, now?: number | null): string | null {
+  if (r.kind === 'bookkeeping') {
+    return r.durationMs !== null && r.durationMs >= LONG_CALL_MS ? `${r.title} · ${formatDuration(r.durationMs)}` : null;
+  }
   if (r.kind !== 'tool' && r.kind !== 'gate') return null;
   const ms = r.durationMs ?? (r.status === 'running' && r.startedAt !== null && now != null ? now - r.startedAt : null);
   if (!r.activity && !r.cutOff && (ms === null || ms < LONG_CALL_MS)) return null;
@@ -823,6 +826,21 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[], options?
         durationMs: durMs, role: null, agentId: null, input: cmd ?? undefined,
         activity: /test/.test(`${stage ?? ''} ${kind}`) ? 'test' : 'build',
         output: str(p.stderr) ?? str(p.attempt1ErrorSummary) ?? str(p.reason) ?? undefined, logUrl: str(p.logUrl) ?? undefined, events: [e],
+      });
+      touch(turn, group, at);
+      continue;
+    }
+    if (kind === 'task.plan-doc.committed' || kind === 'task.plan-doc.reconciled') {
+      // Forge's own work between a verdict and the next iteration (the
+      // per-iteration commit, behind the repo-wide git lock, and the plan
+      // reconcile): drawn as a timed span so the gap it fills is explained.
+      const durMs = num(p.durationMs);
+      const what = kind === 'task.plan-doc.committed' ? 'commit' : 'reconcile';
+      addRecord(group, {
+        id: `bookkeeping:${e.id}`, kind: 'bookkeeping', title: `plan-doc ${what}`,
+        preview: oneLine(str(p.note) ?? ''),
+        status: null, startedAt: at !== null && durMs !== null ? at - durMs : at, endedAt: at,
+        durationMs: durMs, role: null, agentId: null, output: str(p.note) ?? undefined, events: [e],
       });
       touch(turn, group, at);
       continue;

@@ -218,6 +218,8 @@ rect.traj-bar--gate { fill: var(--c-tick); }
 rect.traj-bar--gate.is-ok { fill: var(--c-good); }
 rect.traj-bar--gate.is-error { fill: var(--c-critical); }
 rect.traj-bar--gate.is-running { fill: none; stroke: var(--c-good); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+/* Forge's own work between iterations (commit, reconcile): a muted span. */
+rect.traj-bar--bookkeeping { fill: var(--c-tick); opacity: 0.7; }
 rect.traj-bar--verdict { fill: var(--traj-text); }
 rect.traj-bar--prompt,
 rect.traj-bar--context,

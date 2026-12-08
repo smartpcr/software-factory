@@ -52,6 +52,7 @@ const SECTIONS: Array<{ title: string; note?: string; items: Item[] }> = [
       { swatch: bar('traj-bar--gate is-ok'), label: 'Gate passed ✓', detail: 'Build, test or pre-merge gate.' },
       { swatch: bar('traj-bar--gate is-error'), label: 'Gate failed ✕', detail: 'Its log is linked from the record.' },
       { swatch: bar('traj-bar--gate is-skipped'), label: 'Gate skipped', detail: 'Not run for this change.' },
+      { swatch: bar('traj-bar--bookkeeping'), label: 'Forge bookkeeping', detail: 'Forge\'s own work between a verdict and the next iteration of a plan doc: committing the doc (including any wait for the repository\'s git lock) and reconciling the plan. The ledger tags it FORGE.' },
       { swatch: tick('traj-bar--verdict'), label: 'Verdict', detail: 'The evaluator\'s score and decision for the iteration.' },
       { swatch: tick('traj-bar--event'), label: 'Other step', detail: 'Prompt, memory, worktree tick or another Forge event.' },
       { swatch: <Swatch><rect className="traj-run" x={1} y={0} width={SW - 2} height={SH} /></Swatch>, label: 'Agent run', detail: 'From the run\'s start to its finish; hover it for the time split between tools and the model.' },

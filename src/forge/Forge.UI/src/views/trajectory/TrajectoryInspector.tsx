@@ -22,7 +22,7 @@ function clock(ms: number | null | undefined): string {
 }
 
 const KIND_LABEL: Record<TrajRecord['kind'], string> = {
-  prompt: 'Prompt', context: 'Context', assistant: 'Answer', tool: 'Tool call', gate: 'Gate', verdict: 'Verdict', event: 'Event', worktree: 'Worktree tick',
+  prompt: 'Prompt', context: 'Context', assistant: 'Answer', tool: 'Tool call', gate: 'Gate', bookkeeping: 'Forge bookkeeping', verdict: 'Verdict', event: 'Event', worktree: 'Worktree tick',
 };
 
 // `offLedger` says why a record picked from the swimlanes has no row in the

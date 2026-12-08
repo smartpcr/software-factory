@@ -92,6 +92,23 @@ describe('buildTrajectory', () => {
     expect([gate.status, gate.durationMs, gate.endedAt! - gate.startedAt!, gate.logUrl]).toEqual(['ok', 12500, 12500, '/api/workstreams/ws/logs/test-1.log']);
   });
 
+  it('draws Forge bookkeeping between iterations as timed spans on the Forge lane', () => {
+    // harness:DSH-M5 implementation-plan.md iteration 1: the verdict's commit
+    // waited 6 m 40 s on the git lock, then the plan reconcile took about 2 min.
+    const traj = buildTrajectory([
+      ...iteration(),
+      ev('task.plan-doc.committed', 452, { iter: 1, step: 'post-eval', durationMs: 400_000, note: 'Committed this iteration\'s doc.' }),
+      ev('task.plan-doc.reconciled', 570, { iter: 1, durationMs: 118_000, note: 'Reconciled the workstreams.' }),
+    ]);
+    const spans = traj.records.filter((r) => r.kind === 'bookkeeping');
+    expect(spans.map((r) => [r.title, r.durationMs, r.endedAt! - r.startedAt!])).toEqual([
+      ['plan-doc commit', 400_000, 400_000],
+      ['plan-doc reconcile', 118_000, 118_000],
+    ]);
+    expect(spans.map((r) => barLabel(r))).toEqual(['plan-doc commit · 6m 40s', 'plan-doc reconcile · 1m 58s']);
+    expect(barLabel({ ...spans[0], durationMs: 900 })).toBeNull();
+  });
+
   it('gives the failed first attempt of a retried test gate its own span', () => {
     // 4.6 iteration 1: attempt 1 failed after 42.8 s, the retry failed after 38.4 s.
     const traj = buildTrajectory([

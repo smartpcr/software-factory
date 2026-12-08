@@ -58,6 +58,9 @@ public sealed class TaskChannel
     public static readonly HashSet<string> NeverEvictKinds = new(StringComparer.Ordinal)
     {
         "task.prompt", "task.delegated",
+        // Plan-doc bookkeeping between iterations (commit, reconcile): sparse,
+        // and the only record of what filled the gap between two iterations.
+        "task.plan-doc.committed", "task.plan-doc.reconciled",
         "task.iteration.started", "task.iteration.scored",
         "task.iteration.passed", "task.iteration.rejected",
         "task.iteration.iterated", "task.iteration.stalled",
