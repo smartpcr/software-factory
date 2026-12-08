@@ -66,6 +66,7 @@ public sealed class SpawnDependencyScheduler : BackgroundService
     private readonly TimeSpan stuckTaskTimeout;
     private readonly TimeSpan spawnLockForceReplaceThreshold;
     private readonly ILogger<SpawnDependencyScheduler>? logger;
+    private readonly ReconcileBackoff reconcileBackoff = new();
 
     /// <summary>
     /// Phase 78 / 89 — per-spawn semaphores that prevent two scheduler
@@ -427,11 +428,16 @@ public sealed class SpawnDependencyScheduler : BackgroundService
                 // must run under the same one. Without it every scheduled reconcile
                 // opened the control DB and logged "no spawn" (2026-12-06).
                 using var slugScope = ProductDbContextFactory.PushAsyncLocalSlug(ProductSlugExtractor.FromStoryId(sid));
-                if (reconciler is not null)
+                // A plan that keeps reconciling to nothing is re-read less and
+                // less often (ReconcileBackoff), so finished stories stop
+                // queueing git fetches ahead of real work on the shared lock.
+                if (reconciler is not null && this.reconcileBackoff.IsDue(spawnId, DateTimeOffset.UtcNow))
                 {
+                    PlanReconciler.ReconciliationReport? report = null;
                     await this.RunWithTimeoutAsync(
                         "PlanReconciler", spawnId, sid,
-                        () => reconciler.ReconcileAsync(spawnId, ct), ct);
+                        async () => { report = await reconciler.ReconcileAsync(spawnId, ct); }, ct);
+                    this.reconcileBackoff.Record(spawnId, report, DateTimeOffset.UtcNow);
                 }
             }
             finally
