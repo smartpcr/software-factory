@@ -20,6 +20,12 @@ export function storyRunsLabel(runs: StoryImplRuns | null): string {
   return runs.running === null ? `RUNS ≤${runs.cap}` : `RUNS ${runs.running}/${runs.cap}`;
 }
 
+/** The story index row's compact text: running of cap, or the cap alone. Pure for tests. */
+export function storyRunsRowLabel(runs: StoryImplRuns | null): string {
+  if (!runs) return 'runs';
+  return runs.running === null ? `≤${runs.cap}` : `${runs.running}/${runs.cap}`;
+}
+
 /** One sentence on what is running and waiting. Pure for tests. */
 export function storyRunsStatus(runs: StoryImplRuns): string {
   const cap = runs.maxParallelImplRuns === null
@@ -34,7 +40,8 @@ export function storyRunsStatus(runs: StoryImplRuns): string {
   return `${cap} Now ${runs.running} running, ${queue}.`;
 }
 
-export function StoryRunsButton({ storyId }: { storyId: string }) {
+/** `header` is the labelled button in the story view; `row` the compact one on the story index row. */
+export function StoryRunsButton({ storyId, variant = 'header' }: { storyId: string; variant?: 'header' | 'row' }) {
   const [runs, setRuns] = useState<StoryImplRuns | null>(null);
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -56,8 +63,20 @@ export function StoryRunsButton({ storyId }: { storyId: string }) {
   const title = runs ? storyRunsStatus(runs) : 'How many implementation stages of this story run at once';
   return (
     <>
-      <button ref={trigger} type="button" className="sc-rules-btn" title={title} onClick={() => { setOpen(true); void load(); }}>
-        {storyRunsLabel(runs)}
+      <button
+        ref={trigger}
+        type="button"
+        className={variant === 'row' ? 'sr-delete sr-runs' : 'sc-rules-btn'}
+        title={title}
+        aria-label={`Stages running at once: ${title}`}
+        onClick={(e) => {
+          // The story row navigates on click; this button must not.
+          e.stopPropagation();
+          setOpen(true);
+          void load();
+        }}
+      >
+        {variant === 'row' ? storyRunsRowLabel(runs) : storyRunsLabel(runs)}
       </button>
       {open && runs && (
         <StoryRunsPanel

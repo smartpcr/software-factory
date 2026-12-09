@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { storyRunsLabel, storyRunsStatus } from './StoryRunsButton';
-import { storyRowCounts } from './SwarmStoryRow';
+import { storyRowCounts, waitingTitle } from './SwarmStoryRow';
 
 const base = { storyId: 'harness:DSH-M5', maxParallelImplRuns: null, defaultCap: 8, maxCap: 32, cap: 8, running: 8, waiting: 3, waitingResumed: 1 };
 
@@ -33,6 +33,13 @@ describe('story row counts', () => {
       { status: 'planning' }, { status: 'blocked' },
       { status: 'complete' }, { status: 'cancelled' }, { status: 'historic' },
     ]);
-    expect(counts).toEqual({ active: 3, stalled: 1, paused: 1, notStarted: 2, complete: 1, cancelled: 1 });
+    expect(counts).toEqual({ active: 3, waiting: 0, stalled: 1, paused: 1, notStarted: 2, complete: 1, cancelled: 1 });
+  });
+
+  it('counts an active stage held behind another stage as waiting, and names what holds it', () => {
+    const m5 = { name: 'M5 Architecture Rules', status: 'active' };
+    const ws = [{ status: 'active' }, { status: 'active', waitingOn: [m5] }, { status: 'active', waitingOn: [m5] }];
+    expect(storyRowCounts(ws)).toMatchObject({ active: 1, waiting: 2 });
+    expect(waitingTitle(ws)).toBe('Started, but held until other stages finish: 2 waiting for M5 Architecture Rules');
   });
 });

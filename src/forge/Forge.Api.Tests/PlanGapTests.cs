@@ -106,8 +106,14 @@ public sealed class PlanGapTests
         Assert.Empty(PlanGapExtractor.Extract(text));
     }
 
+    /// <summary>
+    /// Implementation never waits for a human once the plan is settled (harness:DSH-M5
+    /// Stage 3.7 stalled for the operator's security review, 2026-12-08): a step only
+    /// the operator can do is a plan gap, and the work resumes once the revised plan
+    /// gives it to an agent or settles it.
+    /// </summary>
     [Fact]
-    public async Task An_Undone_Operator_Step_Stops_The_Run_Without_A_Plan_Gap_And_Retry_Resumes_It()
+    public async Task A_Step_Only_The_Operator_Can_Do_Is_A_Plan_Gap_And_The_Work_Resumes_After_The_Revision()
     {
         var (f, db, loop) = await SetupAsync("ws-op-wait");
         try
@@ -117,9 +123,9 @@ public sealed class PlanGapTests
                 Request("ws-op-wait", new Queue<string>(new[] { "## Waiting On Operator\n- Renew the ro1601 reservation (Stage 2.1).\n" }), new Queue<int>(), () => evaluated++, gapMode: true),
                 CancellationToken.None);
 
-            Assert.Equal(DeliverableLoop.OperatorWaitVerdict, result.FinalVerdict);
-            Assert.Equal(new[] { "Renew the ro1601 reservation (Stage 2.1)." }, result.OperatorWaits);
-            Assert.Null(result.PlanGaps);
+            Assert.Equal(DeliverableLoop.PlanGapVerdict, result.FinalVerdict);
+            Assert.Equal(new[] { $"{DeliverableLoop.OperatorStepGapPrefix}: Renew the ro1601 reservation (Stage 2.1)." }, result.PlanGaps);
+            Assert.Null(result.OperatorWaits);
             Assert.Equal(0, evaluated);
 
             var resumed = await loop.RunAsync(
@@ -132,7 +138,7 @@ public sealed class PlanGapTests
     }
 
     [Fact]
-    public async Task A_Plan_Gap_Reported_With_An_Operator_Step_Wins_And_Carries_The_Step()
+    public async Task A_Plan_Gap_Reported_With_An_Operator_Step_Carries_Both()
     {
         var (f, _, loop) = await SetupAsync("ws-op-and-gap");
         try
@@ -147,7 +153,7 @@ public sealed class PlanGapTests
                 CancellationToken.None);
 
             Assert.Equal(DeliverableLoop.PlanGapVerdict, result.FinalVerdict);
-            Assert.Equal(new[] { "Record-store path A or B is undecided.", "Operator step not done: Renew ro1601." }, result.PlanGaps);
+            Assert.Equal(new[] { "Record-store path A or B is undecided.", $"{DeliverableLoop.OperatorStepGapPrefix}: Renew ro1601." }, result.PlanGaps);
         }
         finally { f.Dispose(); }
     }

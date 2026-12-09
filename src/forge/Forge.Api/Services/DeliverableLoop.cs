@@ -635,6 +635,13 @@ public sealed class DeliverableLoop : IDeliverableLoop
     /// </summary>
     public const string OperatorWaitVerdict = "waiting-operator";
 
+    /// <summary>
+    /// Start of a plan gap made from a step the agent says only the operator can do.
+    /// The settled plan has no operator steps, so the plan revision gives the step to
+    /// an agent or Forge, or settles it with the operator while the plan is revised.
+    /// </summary>
+    public const string OperatorStepGapPrefix = "The plan leaves a step to the operator, but implementation never waits for a human";
+
     private readonly ControlDbContext control;
     private readonly ProductDbContext db;
     private readonly TaskChannel? channel;
@@ -1498,19 +1505,24 @@ public sealed class DeliverableLoop : IDeliverableLoop
             // evaluator spends a turn on work that waits for the plan: the caller
             // reopens the plan, and this work resumes after the revised plan merges.
             //
-            // A step the plan already names as the operator's that is not done yet is
-            // reported apart (## Waiting On Operator): the plan is right, so only this
-            // work waits for the operator. A plan gap reported with it wins and carries
-            // the step along.
+            // Once the plan is settled, implementation never waits for a human. A step
+            // only the operator can do (a review, a credential, a lab renewal), even one
+            // the plan names as theirs, means the plan is wrong: it is a plan gap, and
+            // the plan is revised to settle it or give it to an agent (harness:DSH-M5
+            // Stage 3.7, 2026-12-08, stalled for the operator's security review). An
+            // agent that still reports `## Waiting On Operator` gets the same treatment.
             var operatorWaits = request.PlanGapsInsteadOfQuestions
                 ? PlanGapExtractor.ExtractOperatorWaits(gen.OutputText)
                 : Array.Empty<string>();
             var planGaps = request.PlanGapsInsteadOfQuestions
                 ? PlanGapExtractor.Extract(gen.OutputText)
                 : Array.Empty<string>();
-            if (planGaps.Count > 0 && operatorWaits.Count > 0)
+            if (operatorWaits.Count > 0)
             {
-                planGaps = planGaps.Concat(operatorWaits.Select(w => $"Operator step not done: {w}")).ToList();
+                planGaps = planGaps
+                    .Concat(operatorWaits.Select(w => $"{OperatorStepGapPrefix}: {w}"))
+                    .ToList();
+                operatorWaits = Array.Empty<string>();
             }
 
             if (planGaps.Count > 0 || operatorWaits.Count > 0)

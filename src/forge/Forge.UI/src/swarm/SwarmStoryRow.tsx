@@ -10,6 +10,7 @@ import { CANONICAL_PHASES, phaseBadgeProps } from './storyPhaseBadge';
 import { computeStoryProgressPct } from './storyProgress';
 import { ChatRowControl } from './plugins/ChatRowControl';
 import { StoryPoliciesButton } from './StoryPoliciesButton';
+import { StoryRunsButton } from './StoryRunsButton';
 import { useProductsStore } from '@/state/useProductsStore';
 
 interface Props {
@@ -42,11 +43,30 @@ interface Props {
 // keep a local alias so the existing progress-pct math reads cleanly.
 const PHASES = CANONICAL_PHASES;
 
-/** The story row's counts: what is running, stopped, not started yet, done and cancelled. Pure for tests. */
-export function storyRowCounts(ws: ReadonlyArray<{ status: string }>) {
+const RUNNING_STATUSES = new Set(['active', 'review', 'merging', 'live', 'iterating']);
+
+/** An active stage the scheduler holds until other stages finish: counted as waiting, not active. */
+function isHeld(w: { status: string; waitingOn?: ReadonlyArray<unknown> }): boolean {
+  return w.status === 'active' && (w.waitingOn?.length ?? 0) > 0;
+}
+
+/** Tooltip for the "waiting" count: which stages hold how many others. Pure for tests. */
+export function waitingTitle(ws: ReadonlyArray<{ status: string; waitingOn?: ReadonlyArray<{ name: string }> }>): string {
+  const by = new Map<string, number>();
+  for (const w of ws) {
+    if (!isHeld(w)) continue;
+    for (const d of w.waitingOn ?? []) by.set(d.name, (by.get(d.name) ?? 0) + 1);
+  }
+  const parts = [...by.entries()].sort((a, b) => b[1] - a[1]).map(([name, n]) => `${n} waiting for ${name}`);
+  return `Started, but held until other stages finish: ${parts.join('; ')}`;
+}
+
+/** The story row's counts: what is running, waiting on other stages, stopped, not started yet, done and cancelled. Pure for tests. */
+export function storyRowCounts(ws: ReadonlyArray<{ status: string; waitingOn?: ReadonlyArray<unknown> }>) {
   const by = (pred: (s: string) => boolean) => ws.filter((w) => pred(w.status)).length;
   return {
-    active: by((s) => s === 'active' || s === 'review' || s === 'merging' || s === 'live' || s === 'iterating'),
+    active: ws.filter((w) => RUNNING_STATUSES.has(w.status) && !isHeld(w)).length,
+    waiting: ws.filter(isHeld).length,
     stalled: by((s) => s === 'stalled' || s === 'failed'),
     paused: by((s) => s === 'paused'),
     notStarted: by((s) => s === 'planning' || s === 'blocked' || s === 'pending'),
@@ -211,6 +231,7 @@ export function SwarmStoryRow({ spawn, index, onDeleted, onDeleteFailed }: Props
         <div className="sr-sub">
           <span className="seg"><b>{wsCount}</b> workstreams</span>
           {counts.active > 0 && <span className="seg" style={{ color: 'var(--sc-amber)' }} title="Running, in review or merging"><b>{counts.active}</b> active</span>}
+          {counts.waiting > 0 && <span className="seg" title={waitingTitle(ws)}><b>{counts.waiting}</b> waiting</span>}
           {counts.stalled > 0 && <span className="seg" style={{ color: 'var(--sc-red)' }} title="Stopped for the operator: open the stage to see why"><b>{counts.stalled}</b> stalled</span>}
           {counts.paused > 0 && <span className="seg" title="Paused, by the operator or waiting for a plan revision"><b>{counts.paused}</b> paused</span>}
           {counts.notStarted > 0 && <span className="seg" title="Not started yet: waiting for the stages they depend on"><b>{counts.notStarted}</b> not started</span>}
@@ -229,7 +250,6 @@ export function SwarmStoryRow({ spawn, index, onDeleted, onDeleteFailed }: Props
           {spawn.repoId && <span className="seg">repo <b>{spawn.repoId}</b></span>}
         </div>
         <StoryRunMetadata spawn={spawn} />
-        {detail && <StoryDeliveryStrip detail={detail} />}
         {!!spawn.chatSummary?.unroutedCount && <span className="sr-chip" title={Object.entries(spawn.chatSummary.unroutedReasons).map(([reason, count]) => `${reason.replaceAll('-', ' ')}: ${count}`).join('; ')}>
           {spawn.chatSummary.unroutedCount} chat alerts unrouted
         </span>}
@@ -331,9 +351,13 @@ export function SwarmStoryRow({ spawn, index, onDeleted, onDeleteFailed }: Props
         )}
       </button>
       {spawn.productId && <ChatRowControl key={`${spawn.productId}:${spawn.id}`} productId={spawn.productId} spawnId={spawn.id} title={spawn.storyTitle} summary={spawn.chatSummary} compact />}
+      <StoryRunsButton storyId={spawn.storyId} variant="row" />
       {policyProductId && (
         <StoryPoliciesButton productId={policyProductId} spawnId={spawn.id} storyId={spawn.storyId} title={spawn.storyTitle} variant="row" />
       )}
+      {/* The stage map gets its own full-width line under the header, so it is
+          not squeezed into the title column beside the badge, progress and buttons. */}
+      {detail && <div className="sr-strip"><StoryDeliveryStrip detail={detail} /></div>}
     </div>
   );
 }

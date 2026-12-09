@@ -1816,6 +1816,9 @@ public static class StoriesEndpoints
         var deliverables = await db.Deliverables.AsNoTracking()
             .Where(d => wsIds.Contains(d.WorkItemId))
             .ToListAsync();
+        // What each stage waits for, with the scheduler's own rule (WorkstreamGate),
+        // so the view names the stages a held row is waiting on.
+        var startedWsIds = await WorkstreamGate.StartedIdsAsync(db, wsIds, CancellationToken.None);
         var deliverablesByWs = deliverables
             .GroupBy(d => d.WorkItemId, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.OrderByDescending(d => d.CreatedAt).ToList(), StringComparer.OrdinalIgnoreCase);
@@ -2021,7 +2024,14 @@ public static class StoriesEndpoints
                 id = w.Id,
                 name = w.Name,
                 branch = w.Branch,
-                status = ResolveWorkstreamStatus(w.Id, baseStatus, depsByWs, workstreams),
+                status = ResolveWorkstreamStatus(w, baseStatus, depsByWs, workstreams, startedWsIds.Contains(w.Id)),
+                // Stages this one waits for before the scheduler may start or restart it
+                // (unfinished dependencies, and the stage behind an E2E dependency for a
+                // stage that has not started). Empty when nothing holds it.
+                waitingOn = w.Status is "active" or "planning"
+                    ? WorkstreamGate.Blocking(WorkstreamGate.EffectiveDeps(w, workstreams, depsByWs, startedWsIds.Contains(w.Id)), workstreams)
+                        .Select(d => new { id = d.Id, name = d.Name, status = d.Status }).ToArray()
+                    : Array.Empty<object>(),
                 cards = StoriesJsonHelpers.Deserialize(w.CardsJson),
                 prs = StoriesJsonHelpers.Deserialize(w.PrsJson),
                 deps = depsByWs.TryGetValue(w.Id, out var resolvedDeps) ? resolvedDeps.ToArray() : Array.Empty<string>(),
@@ -2263,35 +2273,19 @@ public static class StoriesEndpoints
     }
 
     private static string ResolveWorkstreamStatus(
-        string wsId,
+        WorkstreamRow ws,
         string baseStatus,
         IReadOnlyDictionary<string, HashSet<string>> depsByWs,
-        IReadOnlyList<WorkstreamRow> all)
+        IReadOnlyList<WorkstreamRow> all,
+        bool started)
     {
-        // 28.5 / 28.11 — surface "blocked" when a dependency PR is unmerged.
-        //
-        // Phase 49 follow-up — only "complete" upstream lets a downstream
-        // start (was "merging" or "complete"). Matches the orchestrator's
-        // tightened dep-check in StorySpawnOrchestrator.cs so the UI
-        // display agrees with what the claim sweep actually does: a
-        // downstream waiting on a "merging" upstream renders as blocked
-        // (the upstream's lifecycle hasn't fully settled — see notes in
-        // StorySpawnOrchestrator's dep-check block).
-        if (!depsByWs.TryGetValue(wsId, out var depIds) || depIds.Count == 0) return baseStatus;
-        foreach (var dep in depIds)
-        {
-            var depWs = all.FirstOrDefault(w => w.Id == dep);
-            if (depWs is null) continue;
-            // Phase 63 — historic and cancelled deps count as satisfied
-            // (mirrors the orchestrator's claim-sweep dep check).
-            if (depWs.Status is not "complete"
-                and not WorkstreamStatuses.Historic
-                and not "cancelled")
-            {
-                return baseStatus == "planning" ? "blocked" : baseStatus;
-            }
-        }
-        return baseStatus;
+        // 28.5 / 28.11 — a not-yet-started stage whose dependencies have not all
+        // finished shows as "blocked". Uses the claim sweep's rule (WorkstreamGate):
+        // only complete, historic or cancelled upstream lets a downstream start,
+        // and a dependency on "X — E2E" also waits for X.
+        if (baseStatus != "planning") return baseStatus;
+        var gate = WorkstreamGate.EffectiveDeps(ws, all, depsByWs, started);
+        return WorkstreamGate.Blocking(gate, all).Count > 0 ? "blocked" : baseStatus;
     }
 
     private static async Task<IResult> AdvancePhase(

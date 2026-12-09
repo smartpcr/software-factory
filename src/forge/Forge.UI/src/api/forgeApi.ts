@@ -456,6 +456,10 @@ export interface StorySpawnWorkstreamSummary {
   iter?: number;
   latestScore?: number | null;
   latestVerdict?: string | null;
+  /** Unfinished stages the scheduler waits for before it may start or restart this
+   *  one (its dependencies, and the stage behind an E2E dependency for a stage that
+   *  has not started). Empty or absent when nothing holds it. */
+  waitingOn?: Array<{ id: string; name: string; status: string }>;
   latestGenAgentId?: string | null;
   latestEvalAgentId?: string | null;
   /** Models the latest pair runs with, resolved server-side from agent + crew config. */

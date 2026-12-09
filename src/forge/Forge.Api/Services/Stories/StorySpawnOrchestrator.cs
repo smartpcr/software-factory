@@ -2462,6 +2462,7 @@ public sealed class StorySpawnOrchestrator
         // workstream to end up with the same default pair when the
         // resolver couldn't beat the legacy fallback. Late assignment
         // takes a fresh busy-set snapshot inside the parallel task.
+        var startedIds = await WorkstreamGate.StartedIdsAsync(db, workstreams.Select(w => w.Id).ToList(), ct);
         var readyList = new List<(WorkstreamRow ws, string baseBranch, int wsPoints)>();
         foreach (var w in workstreams)
         {
@@ -2653,46 +2654,14 @@ public sealed class StorySpawnOrchestrator
             // has run against the post-merge tip before the
             // downstream worktree is created. ~15-30s slower pipeline,
             // zero stale-base races.
-            // Waiting for a stage's E2E also waits for the stage itself: the E2E
-            // stage tests what the stage builds, and one that ran ahead of its stage
-            // (Stage 1.3 above) must not let the next stages start on code that is
-            // not on the base branch yet (harness:DSH-M5 Stage 3.4).
-            if (depsByWs.TryGetValue(w.Id, out var withStages) && withStages.Count > 0)
-            {
-                foreach (var e2eDep in withStages.ToList())
-                {
-                    var depRow = workstreams.FirstOrDefault(ww => ww.Id == e2eDep);
-                    var anchor = depRow?.PlanAnchor?.Split('@')[0];
-                    if (anchor is null || !anchor.EndsWith(CrewStoryArtifactStrategy.QaE2eAnchorSuffix, StringComparison.Ordinal)) continue;
-                    var stageAnchor = anchor[..^CrewStoryArtifactStrategy.QaE2eAnchorSuffix.Length];
-                    var stageRow = workstreams.FirstOrDefault(ww => ww.Id != w.Id
-                        && ww.Status is not "cancelled" and not WorkstreamStatuses.Historic
-                        && string.Equals(ww.PlanAnchor?.Split('@')[0], stageAnchor, StringComparison.Ordinal));
-                    if (stageRow is not null) withStages.Add(stageRow.Id);
-                }
-            }
-
-            if (depsByWs.TryGetValue(w.Id, out var depIds) && depIds.Count > 0)
-            {
-                // Phase 63 — "historic" and "cancelled" deps are treated
-                // as satisfied. Historic workstreams belong to a superseded
-                // decomposition whose code has already been merged or made
-                // irrelevant by the new plan. Cancelled workstreams were
-                // explicitly terminated by the operator. Without this,
-                // FK dep edges from new workstreams to old (historic)
-                // workstream IDs permanently block the entire DAG (observed
-                // 2026-05-14 on qq:MICROSOFT-TEAMS-MESS: 16 workstreams
-                // stuck behind 3 historic deps from the old
-                // messaging-abstractions-and-data-model phase).
-                var blocking = depIds
-                    .Select(id => workstreams.FirstOrDefault(ww => ww.Id == id))
-                    .Where(ww => ww is not null)
-                    .Where(ww => ww!.Status is not "complete"
-                        and not WorkstreamStatuses.Historic
-                        and not "cancelled")
-                    .ToList();
-                if (blocking.Count > 0) continue;
-            }
+            // Waiting for a stage's E2E also waits for the stage itself, but only
+            // for a stage that has not started (WorkstreamGate). Phase 63 —
+            // "historic" and "cancelled" deps are treated as satisfied: historic
+            // rows belong to a superseded decomposition and cancelled ones were
+            // terminated by the operator; without this, FK edges to old ids
+            // blocked whole DAGs (qq:MICROSOFT-TEAMS-MESS, 2026-05-14).
+            var gateDeps = WorkstreamGate.EffectiveDeps(w, workstreams, depsByWs, startedIds.Contains(w.Id));
+            if (WorkstreamGate.Blocking(gateDeps, workstreams).Count > 0) continue;
 
             if (await this.TryMoveExistingPrWorkstreamToReviewAsync(db, hub, spawn, w, prIdsByWorkstream, ct))
             {

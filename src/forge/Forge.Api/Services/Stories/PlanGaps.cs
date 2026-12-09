@@ -110,7 +110,10 @@ public static class PlanGaps
         + "`# Prerequisites and Decisions`, correct the stage, or add the stage that does the missing work. "
         + "Change only what the gap needs, because stages in progress follow the revised plan. Whatever only "
         + "the operator can settle (whether or when they act, a value only they know) is an Open Question "
-        + "now, never filled in by you; implementation cannot ask.";
+        + "now, never filled in by you; implementation cannot ask. No stage may wait for the operator once "
+        + "this revision merges: a human step the gap names (a review or sign-off, a credential, a renewal, "
+        + "a merge) is settled now through an Open Question, given to an agent or Forge's review crew, or "
+        + "made a stage dependency.";
 
     /// <summary>
     /// Record <paramref name="gaps"/> reported by <paramref name="workstreamId"/> and pause

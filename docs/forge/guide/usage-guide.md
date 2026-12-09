@@ -418,18 +418,20 @@ rebuilds its brief from the revised stage at the start of its next
 iteration, so a turn in progress is never interrupted. Gaps reported
 while a revision is under way join it.
 
-A step the plan already names as yours (renew a lab reservation, land a
-change in another repository, provide a credential) that simply has not
-been done is not a plan gap: revising the plan cannot do it. The agent
-reports it as waiting on the operator, and only that workstream stalls with
-the step as its reason. Do the step, then click **Retry**; the workstream
-resumes at its next iteration. When the step was answering a plan
-question, no Retry is needed: the revision that writes your answer in
-resumes the workstream when it merges, and a step that is still undone
-stalls it again. Pushing a release or module tag is not one of your steps:
-the stage's agent pushes the tag the plan names, at the merged commit it
-names, and never moves or deletes an existing tag. Plan agents never write such a step as
-settled ("the operator renews until ...") unless you said so; they ask.
+**No human steps in implementation.** Once the plan is settled, the stages
+run without you and never wait for you. Anything that needs you is settled
+while the plan is written: a decision or a value is an Open Question, and a
+prerequisite only you can provide (a credential, a lab reservation) is done
+and recorded in `# Prerequisites and Decisions` before the plan passes. In the
+stages, reviews are done by Forge's review crew on each PR, agents push the
+tags the plan names (at the merged commit it names, never moving or deleting
+an existing tag), and an order between stages is a stage dependency that
+Forge enforces. The plan evaluator rejects a plan that leaves a step to you in
+a stage. If a stage still finds something only a human can do, it reports a
+plan gap: Forge revises the plan to give the step to an agent or settle it
+with you there, and only that stage waits for the revision. Plan agents never
+write a commitment of yours as settled ("the operator renews until ...")
+unless you said so; they ask.
 
 **Your own plan revisions.** You can also edit `implementation-plan.md`
 yourself and merge it into the base branch, for example to switch a lab or

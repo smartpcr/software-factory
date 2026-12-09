@@ -449,6 +449,18 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                   whether and by when the operator will act -- is an Open Question for the operator now;
                   never fill it in from examples or defaults, and never leave it for implementation to
                   discover. A plan with an unsettled prerequisite or choice is not ready to pass.
+                - No human in implementation: once this plan passes, the stages run without the
+                  operator, and nothing in a stage may wait for them. Never write a stage step,
+                  checkbox or merge condition for the operator (a review or sign-off, a credential,
+                  renewing a reservation, pushing a tag, merging another stage). Instead:
+                  (a) a human prerequisite (a credential, a lab reservation, a release decision) is
+                  done or decided NOW, in the plan phase: ask it as an Open Question and record the
+                  operator's answer and its status in `# Prerequisites and Decisions`; (b) a review
+                  is done by Forge's review crew on each stage's PR (never a human review as a merge
+                  gate; a security-sensitive change lists what the review crew must check); (c) a
+                  tag, a release or a merge is a stage's own step (agents push the tags the plan
+                  names, Forge merges); (d) an order between stages is a stage dependency, never a
+                  step to "merge Stage N first".
                 """,
                 $"{docDir}/implementation-plan.md"),
 
@@ -3759,6 +3771,17 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             `iterate`, whatever the rest of the doc scores. Values copied from
             examples or sample data in docs and tests are never an answer.
 
+            ## No operator steps in the stages
+            Once the plan passes, implementation runs without a human. Check
+            every stage step, checkbox, merge condition and
+            `# Prerequisites and Decisions` entry: if any stage would wait for
+            the operator (a human review or sign-off, a credential, renewing a
+            reservation, pushing a tag, merging another stage), list it as
+            `- [ ] N. OPERATOR STEP IN A STAGE -- <quote>: settle it now (an
+            Open Question answered in the plan phase), give it to an agent or
+            Forge's review crew, or make it a stage dependency.` and return
+            `iterate`, whatever the rest of the doc scores.
+
             ## Open-questions hard gate
             If the generator surfaced open questions in its
             `## Open Questions` JSON block AND the operator hasn't answered
@@ -4755,7 +4778,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                    fix did NOT work. Stop trying the same edit shape. Try a
                    structural change instead: split the change across files,
                    report it under `## Plan Gaps` when the plan itself is wrong
-                   or silent, or ask the operator to pin a decision. Three consecutive
+                   or silent. Three consecutive
                    iters of the same checkbox flipping back to `[ ]` trips
                    the convergence detector and stalls the workstream.
 
@@ -4785,22 +4808,18 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 a build break, a failing test, or work inside this stage's scope is
                 yours to fix, never a plan gap.
 
-                ## A step that is the operator's and not done is not a plan gap
-                When the plan already names the step that blocks you as the
-                operator's (renew a lab reservation or lease, land or release a
-                change in another repository, provide a credential) and it simply
-                has not been done, the plan is right and revising it cannot help.
-                Finish and commit everything you can do without it, then end your
-                output with:
-
-                ## Waiting On Operator
-                - <the operator step, where the plan names it (doc and section),
-                  and the evidence it is not done, e.g. the command you ran and
-                  its output>
-
-                Forge stalls only this workstream and shows the operator the step;
-                it resumes at your next iteration when they have done it and click
-                Retry. Never report the same step under `## Plan Gaps`.
+                ## Never wait for the operator
+                Once the plan is settled, implementation runs without a human. If
+                this stage needs something only a human can do -- a review or
+                sign-off, a credential, renewing a reservation or lease, a release
+                decision -- the plan is wrong, even when it names that step as the
+                operator's. Finish and commit everything you can do without it, then
+                report it under `## Plan Gaps`, saying it is a human step and what
+                an agent or Forge could do instead (Forge's review crew reviews every
+                PR; you push the tags the plan names; Forge merges stages in their
+                dependency order). A stage the plan says must merge first is a
+                missing dependency: report that as a plan gap too. Never wait for the
+                operator and never ask them to act.
                 """;
 
             var evaluatorPrompt = $$"""
@@ -4867,7 +4886,10 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 The engineer cannot ask the operator questions: when the plan does
                 not settle something the stage needs, they report it under
                 `## Plan Gaps` and Forge reopens the plan before you score. Never
-                call for an operator question in your notes.
+                call for an operator question in your notes, and never make the
+                operator's action (a review, a sign-off, a merge) a condition for
+                passing: implementation runs without a human once the plan is
+                settled. A step only a human could do is a plan gap.
 
                 ## CONSTRAINT FRESHNESS CHECK BEFORE FLAGGING DRIFT
                 Before flagging the impl as "drifts from the plan / spec /

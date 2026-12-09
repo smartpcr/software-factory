@@ -242,6 +242,9 @@ function workstreamRect(w: StorySpawnWorkstreamSummary): Rect {
     extras.push(`open Qs: ${w.unansweredQuestionCount}`);
   }
   if (w.status === 'stalled' && w.stallReason) extras.push(`reason: ${w.stallReason}`);
+  if (w.waitingOn && w.waitingOn.length > 0) {
+    extras.push(`waiting for: ${w.waitingOn.map((d) => `${d.name} (${d.status})`).join(', ')}`);
+  }
   return {
     // Same rule as the story row's "open questions" count: cancelled and
     // historic workstreams will never act on an answer.
