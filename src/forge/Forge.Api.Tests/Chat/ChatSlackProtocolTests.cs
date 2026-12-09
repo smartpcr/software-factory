@@ -176,7 +176,7 @@ public sealed class ChatSlackProtocolTests
         sink.BeforeAccept = async ct => { try { await Task.Delay(Timeout.Infinite, ct); } finally { timedOut = true; } };
         socket.Push(SlackProviderFixture.Event("slow")); await SlackProviderFixture.UntilAsync(() => timedOut);
         Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(3)); Assert.Equal(2, socket.Acknowledged.Count);
-        cancel.Cancel(); await receiving.WaitAsync(TimeSpan.FromSeconds(2));
+        cancel.Cancel(); await receiving.WaitAsync(TimeSpan.FromSeconds(30));
     }
 
     [Theory]

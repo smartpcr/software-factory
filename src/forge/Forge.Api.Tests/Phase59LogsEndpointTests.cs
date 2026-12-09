@@ -206,21 +206,21 @@ public class Phase59LogsEndpointTests
         Assert.DoesNotContain("test-99-99999", body); // no adjacent-file leak in error body
     }
 
-    // ── T16b — unknown workstream → 404 ─────────────────────────────────
+    // ── T16b — unknown workstream → 403 ─────────────────────────────────
 
     [Fact]
-    public async Task T16b_GetLog_UnknownWorkstream_Returns404()
+    public async Task T16b_GetLog_UnknownWorkstream_Returns403()
     {
         using var f = new ForgeWebApplicationFactory();
         using var client = f.CreateClient();
 
-        // Don't seed anything. Hitting /logs/anything for a
-        // workstream id the DB doesn't know about should fall
-        // through the resolver's null-WorktreePath branch and
-        // 404 with a clear title — never crash.
+        // Don't seed anything. A workstream id the DB doesn't know
+        // about is a target the capability check cannot resolve, so
+        // it is denied with 403 (not 404) — callers can't probe which
+        // workstreams exist — and the request never crashes.
         var resp = await client.GetAsync("/api/workstreams/ws-totally-unknown/logs/test-1-12345.log");
 
-        Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
     }
 
     // ── T17 — Auth: endpoint is intentionally open today ────────────────

@@ -44,6 +44,7 @@ public class RestartBehaviorTests
     private static WorkItemRow NewWorkItem(string id, string state = "active", string execStatus = "idle", int points = 0) => new()
     {
         Id = id,
+        RepoId = ForgeSeed.DefaultRepoId,
         Type = "step",
         Track = "design",
         State = state,

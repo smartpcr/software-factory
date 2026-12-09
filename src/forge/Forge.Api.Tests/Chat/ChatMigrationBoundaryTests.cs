@@ -137,7 +137,7 @@ public class ChatMigrationBoundaryTests
             return TelegramProviderFixture.Ok(new[] { TelegramProviderFixture.Message(55) });
         };
         var poll = f.ReadAsync(sp => sp.GetRequiredService<ChatInboundPump>().RunOnceAsync(default));
-        await legacyStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await legacyStarted.Task.WaitAsync(TimeSpan.FromSeconds(30));
         var cutover = f.CutoverAsync(); Assert.False(cutover.IsCompleted); legacyFinish.TrySetResult();
         Assert.Equal(1, await poll); Assert.Equal(55, (await cutover).PluginCursor);
         var pluginStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -150,7 +150,7 @@ public class ChatMigrationBoundaryTests
             finally { pluginStopped.TrySetResult(); }
         };
         await f.Services.GetRequiredService<ChatConnectionSupervisor>().RefreshAsync(default);
-        await pluginStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await pluginStarted.Task.WaitAsync(TimeSpan.FromSeconds(30));
         Assert.Equal(0, await f.ReadAsync(sp => sp.GetRequiredService<ChatInboundPump>().RunOnceAsync(default)));
         var rollback = await f.RollbackAsync(); Assert.True(pluginStopped.Task.IsCompleted); Assert.Equal(55, rollback.LegacyCursor);
         f.Http.Override = null;
@@ -321,7 +321,7 @@ public class ChatMigrationBoundaryTests
             started.TrySetResult(); await finish.Task.WaitAsync(ct); return TelegramProviderFixture.Ok(new { message_id = 555 });
         };
         var send = f.ReadAsync(sp => sp.GetRequiredService<ChatBridgeService>().RunOutboundOnceAsync(default));
-        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(30));
         var cutover = f.CutoverAsync(new ChatMigrationSelection("p", "shared"));
         try
         {

@@ -259,6 +259,20 @@ public static class DbBoundary
     public static readonly IReadOnlySet<string> KnownTableNames =
         AllTables.Select(t => t.TableName).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// Tables classified <see cref="DbKind.Control"/> above (so the splitter
+    /// leaves them in <c>forge.db</c>) that nonetheless live physically in
+    /// every per-product <c>{slug}.db</c> after a dedicated move. Today only
+    /// <c>repos</c> (Phase 80.B, <see cref="RepoMoveToProductService"/>): the
+    /// historical migrations that created and altered it ran on the control
+    /// file, while the migrations added after the move (Phase 83, 84, 94)
+    /// alter the product copy and fan out per product. Both are correct, so a
+    /// table listed here may appear on either side of a migration's catalog
+    /// entry.
+    /// </summary>
+    public static readonly IReadOnlySet<string> MovedToProductDb =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "repos" };
+
     public static DbTableSpec? TryGet(string tableName) =>
         AllTables.FirstOrDefault(t => string.Equals(t.TableName, tableName, StringComparison.OrdinalIgnoreCase));
 }

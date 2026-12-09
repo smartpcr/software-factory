@@ -622,6 +622,10 @@ public sealed class ImplSpawnGuardTests
         Assert.Equal(480, SyncConstants.InflightSpawnGuardMinSeconds);
         Assert.Equal(120, SyncConstants.InflightSpawnGuardBudgetSlackSeconds);
         Assert.Equal(90, SyncConstants.FailureBackoffBaseSeconds);
-        Assert.Equal(1800, SyncConstants.FailureBackoffMaxSeconds);
+        // Cap lowered 1800 -> 300 (faa64901) so a transient/self-healing
+        // failure re-drives quickly; it must stay above the base so the
+        // backoff still escalates past the first failure.
+        Assert.Equal(300, SyncConstants.FailureBackoffMaxSeconds);
+        Assert.True(SyncConstants.FailureBackoffMaxSeconds > SyncConstants.FailureBackoffBaseSeconds);
     }
 }

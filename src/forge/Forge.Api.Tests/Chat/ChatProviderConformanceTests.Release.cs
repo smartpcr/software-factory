@@ -193,7 +193,7 @@ public sealed partial class ChatProviderConformanceTests
                     await SlackProviderFixture.UntilAsync(() => sink.Envelopes.Count == i && f.Acknowledgements == Math.Max(0, i - 1));
                 }
             }
-            finally { cancel.Cancel(); await receiving.WaitAsync(TimeSpan.FromSeconds(3)); }
+            finally { cancel.Cancel(); await receiving.WaitAsync(TimeSpan.FromSeconds(30)); }
         }
         else await f.Session.ReceiveAsync(sink, CancellationToken.None);
         Assert.Equal(2, f.Acknowledgements);

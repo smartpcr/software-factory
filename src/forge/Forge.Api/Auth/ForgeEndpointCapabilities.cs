@@ -96,6 +96,13 @@ public sealed class ForgeEndpointCapabilityMiddleware(RequestDelegate next)
         if (entry is not null)
         {
             var (capability, target) = ForgeEndpointCapabilities.Resolve(entry, ctx, action.ProductId);
+            // An execution route on a plain work item (no workstream behind the id)
+            // is a work-item write. The workstream capability refuses such an id and
+            // the work-item capability refuses workstream ids, so each id is judged
+            // under exactly one; an unknown or foreign id fails both with the same 403.
+            if (entry.TargetKind == "execution-alias" && target.WorkstreamId is { } executionId
+                && !await authorizer.IsAllowedAsync(actor, capability, target, ctx.RequestAborted))
+                (capability, target) = (ForgeCapabilities.WorkItemWrite, new(target.ProductId, WorkItemId: executionId));
             await authorizer.RequireAsync(actor, capability, target, ctx.RequestAborted);
         }
         else if (!HttpMethods.IsGet(ctx.Request.Method) && !HttpMethods.IsHead(ctx.Request.Method) && !HttpMethods.IsOptions(ctx.Request.Method))

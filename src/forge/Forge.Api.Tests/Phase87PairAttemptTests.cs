@@ -40,7 +40,12 @@ public class Phase87PairAttemptTests
     private static async Task<ForgeWebApplicationFactory> BootAsync()
     {
         var f = new ForgeWebApplicationFactory();
-        using (f.CreateClient()) { /* triggers boot + migrations */ }
+
+        // Resolving Services boots the host (and runs the migrations) without
+        // CreateClient's operator sign-in: these tests only read the DB, and
+        // the sign-in's HTTP round-trips can hit HttpClient's 100 s timeout
+        // when a long full run starves the thread pool.
+        _ = f.Services;
         return f;
     }
 

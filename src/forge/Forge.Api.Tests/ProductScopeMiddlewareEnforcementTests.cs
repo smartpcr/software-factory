@@ -49,7 +49,7 @@ public class ProductScopeMiddlewareEnforcementTests
     public async Task SingleProduct_NoScope_AutoBindsAndReturnsRealData()
     {
         using var f = new ForgeWebApplicationFactory();
-        using var client = f.CreateClient();
+        using var client = f.CreateClient(selectDefaultProduct: false);
 
         // Confirm the test factory seeded exactly one product.
         using (var scope = f.Services.CreateScope())
@@ -76,7 +76,7 @@ public class ProductScopeMiddlewareEnforcementTests
         // The exact endpoint shape that triggered the user's bug
         // (/api/work-items/{id}/execution).
         using var f = new ForgeWebApplicationFactory();
-        using var client = f.CreateClient();
+        using var client = f.CreateClient(selectDefaultProduct: false);
 
         // Hit the endpoint with an unknown id — we don't care about
         // the row contents, just that the request gets past the
@@ -170,7 +170,7 @@ public class ProductScopeMiddlewareEnforcementTests
             await control.SaveChangesAsync();
         }
 
-        using var client = f.CreateClient();
+        using var client = f.CreateClient(selectDefaultProduct: false);
         var resp = await client.GetAsync("/api/workstreams/");
 
         // Pass through — endpoint runs unscoped (silent-empty), but the

@@ -118,10 +118,17 @@ internal sealed class SlackProviderFixture : HttpMessageHandler, IHttpClientFact
                 channel = new { id = "C1" }, container = new { type = "message", channel_id = "C1", message_ts = "1700000000.000100", is_ephemeral = true },
                 actions = new[] { new { type = "button", action_id = "forge_identity_link", value = key } } },
         });
-    internal static async Task UntilAsync(Func<bool> condition)
+    // Waits on the real condition; the deadline only bounds a hang. It is generous because a loaded
+    // full-suite run can stall background receivers for seconds, and a met condition returns at once.
+    internal static async Task UntilAsync(Func<bool> condition, TimeSpan? deadline = null)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
-        while (!condition()) await Task.Delay(10, timeout.Token);
+        var limit = deadline ?? TimeSpan.FromSeconds(30);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (!condition())
+        {
+            if (watch.Elapsed >= limit) throw new TimeoutException($"Condition not met within {limit.TotalSeconds:0} s.");
+            await Task.Delay(10);
+        }
     }
 }
 

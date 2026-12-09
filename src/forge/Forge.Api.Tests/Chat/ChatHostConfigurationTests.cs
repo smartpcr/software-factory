@@ -310,7 +310,9 @@ public class ChatHostConfigurationTests : IDisposable
 
     private async Task RunPowerShellAsync(string script, string settingsPath)
     {
-        var scriptPath = this.WriteSettings($"fixture-{Guid.NewGuid():N}.ps1", "$ErrorActionPreference = 'Stop'\n" + script);
+        // Load the module that defines WebRequestSession before the scripts name the type: pwsh otherwise loads
+        // it on a start-up background thread, and under CPU load the script can run first ("Unable to find type").
+        var scriptPath = this.WriteSettings($"fixture-{Guid.NewGuid():N}.ps1", "$ErrorActionPreference = 'Stop'\nImport-Module Microsoft.PowerShell.Utility\n" + script);
         var start = new ProcessStartInfo("pwsh") { UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true };
         start.ArgumentList.Add("-NoProfile");
         start.ArgumentList.Add("-NonInteractive");
@@ -322,7 +324,8 @@ public class ChatHostConfigurationTests : IDisposable
         using var process = Process.Start(start)!;
         var output = process.StandardOutput.ReadToEndAsync();
         var error = process.StandardError.ReadToEndAsync();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        // pwsh start-up alone can take tens of seconds while a parallel suite saturates the machine.
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(120));
         try { await process.WaitForExitAsync(timeout.Token); }
         catch { process.Kill(entireProcessTree: true); throw; }
         Assert.True(process.ExitCode == 0, (await output) + (await error));

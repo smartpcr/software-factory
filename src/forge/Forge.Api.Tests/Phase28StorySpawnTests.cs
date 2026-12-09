@@ -1197,10 +1197,12 @@ public class Phase28StorySpawnTests
                 var pr = await db.Prs.AsNoTracking().FirstAsync(p => p.Id == prId);
                 Assert.Equal("merged", pr.Col);
                 Assert.False(pr.IsActive);
-                // After the reconciliation the workstream is at
-                // "merging"; the merging→complete advance fires on the
-                // next tick.
-                Assert.Equal("merging", reload.Status);
+                // After the reconciliation the review pass leaves the
+                // workstream at "merging". Since c298af87 the same drive
+                // runs the implement pass after review, and its
+                // already-merged heal completes any workstream whose PR is
+                // merged, so one drive can already reach "complete".
+                Assert.Contains(reload.Status, new[] { "merging", "complete" });
             }
 
             // Drive again — merging → complete now that PrRow.Col is
@@ -1368,7 +1370,9 @@ public class Phase28StorySpawnTests
                     // Phase 80.F — a story requires a bound repo; seed one and point
                     // the product's DefaultRepoId at it so story-create resolves it.
                     const string repoId = "p-am-main-repo";
-                    control.Products.Add(new ProductRow { Id = productId, Name = "AM main product", Sort = 99, DefaultRepoId = repoId });
+                    // Every product has a slug (create derives one); the capability
+                    // check opens the product's DB by it.
+                    control.Products.Add(new ProductRow { Id = productId, Name = "AM main product", Slug = productId, Sort = 99, DefaultRepoId = repoId });
                     db.Repos.Add(new RepoRow
                     {
                         Id = repoId,
@@ -1847,14 +1851,19 @@ public class Phase28StorySpawnTests
         finally { f.Dispose(); }
     }
 
-    /// <summary>cross-cutting — writes require X-Forge-User header.</summary>
+    /// <summary>
+    /// cross-cutting — writes require an authenticated operator session.
+    /// <c>factory.CreateClient()</c> returns a signed-in operator, so the
+    /// request is sent from an anonymous client (trusted Origin, no
+    /// session) and must be refused with 401 before any story lookup.
+    /// </summary>
     [Fact]
     public async Task CrossCutting_Writes_Require_Auth_Header()
     {
         var f = new ForgeWebApplicationFactory();
         try
         {
-            using var anon = f.CreateClient();
+            using var anon = f.AnonymousClient();
             var resp = await anon.PostAsJsonAsync("/api/stories/WI-X/spawn", new { });
             Assert.Equal(HttpStatusCode.Unauthorized, resp.StatusCode);
         }

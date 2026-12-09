@@ -280,11 +280,33 @@ public class Phase47PairDiversityTests
             EndedAt = null,
             Status = "running",
         });
+
+        // Under 24h old but on the cutoff's UTC calendar date. A text
+        // compare of EF's "yyyy-MM-dd HH:mm:ss" against an "o" cutoff
+        // ("yyyy-MM-ddTHH:mm:ss") wrongly reaped such rows (' ' < 'T'),
+        // which also hit agent-fresh whenever the test ran 00:00-00:05 UTC.
+        var cutoff = now - BusyAgentsHelper.StaleAgentUsageCap;
+        var sameDay = new DateTimeOffset(cutoff.UtcDateTime.Date.AddHours(23).AddMinutes(59), TimeSpan.Zero);
+        if (sameDay - cutoff < TimeSpan.FromMinutes(1))
+        {
+            sameDay = cutoff + TimeSpan.FromMinutes(30);
+        }
+
+        control.AgentUsage.Add(new AgentUsageRow
+        {
+            AgentId = "agent-same-day", CrewId = "crew-X",
+            TaskId = "same-day", Model = "m",
+            StartedAt = sameDay,
+            EndedAt = null,
+            Status = "running",
+        });
         await control.SaveChangesAsync(); await db.SaveChangesAsync();
 
         var reaped = await BusyAgentsHelper.ReapStaleAsync(control);
 
         Assert.Equal(1, reaped);
+        var sameDayRow = await control.AgentUsage.AsNoTracking().FirstAsync(u => u.AgentId == "agent-same-day");
+        Assert.Null(sameDayRow.EndedAt);
 
         // Verify only the stale row was closed; the fresh one still has
         // null EndedAt and would still register as busy.

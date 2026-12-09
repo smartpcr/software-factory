@@ -81,7 +81,9 @@ public sealed class ChatRuntimeBoundaryTests
         await using var f = new ChatRuntimeTestFactory(); await f.SetupAsync();
         foreach (var workspace in new[] { "T1", "T2" })
             await f.RunAsync("admin", (s, a) => s.PutConnectionAsync(a, workspace, ChatPluginTestFactory.Connection("slack", workspace)));
-        var supervisor = f.Services.GetRequiredService<ChatConnectionSupervisor>(); await supervisor.RefreshAsync(default); await Task.Delay(30);
+        var supervisor = f.Services.GetRequiredService<ChatConnectionSupervisor>(); await supervisor.RefreshAsync(default);
+        // Receivers start on the thread pool: wait for the first to run, then leave time for a second one to show.
+        await SlackProviderFixture.UntilAsync(() => f.Slack.Sessions.Values.Sum(s => s.ReceiveCalls) > 0); await Task.Delay(200);
         Assert.Equal(1, f.Slack.Sessions.Values.Sum(s => s.ReceiveCalls));
         var receiver = f.Slack.Sessions.Values.Single(s => s.Sink is not null);
         var envelope = new ChatInboundEnvelope("slack", receiver.ConnectionId, "socket-envelope", new(receiver.ConnectionId, "T2", "channel"), "U1", "text", "1.0001", null, "safe", null, f.Clock.GetUtcNow());

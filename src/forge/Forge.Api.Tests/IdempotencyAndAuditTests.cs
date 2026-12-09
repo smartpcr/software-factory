@@ -89,6 +89,6 @@ public class IdempotencyAndAuditTests : IClassFixture<ForgeWebApplicationFactory
         var newest = afterDoc.RootElement[0];
         Assert.Equal("POST", newest.GetProperty("method").GetString());
         Assert.Contains("/api/prs/", newest.GetProperty("path").GetString());
-        Assert.Equal("auditor@test", newest.GetProperty("user").GetString());
+        Assert.Equal(ForgeWebApplicationFactory.DefaultOperatorId, newest.GetProperty("user").GetString());
     }
 }

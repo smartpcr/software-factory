@@ -77,6 +77,76 @@ public static class OperatorTestIdentity
         await db.SaveChangesAsync();
     }
 
+    /// <summary>
+    /// Seeds a work item in the default product's repo (<see cref="ForgeSeed.DefaultRepoId"/>)
+    /// unless it exists. Per-item routes authorize the caller against the item's repo, so a
+    /// test that addresses an item by id needs the item itself, not only its child rows.
+    /// </summary>
+    public static async Task SeedOwnedWorkItemAsync(this WebApplicationFactory<Program> app, string id, string type = "task")
+    {
+        using var scope = app.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        if (await db.WorkItems.AnyAsync(w => w.Id == id)) return;
+        db.WorkItems.Add(new WorkItemRow
+        {
+            Id = id, RepoId = ForgeSeed.DefaultRepoId, Type = type, Track = "dev", State = "active", Title = id,
+            CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
+        });
+        await db.SaveChangesAsync();
+    }
+
+    /// <summary>
+    /// Mirrors a product-DB repo into the control-DB repo registry, as attaching a repo
+    /// through the API does. <c>/api/repos/{id}</c> routes resolve the owning product from
+    /// the registry, so a repo seeded only in the product DB belongs to no product.
+    /// </summary>
+    public static RepoRow Registered(ControlDbContext control, string productSlug, RepoRow repo)
+    {
+        control.RepoRegistry.Add(new RepoRegistryRow
+        {
+            Id = repo.Id, ProductId = repo.ProductId, ProductSlug = productSlug, Kind = repo.Kind,
+            RemoteUrl = repo.RemoteUrl, DisplayName = repo.DisplayName, CloneRoot = repo.CloneRoot,
+            LastSyncAt = repo.LastSyncAt, LastSyncCursor = repo.LastSyncCursor,
+            LastSyncStatus = repo.LastSyncStatus, LastSyncError = repo.LastSyncError,
+        });
+        return repo;
+    }
+
+    /// <summary>
+    /// A product-DB repo in the default product with no clone root, so rows bound to it are
+    /// owned by the signed-in test operator while git cleanup paths stay skipped.
+    /// </summary>
+    public static RepoRow OwnedRepo(string id) => new()
+    {
+        Id = id, ProductId = ForgeSeed.DefaultProductId, Kind = "local", DisplayName = id,
+        RemoteUrl = $"https://example.invalid/{id}-{Guid.NewGuid():N}", DefaultBranch = "main", CloneRoot = string.Empty,
+    };
+
+    /// <summary>
+    /// A signed-in client for an operator who is NOT the product owner: enrolled (not host
+    /// admin), granted <paramref name="role"/> on <paramref name="productId"/>, paired through
+    /// the real flow, with that product selected. For tests asserting that a non-owner caller
+    /// is refused; <see cref="AnonymousClient"/> covers a caller with no session at all.
+    /// </summary>
+    public static async Task<HttpClient> NonOwnerClientAsync(this WebApplicationFactory<Program> app,
+        string id = "non-owner", string role = "human", string productId = ForgeSeed.DefaultProductId)
+    {
+        await app.EnrollAsync(id, admin: false, productId: productId, role: role);
+        var client = await app.PairedClientAsync(id);
+        client.DefaultRequestHeaders.Add(ProductScope.HeaderName, productId);
+        return client;
+    }
+
+    /// <summary>Seeds a standalone workstream in the default product's repo unless it exists.</summary>
+    public static async Task SeedOwnedWorkstreamAsync(this WebApplicationFactory<Program> app, string id, string status = "active")
+    {
+        using var scope = app.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        if (await db.Workstreams.AnyAsync(w => w.Id == id)) return;
+        db.Workstreams.Add(new WorkstreamRow { Id = id, RepoId = ForgeSeed.DefaultRepoId, Name = id, Status = status });
+        await db.SaveChangesAsync();
+    }
+
     public static async Task<ForgeActor> ProviderActorAsync(this WebApplicationFactory<Program> app, string tenant = "123", string sender = "123")
     {
         using var scope = app.Services.CreateScope();

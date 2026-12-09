@@ -113,6 +113,7 @@ public class Phase82IterationPromptEndpointTests
     public async Task GetIterationPrompts_NoRows_ReturnsEmptyList()
     {
         using var f = new ForgeWebApplicationFactory();
+        await f.SeedOwnedWorkItemAsync(WorkItemId);
 
         using var client = f.CreateClient();
         var resp = await client.GetAsync($"/api/work-items/{WorkItemId}/iteration-prompts");
@@ -129,10 +130,8 @@ public class Phase82IterationPromptEndpointTests
     {
         using var f = new ForgeWebApplicationFactory();
 
-        // No WorkItemRow needed — ClearTranscript no-ops on absent
-        // work item (the `wi` lookup at the end is a "if not null"
-        // branch), and the prompt-delete branch runs before that.
-        // Two prompt rows: one each for the generator + evaluator
+        // SeedAsync also seeds the work item: the route authorizes
+        // against its repo. Two prompt rows: one each for the generator + evaluator
         // of iter 1.
         await SeedAsync(f, iter: 1, role: "generator", userPrompt: "to-be-deleted-gen");
         await SeedAsync(f, iter: 1, role: "evaluator", userPrompt: "to-be-deleted-eval");
@@ -159,6 +158,8 @@ public class Phase82IterationPromptEndpointTests
         string role,
         string userPrompt)
     {
+        // The route authorizes against the work item's repo, so the item exists.
+        await f.SeedOwnedWorkItemAsync(WorkItemId);
         using var scope = f.Services.CreateScope();
         var store = scope.ServiceProvider.GetRequiredService<IterationPromptStore>();
         await store.SaveAsync(

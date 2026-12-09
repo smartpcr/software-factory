@@ -213,7 +213,9 @@ public sealed class ChatRuntimeTests
     {
         await using var f = new ChatRuntimeTestFactory(); await f.SetupAsync();
         var supervisor = f.Services.GetRequiredService<ChatConnectionSupervisor>();
-        await supervisor.RefreshAsync(default); await Task.Delay(30);
+        await supervisor.RefreshAsync(default);
+        // The receiver starts on the thread pool: wait for it to run, then leave time for a duplicate to show.
+        await SlackProviderFixture.UntilAsync(() => f.Alpha.Sessions.TryGetValue("alpha-one", out var started) && started.ReceiveCalls > 0); await Task.Delay(200);
         var original = f.Alpha.Sessions["alpha-one"];
         Assert.Equal(1, original.ReceiveCalls);
         var runtime = f.Services.GetRequiredService<ChatRuntimeState>(); var writes = runtime.CompletedWrites;

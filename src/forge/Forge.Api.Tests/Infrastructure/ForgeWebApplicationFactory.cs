@@ -15,7 +15,9 @@ using Forge.Api.Services.Stories;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.Mvc.Testing.Handlers;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -78,11 +80,20 @@ public class ForgeWebApplicationFactory : WebApplicationFactory<Program>
     /// </summary>
     internal const string DefaultClientHeader = "X-Forge-Test-Default-Client";
 
+    /// <summary><see cref="DefaultClientHeader"/> value: also select the default product.</summary>
+    internal const string DefaultClientWithProduct = "1";
+
+    /// <summary><see cref="DefaultClientHeader"/> value: leave product selection to the request.</summary>
+    internal const string DefaultClientWithoutProduct = "no-product";
+
     private const string ProdFolderDefault = @"E:\forge";
     private const string ProdDbDefault = @"E:\forge\forge.db";
 
+    private const int MaxPairAttempts = 3;
+
     private readonly string folder = Path.Combine(Path.GetTempPath(), $"forge-test-{Guid.NewGuid():N}");
     private readonly Dictionary<string, string?> extraConfig;
+    private readonly SemaphoreSlim enrollGate = new(1, 1);
 
     /// <summary>
     /// Per-instance temp folder containing the control DB and any
@@ -337,22 +348,43 @@ public class ForgeWebApplicationFactory : WebApplicationFactory<Program>
     /// <summary>
     /// A client for the API, signed in as <see cref="DefaultOperatorId"/> unless
     /// <see cref="SignInClients"/> is false. Hides the base method so tests that
-    /// call <c>factory.CreateClient()</c> get a session; the base sets the base
-    /// address only after its configure step, so the sign-in happens here, after
-    /// the client is built. <see cref="WebApplicationFactory{TEntryPoint}.CreateClient(WebApplicationFactoryClientOptions)"/>
+    /// call <c>factory.CreateClient()</c> get a session.
+    /// <see cref="WebApplicationFactory{TEntryPoint}.CreateClient(WebApplicationFactoryClientOptions)"/>
     /// stays anonymous.
+    /// <para>
+    /// The sign-in runs inside the client's handler chain, before its first
+    /// request, so this method never blocks a thread on HTTP calls: under a
+    /// long parallel run, blocking here starved the thread pool and stalled
+    /// requests past the HttpClient timeout and the pairing-challenge lifetime.
+    /// </para>
     /// </summary>
     /// <returns>The client.</returns>
-    public new HttpClient CreateClient()
-    {
-        var client = base.CreateClient();
-        if (!this.SignInClients) return client;
-        client.DefaultRequestHeaders.Add(DefaultClientHeader, "1");
+    public new HttpClient CreateClient() => this.CreateClient(selectDefaultProduct: true);
 
-        // Off the caller's context: the test host has no synchronization
-        // context to block, and callers here are synchronous.
-        var csrf = Task.Run(() => this.SignInAsync(client)).GetAwaiter().GetResult();
-        client.DefaultRequestHeaders.Add(OperatorAuthentication.CsrfHeader, csrf);
+    /// <summary>
+    /// Like <see cref="CreateClient()"/>; with <paramref name="selectDefaultProduct"/> false
+    /// the signed-in client sends no product unless the test sets one, for tests of the
+    /// API's own product-scope resolution.
+    /// </summary>
+    /// <param name="selectDefaultProduct">Whether requests that name no product get the default product.</param>
+    /// <returns>The client.</returns>
+    public HttpClient CreateClient(bool selectDefaultProduct)
+    {
+        if (!this.SignInClients) return base.CreateClient();
+        var handlers = new List<DelegatingHandler>();
+        if (this.ClientOptions.AllowAutoRedirect)
+        {
+            handlers.Add(new RedirectHandler(this.ClientOptions.MaxAutomaticRedirections));
+        }
+
+        handlers.Add(new DefaultOperatorSignInHandler(this));
+        if (this.ClientOptions.HandleCookies)
+        {
+            handlers.Add(new CookieContainerHandler());
+        }
+
+        var client = this.CreateDefaultClient(new Uri(ApiOrigin), handlers.ToArray());
+        client.DefaultRequestHeaders.Add(DefaultClientHeader, selectDefaultProduct ? DefaultClientWithProduct : DefaultClientWithoutProduct);
         return client;
     }
 
@@ -368,42 +400,133 @@ public class ForgeWebApplicationFactory : WebApplicationFactory<Program>
         }
     }
 
-    // Enrolls the default operator (idempotent) and pairs this client through
-    // the real challenge flow; the session cookie lands in the client's cookie
-    // container.
-    private async Task<string> SignInAsync(HttpClient client)
+    // Enrolls the default operator once and pairs a client through the real
+    // challenge flow. `send` is the client's inner handler chain, so the session
+    // cookie lands in that client's cookie container. Returns the CSRF token.
+    internal async Task<string> SignInDefaultOperatorAsync(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send, CancellationToken ct)
     {
-        await this.EnrollAsync(DefaultOperatorId, admin: true);
+        await this.EnsureDefaultOperatorAsync(ct);
         using var csrfRequest = new HttpRequestMessage(HttpMethod.Get, $"{ApiOrigin}/api/operator/csrf");
         csrfRequest.Headers.Add("Origin", BrowserOrigin);
-        using var csrfResponse = await client.SendAsync(csrfRequest);
+        using var csrfResponse = await send(csrfRequest, ct);
         csrfResponse.EnsureSuccessStatusCode();
-        var csrf = (await csrfResponse.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("token").GetString()!;
+        var csrf = (await csrfResponse.Content.ReadFromJsonAsync<JsonElement>(ct)).GetProperty("token").GetString()!;
 
-        var challenge = this.Services.GetRequiredService<HostIdentityStore>().IssueBrowserChallenge(DefaultOperatorId);
-        using var pair = new HttpRequestMessage(HttpMethod.Post, $"{ApiOrigin}/api/operator/pair")
+        // A pairing challenge lives two minutes. On a loaded machine the pair
+        // request alone can outlast that, so an expired challenge is retried
+        // with a fresh one; any other refusal fails at once.
+        var identities = this.Services.GetRequiredService<HostIdentityStore>();
+        for (var attempt = 1; ; attempt++)
         {
-            Content = JsonContent.Create(new { challenge }),
-        };
-        pair.Headers.Add("Origin", BrowserOrigin);
-        pair.Headers.Add(OperatorAuthentication.CsrfHeader, csrf);
-        using var paired = await client.SendAsync(pair);
-        if (!paired.IsSuccessStatusCode)
+            var challenge = identities.IssueBrowserChallenge(DefaultOperatorId);
+            using var pair = new HttpRequestMessage(HttpMethod.Post, $"{ApiOrigin}/api/operator/pair")
+            {
+                Content = JsonContent.Create(new { challenge }),
+            };
+            pair.Headers.Add("Origin", BrowserOrigin);
+            pair.Headers.Add(OperatorAuthentication.CsrfHeader, csrf);
+            using var paired = await send(pair, ct);
+            if (paired.IsSuccessStatusCode)
+            {
+                return (await paired.Content.ReadFromJsonAsync<JsonElement>(ct)).GetProperty("token").GetString()!;
+            }
+
+            var body = await paired.Content.ReadAsStringAsync(ct);
+            var expired = paired.StatusCode == System.Net.HttpStatusCode.Forbidden
+                && body.Contains("pairing challenge", StringComparison.Ordinal);
+            if (!expired || attempt >= MaxPairAttempts)
+            {
+                throw new InvalidOperationException($"Default test operator could not pair after {attempt} attempt(s): {(int)paired.StatusCode} {body}");
+            }
+        }
+    }
+
+    // Enrolling again issues a new enrollment revision, which signs out every
+    // session already paired for that operator. Each test client therefore
+    // enrolls the default operator only when it is not yet a host admin, so a
+    // second CreateClient() call leaves the first client signed in.
+    private async Task EnsureDefaultOperatorAsync(CancellationToken ct)
+    {
+        await this.enrollGate.WaitAsync(ct);
+        try
         {
-            throw new InvalidOperationException($"Default test operator could not pair: {(int)paired.StatusCode} {await paired.Content.ReadAsStringAsync()}");
+            var identities = this.Services.GetRequiredService<HostIdentityStore>();
+            using var scope = this.Services.CreateScope();
+            var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
+            var hasUser = await control.Users.AnyAsync(u => u.Id == DefaultOperatorId, ct);
+            if (hasUser && identities.GetEnrollment(DefaultOperatorId) is { Enabled: true, HostAdmin: true })
+            {
+                return;
+            }
+
+            await this.EnrollAsync(DefaultOperatorId, admin: true);
+        }
+        finally
+        {
+            this.enrollGate.Release();
+        }
+    }
+}
+
+/// <summary>
+/// Signs a default test client in as <see cref="ForgeWebApplicationFactory.DefaultOperatorId"/>
+/// on its first request, through the real CSRF and pairing endpoints, and adds the
+/// session's CSRF token to every request that does not carry one. A failed sign-in
+/// fails the request that triggered it and is attempted again on the next request.
+/// </summary>
+internal sealed class DefaultOperatorSignInHandler : DelegatingHandler
+{
+    private readonly ForgeWebApplicationFactory factory;
+    private readonly SemaphoreSlim gate = new(1, 1);
+    private string? csrf;
+
+    public DefaultOperatorSignInHandler(ForgeWebApplicationFactory factory)
+    {
+        this.factory = factory;
+    }
+
+    /// <inheritdoc/>
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var token = this.csrf;
+        if (token is null)
+        {
+            await this.gate.WaitAsync(cancellationToken);
+            try
+            {
+                this.csrf ??= await this.factory.SignInDefaultOperatorAsync(base.SendAsync, cancellationToken);
+                token = this.csrf;
+            }
+            finally
+            {
+                this.gate.Release();
+            }
         }
 
-        return (await paired.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("token").GetString()!;
+        if (!request.Headers.Contains(OperatorAuthentication.CsrfHeader))
+        {
+            request.Headers.Add(OperatorAuthentication.CsrfHeader, token);
+        }
+
+        return await base.SendAsync(request, cancellationToken);
+    }
+
+    /// <inheritdoc/>
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) this.gate.Dispose();
+        base.Dispose(disposing);
     }
 }
 
 /// <summary>
 /// Test-only request defaults for signed-in default clients (requests carrying
 /// <see cref="ForgeWebApplicationFactory.DefaultClientHeader"/>), applied before
-/// any Forge middleware: a trusted Origin when the request has none, and the
-/// seeded default product (<see cref="ForgeSeed.DefaultProductId"/>) when the
-/// request names no product and its path carries no product-prefixed story id
-/// (those resolve their product from the prefix). A value the test sets wins.
+/// any Forge middleware: a trusted Origin when the request has none, and, when the
+/// request names no product, the product it is about: the product a
+/// "{product}:{key}" story id in the path names, else the seeded default product
+/// (<see cref="ForgeSeed.DefaultProductId"/>). A value the test sets wins, and a
+/// client made with <c>selectDefaultProduct: false</c> gets no product.
 /// </summary>
 internal sealed class DefaultClientRequests : IStartupFilter
 {
@@ -411,18 +534,23 @@ internal sealed class DefaultClientRequests : IStartupFilter
     {
         app.Use(async (ctx, nextMiddleware) =>
         {
-            if (ctx.Request.Headers.ContainsKey(ForgeWebApplicationFactory.DefaultClientHeader))
+            if (ctx.Request.Headers.TryGetValue(ForgeWebApplicationFactory.DefaultClientHeader, out var mode))
             {
                 if (ctx.Request.Headers.Origin.Count == 0)
                 {
                     ctx.Request.Headers.Origin = ForgeWebApplicationFactory.BrowserOrigin;
                 }
 
-                var path = ctx.Request.Path.Value ?? string.Empty;
-                var prefixedStory = path.Contains(':') || path.Contains("%3A", StringComparison.OrdinalIgnoreCase);
-                if (!prefixedStory && ProductScope.Read(ctx) is null)
+                if (ProductScope.Read(ctx) is null && mode.ToString() == ForgeWebApplicationFactory.DefaultClientWithProduct)
                 {
-                    ctx.Request.Headers[ProductScope.HeaderName] = ForgeSeed.DefaultProductId;
+                    // Like the UI, select the product the request is about: a
+                    // product-prefixed story id ("{product}:{key}") names its
+                    // product; anything else gets the seeded default product.
+                    var product = await StoryPrefixProductAsync(ctx) ?? ForgeSeed.DefaultProductId;
+                    if (product.Length > 0)
+                    {
+                        ctx.Request.Headers[ProductScope.HeaderName] = product;
+                    }
                 }
             }
 
@@ -430,5 +558,25 @@ internal sealed class DefaultClientRequests : IStartupFilter
         });
         next(app);
     };
+
+    // For a path with a "{product}:{key}" story id: that product's id, or empty when
+    // the prefix names no product (then nothing is selected). Null for other paths.
+    private static async Task<string?> StoryPrefixProductAsync(HttpContext ctx)
+    {
+        var path = Uri.UnescapeDataString(ctx.Request.Path.Value ?? string.Empty);
+        var segment = path.Split('/').FirstOrDefault(s => s.Contains(':'));
+        var colon = segment?.IndexOf(':') ?? -1;
+        if (segment is null || colon <= 0)
+        {
+            return null;
+        }
+
+        var prefix = segment[..colon].ToLowerInvariant();
+        var control = ctx.RequestServices.GetRequiredService<ControlDbContext>();
+        return await control.Products.AsNoTracking()
+            .Where(p => p.Id == prefix || p.Slug == prefix)
+            .Select(p => p.Id)
+            .FirstOrDefaultAsync(ctx.RequestAborted) ?? string.Empty;
+    }
 }
 

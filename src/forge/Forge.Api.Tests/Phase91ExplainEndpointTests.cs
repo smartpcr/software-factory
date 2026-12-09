@@ -30,6 +30,8 @@ public class Phase91ExplainEndpointTests
     {
         var f = new ForgeWebApplicationFactory();
         using (f.CreateClient()) { /* triggers boot + migrations */ }
+        // Question routes authorize against the work item's repo.
+        await f.SeedOwnedWorkItemAsync(WiId, type: "stage");
         return f;
     }
 

@@ -26,11 +26,17 @@ public static class ForgeCapabilities
     public const string SpawnRetry = "spawn.retry";
     /// <summary>Pin a binding decision for a plan document.</summary>
     public const string ArtifactPin = "artifact.pin";
+    /// <summary>
+    /// Change the execution of a plain work item (one with no workstream behind
+    /// its id): the Exec board's drag, resume and iteration override. Product
+    /// owners only, like every other write capability.
+    /// </summary>
+    public const string WorkItemWrite = "workitem.write";
     public const string IdentityManage = "identity.manage";
     public static readonly IReadOnlySet<string> All = new[]
     {
         ConnectionManage, HostAlertManage, SubscriptionManage, LinkSelf, SpawnRead, QuestionAnswer,
-        SpawnPause, SpawnResume, SpawnRetry, IdentityManage,
+        SpawnPause, SpawnResume, SpawnRetry, IdentityManage, WorkItemWrite,
         "workstream.retry", "workstream.accept", "workstream.cancel", "workstream.restart",
         "artifact.retry", "artifact.accept", "artifact.cancel", "artifact.restart", ArtifactPin,
     }.ToFrozenSet(StringComparer.Ordinal);
@@ -119,6 +125,13 @@ public sealed class ForgeCapabilityAuthorizer(
             spawn = target.SpawnId is not null
                 ? await db.StorySpawns.AsNoTracking().SingleOrDefaultAsync(s => s.Id == target.SpawnId, ct)
                 : await db.StorySpawns.AsNoTracking().SingleOrDefaultAsync(s => s.StoryId == target.StoryId, ct);
+            // A product story that has not been spawned yet has no spawn row. Reading
+            // it (and the product-owner write gate that follows SpawnRead for story
+            // routes) only needs the story to belong to this product; every spawn,
+            // artifact and workstream capability still requires an owned spawn.
+            if (spawn is null && target.SpawnId is null && capability == ForgeCapabilities.SpawnRead
+                && target.ArtifactKey is null && target.WorkstreamId is null && target.WorkItemId is null
+                && await OwnsUnspawnedStoryAsync(db, product.Id, target.StoryId!, ct)) return true;
             if (spawn is null || (target.StoryId is not null && spawn.StoryId != target.StoryId)
                 || !await OwnsRepoAsync(db, product.Id, spawn.RepoId, ct)) return false;
         }
@@ -138,11 +151,22 @@ public sealed class ForgeCapabilityAuthorizer(
         if (target.ArtifactKey is not null && (spawn is null || !ForgeCapabilities.ArtifactKeys.Contains(target.ArtifactKey))) return false;
         if (target.WorkItemId is not null && !await this.OwnsWorkItemAsync(db, product.Id, target.WorkItemId, spawn?.Id, ct)) return false;
 
+        // A work-item write names one plain work item and nothing else: never a
+        // workstream (those take workstream.*), a plan-doc alias (artifact.*), a
+        // spawn or an artifact. The row itself must exist and be this product's.
+        if (capability == ForgeCapabilities.WorkItemWrite
+            && (target.WorkItemId is null || target.WorkstreamId is not null || target.ArtifactKey is not null
+                || target.SpawnId is not null || target.StoryId is not null
+                || target.WorkItemId.StartsWith("plan-doc:", StringComparison.Ordinal)
+                || await db.Workstreams.AsNoTracking().AnyAsync(w => w.Id == target.WorkItemId, ct)
+                || !await OwnsWorkItemRowAsync(db, product.Id, target.WorkItemId, ct))) return false;
+
         return capability switch
         {
             ForgeCapabilities.SpawnRead => true,
             ForgeCapabilities.SubscriptionManage or ForgeCapabilities.SpawnPause or ForgeCapabilities.SpawnResume or ForgeCapabilities.SpawnRetry => spawn is not null,
             ForgeCapabilities.QuestionAnswer => target.WorkItemId is not null,
+            ForgeCapabilities.WorkItemWrite => true,
             _ when capability.StartsWith("workstream.", StringComparison.Ordinal) => target.WorkstreamId is not null,
             _ when capability.StartsWith("artifact.", StringComparison.Ordinal) => spawn is not null && target.ArtifactKey is not null,
             _ => false,
@@ -177,6 +201,22 @@ public sealed class ForgeCapabilityAuthorizer(
         var product = await this.ResolveProductAsync(productId, ct);
         return product is not null && (actor.UserId == RequireRole.BuiltInProductOwnerId || await control.UserProductRoles.AsNoTracking()
             .AnyAsync(r => r.UserId == actor.UserId && r.ProductId == product.Id && r.Role == RequireRole.ProductOwner, ct));
+    }
+
+    // The story row is this product's, and its repo (when bound) is this product's too.
+    private static async Task<bool> OwnsUnspawnedStoryAsync(ProductDbContext db, string productId, string storyId, CancellationToken ct)
+    {
+        var story = await db.ProductStories.AsNoTracking().SingleOrDefaultAsync(s => s.Id == storyId, ct);
+        return story is not null && story.ProductId == productId
+            && (story.RepoId is null || await OwnsRepoAsync(db, productId, story.RepoId, ct));
+    }
+
+    // The work item row itself exists and its repo is this product's. (A spawn
+    // or story id passes OwnsWorkItemAsync without a row; a write needs the row.)
+    private static async Task<bool> OwnsWorkItemRowAsync(ProductDbContext db, string productId, string id, CancellationToken ct)
+    {
+        var row = await db.WorkItems.AsNoTracking().SingleOrDefaultAsync(w => w.Id == id, ct);
+        return row is not null && await OwnsRepoAsync(db, productId, row.RepoId, ct);
     }
 
     private static Task<bool> OwnsRepoAsync(ProductDbContext db, string productId, string? repoId, CancellationToken ct) => repoId is null

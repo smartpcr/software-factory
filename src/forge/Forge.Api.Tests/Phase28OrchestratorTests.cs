@@ -149,13 +149,17 @@ public class Phase28OrchestratorTests
 
         var spawn = await db.StorySpawns.AsNoTracking().FirstAsync(s => s.StoryId == storyId);
 
+        // Plan PRs target the spawn's base branch (Phase 45), and the
+        // decompose gate looks for the plan docs there, not on main.
+        var mergeBase = string.IsNullOrEmpty(spawn.BaseBranch) ? "main" : spawn.BaseBranch;
+
         if (!PlanDocStateHelpers.IsSequentialMode(spawn))
         {
             // Legacy path — single PR + branch.
             if (!string.IsNullOrEmpty(spawn.PlanPrId) && !string.IsNullOrEmpty(spawn.PlanBranch))
             {
                 await prov.MergePrAsync(spawn.PlanPrId!);
-                await git.MergeAsync(null, spawn.PlanBranch!, "main");
+                await git.MergeAsync(null, spawn.PlanBranch!, mergeBase);
             }
             return;
         }
@@ -185,7 +189,7 @@ public class Phase28OrchestratorTests
                 if (pr is null || !string.Equals(pr.Col, "merged", StringComparison.OrdinalIgnoreCase))
                 {
                     await prov.MergePrAsync(entry.PrId!);
-                    await git.MergeAsync(null, entry.Branch!, "main");
+                    await git.MergeAsync(null, entry.Branch!, mergeBase);
                 }
                 mergedCount++;
             }
@@ -486,10 +490,27 @@ public class Phase28OrchestratorTests
             // Drive both workstreams to merged through repeated ticks.
             for (var i = 0; i < 6; i++) await TickAsync(f);
 
-            await c.PatchAsync("/api/stories/WI-70006/spawn/phase",
-                JsonContent.Create(new { targetPhase = "review" }, options: JsonOpts));
-            await c.PatchAsync("/api/stories/WI-70006/spawn/phase",
-                JsonContent.Create(new { targetPhase = "qa" }, options: JsonOpts));
+            // docs/forge/e2e.md Stage 5.2 (916af7e1) — once every workstream
+            // is complete the review-side done-gate moves the spawn straight
+            // to done, so a new spawn never enters the batch QA phase (and
+            // PATCH done → review/qa is a refused rollback). The batch QA
+            // path stays alive only for a spawn that was already in phase qa
+            // (Stage 5.3 legacy drain). Put the spawn there as a pre-Stage-3.1
+            // Forge would have left it: phase qa, no QA PR yet, and no qa-e2e
+            // workstreams.
+            var afterImpl = await ReadSpawnAsync(f, "WI-70006");
+            Assert.Equal(StorySpawnPhases.Done, afterImpl.Phase);
+            var implWorkstreams = await ReadWorkstreamsAsync(f, afterImpl.Id);
+            Assert.All(implWorkstreams, w => Assert.Equal("complete", w.Status));
+            Assert.DoesNotContain(implWorkstreams, w => w.Category == WorkstreamCategories.QaE2e);
+            using (var scope = f.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+                var row = await db.StorySpawns.FirstAsync(x => x.StoryId == "WI-70006");
+                row.Phase = StorySpawnPhases.Qa;
+                row.QaPrId = null;
+                await db.SaveChangesAsync();
+            }
 
             // QA orchestrator: produce feature files + open PR + merge + write step defs.
             for (var i = 0; i < 4; i++) await TickAsync(f);
@@ -595,19 +616,38 @@ public class Phase28OrchestratorTests
         using var scope = f.Services.CreateScope();
         var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
         var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+
+        // Phase 80.F — a spawn requires a bound repo, and story-create always
+        // binds one. This seed bypasses story-create, so give the product its
+        // own repo, make it the product's default, and bind the story to it.
+        var repoId = $"{productId}-repo";
         if (!await control.Products.AnyAsync(p => p.Id == productId))
         {
             control.Products.Add(new ProductRow
             {
                 Id = productId, Name = productId, Slug = productId, Description = string.Empty,
-                CreatedAt = DateTimeOffset.UtcNow,
+                DefaultRepoId = repoId, CreatedAt = DateTimeOffset.UtcNow,
+            });
+        }
+        if (!await db.Repos.AnyAsync(r => r.Id == repoId))
+        {
+            db.Repos.Add(new RepoRow
+            {
+                Id = repoId,
+                Sort = 0,
+                ProductId = productId,
+                Kind = "ado",
+                RemoteUrl = $"https://dev.azure.com/{productId}/{repoId}/_git/{repoId}",
+                DisplayName = repoId,
+                DefaultBranch = "main",
+                CloneRoot = $@"C:\forge\{productId}\{repoId}",
             });
         }
         if (!await db.ProductStories.AnyAsync(s => s.Id == id))
         {
             db.ProductStories.Add(new ProductStoryRow
             {
-                Id = id, ProductId = productId, Name = name,
+                Id = id, ProductId = productId, RepoId = repoId, Name = name,
                 Description = description, Points = points,
                 Status = "planning", Sort = 0, CreatedAt = DateTimeOffset.UtcNow,
             });
@@ -632,7 +672,8 @@ public class Phase28OrchestratorTests
 
             var resp = await c.PostAsJsonAsync(
                 $"/api/stories/{Uri.EscapeDataString(storyId)}/spawn", new { }, JsonOpts);
-            Assert.Equal(HttpStatusCode.Created, resp.StatusCode);
+            Assert.True(resp.StatusCode == HttpStatusCode.Created,
+                $"spawn returned {(int)resp.StatusCode}: {await resp.Content.ReadAsStringAsync()}");
 
             var spawn = await ReadSpawnAsync(f, storyId);
             Assert.Equal(desc, spawn.StoryDescription);
@@ -882,9 +923,14 @@ public class Phase28OrchestratorTests
                 JsonOpts);
 
             // Drive through plan + decompose so workstreams get created.
-            await TickAsync(f);
-            await TickAsync(f);
-            await TickAsync(f);
+            // Phase 53 — the plan phase writes four plan docs in sequence,
+            // each merged with a passing verdict before the next starts, and
+            // the operator advances plan → decompose; bare ticks never leave
+            // the plan phase.
+            await MergeAllPlanPrsAsync(f, "WI-70104");
+            var advance = await c.PatchAsync("/api/stories/WI-70104/spawn/phase",
+                JsonContent.Create(new { targetPhase = "decompose" }, options: JsonOpts));
+            Assert.Equal(HttpStatusCode.OK, advance.StatusCode);
 
             var spawn = await ReadSpawnAsync(f, "WI-70104");
             var workstreams = await ReadWorkstreamsAsync(f, spawn.Id);

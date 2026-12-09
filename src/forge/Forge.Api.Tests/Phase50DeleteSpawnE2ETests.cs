@@ -531,7 +531,8 @@ public sealed class Phase50DeleteSpawnE2ETests : IAsyncLifetime
             db.Repos.Add(new RepoRow
             {
                 Id = repoId,
-                ProductId = "test-product",
+                // The default product, which the signed-in test operator owns.
+                ProductId = ForgeSeed.DefaultProductId,
                 Kind = "github",
                 // RemoteUrl is unique cross-product; use the per-test bare
                 // remote dir as the URL so two parallel tests don't collide
@@ -547,6 +548,7 @@ public sealed class Phase50DeleteSpawnE2ETests : IAsyncLifetime
         {
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = repoId,
                 Id = storyId,
                 Title = $"Test story {storyId}",
                 Provider = "local",
@@ -706,6 +708,7 @@ public sealed class Phase50DeleteSpawnE2ETests : IAsyncLifetime
 
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = repoId,
                 Id = wsId,
                 Title = $"Stage {i}",
                 Provider = "local",

@@ -83,10 +83,23 @@ internal sealed class ChatSlackRuntimeTestFactory : ChatPluginTestFactory, IChat
     public Task DispatchAsync() => this.WithAsync(sp => sp.GetRequiredService<ChatInboxService>().DispatchOnceAsync());
     public Task RespondAsync() => this.WithAsync(sp => sp.GetRequiredService<ChatInboxResponseService>().RunOnceAsync());
     public Task StartAsync() => this.Services.GetRequiredService<ChatConnectionSupervisor>().RefreshAsync(default);
+    /// <summary>
+    /// Delivers a frame and waits for its acknowledgement. Like Slack, the fixture redelivers an envelope that was
+    /// not acknowledged: the receiver withholds the ack and drops the frame when the durable receipt misses its
+    /// two-second window, which a loaded full-suite run can cause. The durable receipt deduplicates a redelivered
+    /// envelope, so redelivery never dispatches twice.
+    /// </summary>
     public async Task ReceiveAsync(JsonElement frame)
     {
-        await this.StartAsync(); var socket = this.Slack.Sockets.Last(); var before = socket.Acknowledged.Count;
-        socket.Push(frame); await SlackProviderFixture.UntilAsync(() => socket.Acknowledged.Count > before);
+        await this.StartAsync();
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            var socket = this.Slack.Sockets.Last(); var before = socket.Acknowledged.Count;
+            socket.Push(frame);
+            try { await SlackProviderFixture.UntilAsync(() => socket.Acknowledged.Count > before, TimeSpan.FromSeconds(10)); return; }
+            catch (TimeoutException) when (watch.Elapsed < TimeSpan.FromSeconds(50)) { }
+        }
     }
     public async Task ReceiveTelegramAsync(JsonElement update)
     {

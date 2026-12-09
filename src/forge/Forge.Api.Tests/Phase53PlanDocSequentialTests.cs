@@ -93,6 +93,7 @@ public class Phase53PlanDocSequentialTests
     {
         var spawn = new StorySpawnRow
         {
+            RepoId = ForgeSeed.DefaultRepoId,
             Id = "s", StoryId = "WI-X",
             PlanBranch = "story/WI-X/plan",
             PlanDocPrsJson = null,
@@ -108,6 +109,7 @@ public class Phase53PlanDocSequentialTests
     {
         var spawn = new StorySpawnRow
         {
+            RepoId = ForgeSeed.DefaultRepoId,
             Id = "s", StoryId = "WI-Y",
             PlanDocPrsJson = "[]",
         };
@@ -165,6 +167,7 @@ public class Phase53PlanDocSequentialTests
 
         db.StorySpawns.Add(new StorySpawnRow
         {
+            RepoId = ForgeSeed.DefaultRepoId,
             Id = "spawn-legacy",
             StoryId = "story-legacy",
             Phase = StorySpawnPhases.Plan,
@@ -193,6 +196,7 @@ public class Phase53PlanDocSequentialTests
 
         var spawn = new StorySpawnRow
         {
+            RepoId = ForgeSeed.DefaultRepoId,
             Id = "spawn-seq",
             StoryId = "story-seq",
             Phase = StorySpawnPhases.Plan,
@@ -241,6 +245,7 @@ public class Phase53PlanDocSequentialTests
             var sdb = seedScope.ServiceProvider.GetRequiredService<ProductDbContext>();
             sdb.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "WI-P53-A", Provider = "ado", Track = "dev", Type = "feature",
                 State = "active", Title = "Phase 53 spawn-create test", Priority = "med",
                 CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
@@ -274,12 +279,14 @@ public class Phase53PlanDocSequentialTests
             var sdb = seed.ServiceProvider.GetRequiredService<ProductDbContext>();
             sdb.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "WI-P53-B", Provider = "ado", Track = "dev", Type = "feature",
                 State = "active", Title = "Phase 53 restart-rejection test", Priority = "med",
                 CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
             });
             var spawn = new StorySpawnRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "spawn-WI-P53-B",
                 StoryId = "WI-P53-B",
                 Phase = StorySpawnPhases.Plan,
@@ -326,12 +333,14 @@ public class Phase53PlanDocSequentialTests
             var sdb = seed.ServiceProvider.GetRequiredService<ProductDbContext>();
             sdb.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "WI-P53-C", Provider = "ado", Track = "dev", Type = "feature",
                 State = "active", Title = "Phase 53 decompose-gate", Priority = "med",
                 CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
             });
             var spawn = new StorySpawnRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "spawn-WI-P53-C",
                 StoryId = "WI-P53-C",
                 Phase = StorySpawnPhases.Plan,
@@ -391,12 +400,14 @@ public class Phase53PlanDocSequentialTests
             var sdb = seed.ServiceProvider.GetRequiredService<ProductDbContext>();
             sdb.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "WI-P53-D", Provider = "ado", Track = "dev", Type = "feature",
                 State = "active", Title = "Phase 53 decompose-pass", Priority = "med",
                 CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
             });
             var spawn = new StorySpawnRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "spawn-WI-P53-D",
                 StoryId = "WI-P53-D",
                 Phase = StorySpawnPhases.Plan,

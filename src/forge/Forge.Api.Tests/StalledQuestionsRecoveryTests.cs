@@ -42,6 +42,7 @@ public class StalledQuestionsRecoveryTests
     {
         db.Workstreams.Add(new WorkstreamRow
         {
+            RepoId = ForgeSeed.DefaultRepoId,
             Id = wsId,
             Name = "test ws",
             Branch = "ws/test",
@@ -55,6 +56,7 @@ public class StalledQuestionsRecoveryTests
         });
         db.WorkItems.Add(new WorkItemRow
         {
+            RepoId = ForgeSeed.DefaultRepoId,
             Id = wsId,
             Title = "test",
             ExecutionStatus = executionStatus,
@@ -182,6 +184,7 @@ public class StalledQuestionsRecoveryTests
         // Cancelled workstreams are intentional terminal states.
         db.Workstreams.Add(new WorkstreamRow
         {
+            RepoId = ForgeSeed.DefaultRepoId,
             Id = WsId,
             Name = "cancelled ws",
             Branch = "ws/test",
@@ -315,6 +318,7 @@ public class StalledQuestionsRecoveryTests
 
         db.Workstreams.Add(new WorkstreamRow
         {
+            RepoId = ForgeSeed.DefaultRepoId,
             Id = WsId,
             Name = "complete ws",
             Branch = "ws/test",
@@ -327,6 +331,7 @@ public class StalledQuestionsRecoveryTests
         });
         db.WorkItems.Add(new WorkItemRow
         {
+            RepoId = ForgeSeed.DefaultRepoId,
             Id = WsId,
             Title = "test",
             State = "closed",
@@ -420,6 +425,7 @@ public class StalledQuestionsRecoveryTests
 
         db.Workstreams.Add(new WorkstreamRow
         {
+            RepoId = ForgeSeed.DefaultRepoId,
             Id = WsId,
             Name = "complete ws",
             Branch = "ws/test",
@@ -432,6 +438,7 @@ public class StalledQuestionsRecoveryTests
         });
         db.WorkItems.Add(new WorkItemRow
         {
+            RepoId = ForgeSeed.DefaultRepoId,
             Id = WsId,
             Title = "test",
             State = "closed",

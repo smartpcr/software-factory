@@ -169,8 +169,17 @@ public class WorkItemsEndpointsTests
         var resp = await client.DeleteAsync("/api/work-items/WI-PARENT?force=true");
         Assert.Equal(HttpStatusCode.NoContent, resp.StatusCode);
 
+        // Hard delete: the parent row is gone from the DB, not just hidden.
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            Assert.False(await db.WorkItems.IgnoreQueryFilters().AnyAsync(w => w.Id == "WI-PARENT"));
+        }
+
+        // With the row gone the capability check cannot resolve the target and
+        // denies it: 403, not 404, so callers can't probe which work items exist.
         var parentGet = await client.GetAsync("/api/work-items/WI-PARENT");
-        Assert.Equal(HttpStatusCode.NotFound, parentGet.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, parentGet.StatusCode);
 
         var childGet = JsonDocument.Parse(await (await client.GetAsync("/api/work-items/WI-CHILD")).Content.ReadAsStringAsync());
         Assert.Equal(JsonValueKind.Null, childGet.RootElement.GetProperty("parentId").ValueKind);

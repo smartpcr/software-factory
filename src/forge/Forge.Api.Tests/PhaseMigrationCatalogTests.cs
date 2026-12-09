@@ -59,6 +59,11 @@ public class PhaseMigrationCatalogTests
             .Select(t => t.TableName)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
+        // A control-classified table that was moved into every product DB
+        // (repos, Phase 80.B) is altered on the product side by the
+        // migrations written after the move.
+        productBoundary.UnionWith(DbBoundary.MovedToProductDb);
+
         foreach (var spec in PhaseMigrationCatalog.All)
         {
             foreach (var ct in spec.ControlTables)

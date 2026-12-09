@@ -159,4 +159,47 @@ public class Phase80MultiRepoTests
             Assert.Equal("alpha-api", wi.RepoId);
         }
     }
+
+    /// <summary>
+    /// 80.H.3 (schema tripwire) — the <c>repos</c> table that
+    /// <see cref="RepoMoveToProductService"/> creates in each <c>{slug}.db</c>
+    /// carries every column of the EF <see cref="RepoRow"/> model. The move
+    /// writes its own DDL and copies only the columns both sides share, so a
+    /// column added to <c>repos</c> by a later migration but not to that DDL
+    /// would drop the column's data on the move and break every EF read of
+    /// <c>repos</c> until the next boot re-ran the migrations. The factory runs
+    /// the move after boot, so the table here has exactly the move's DDL.
+    /// </summary>
+    [Fact]
+    public async Task MovedReposTable_HasEveryRepoRowColumn()
+    {
+        using var f = await MultiProductForgeWebApplicationFactory.CreateAsync("alpha", "beta");
+
+        using (f.CreateProductScope("alpha", out var alphaDb))
+        {
+            var expected = alphaDb.Model.FindEntityType(typeof(RepoRow))!
+                .GetProperties()
+                .Select(p => p.GetColumnName())
+                .ToList();
+
+            var actual = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var conn = alphaDb.Database.GetDbConnection();
+            await conn.OpenAsync();
+            await using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "SELECT name FROM pragma_table_info('repos');";
+                await using var reader = await cmd.ExecuteReaderAsync();
+                while (await reader.ReadAsync())
+                {
+                    actual.Add(reader.GetString(0));
+                }
+            }
+
+            var missing = expected.Where(c => !actual.Contains(c)).ToList();
+            Assert.True(
+                missing.Count == 0,
+                "RepoMoveToProductService's repos DDL is missing RepoRow column(s): " +
+                $"[{string.Join(", ", missing)}]. Add them to ReposCreateTableSql.");
+        }
+    }
 }

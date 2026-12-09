@@ -117,6 +117,7 @@ public class BudgetAndSortingRegressionTests
         {
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-restart", Type = "step", State = "active",
                 Title = "T", CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
             });
@@ -184,6 +185,7 @@ public class BudgetAndSortingRegressionTests
                 var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
                 db.WorkItems.Add(new WorkItemRow
                 {
+                    RepoId = ForgeSeed.DefaultRepoId,
                     Id = "wi-sort", Type = "step", State = "active",
                     Title = "Sort test", CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
                 });
@@ -242,6 +244,7 @@ public class BudgetAndSortingRegressionTests
                 var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
                 db.WorkItems.Add(new WorkItemRow
                 {
+                    RepoId = ForgeSeed.DefaultRepoId,
                     Id = "wi-order", Type = "step", State = "active",
                     Title = "Order test", CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
                 });

@@ -206,9 +206,9 @@ public static class WorkstreamsEndpoints
         if (req is null || string.IsNullOrWhiteSpace(req.Body))
             return Results.Problem(title: "Operator prompt body is required", statusCode: 400);
 
-        var createdBy = ctx.Request.Headers.TryGetValue(ForgeUser.HeaderName, out var v) && v.Count > 0
-            ? v[0]
-            : null;
+        // Attribution comes from the authenticated session; the legacy
+        // X-Forge-User header carries no authority and is never recorded.
+        var createdBy = ForgeUser.UserId(ctx);
 
         var row = new OperatorPromptRow
         {
@@ -359,9 +359,7 @@ public static class WorkstreamsEndpoints
         row.Model = model;
         row.ReasoningEffort = effort;
         row.UpdatedAt = DateTimeOffset.UtcNow;
-        row.UpdatedBy = ctx.Request.Headers.TryGetValue(ForgeUser.HeaderName, out var v) && v.Count > 0
-            ? v[0]
-            : null;
+        row.UpdatedBy = ForgeUser.UserId(ctx);
         await db.SaveChangesAsync(ct);
 
         await taskChannel.EmitAsync(id, WorkstreamAgentOverrides.SavedEventKind, new

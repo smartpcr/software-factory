@@ -156,9 +156,12 @@ internal static class BusyAgentsHelper
         // SQLite EF can't translate `DateTimeOffset` arithmetic in the
         // WHERE clause (`StartedAt < cutoff` produces "could not be
         // translated"), so we hand the date math to SQLite via raw SQL.
-        // The column is stored as ISO-8601 text via EF's
-        // DateTimeOffset converter; lexicographic compare matches
-        // chronological compare for that format.
+        // EF stores the column as "yyyy-MM-dd HH:mm:ss.FFFFFFFzzz" (space
+        // separator) while the cutoff below is "o" ('T' separator), so a
+        // plain text compare treats every row on the cutoff's calendar
+        // date as older than the cutoff (' ' < 'T') and reaps rows that
+        // are under 24h old. Compare as julianday() so SQLite parses both
+        // forms (and their offsets) chronologically.
         var cutoffIso = (DateTimeOffset.UtcNow - StaleAgentUsageCap).ToString("o");
         var capSeconds = (long)StaleAgentUsageCap.TotalSeconds;
 
@@ -173,7 +176,7 @@ internal static class BusyAgentsHelper
         cmd.CommandText = @"
             UPDATE agent_usage
                SET EndedAt = strftime('%Y-%m-%dT%H:%M:%fZ', StartedAt, '+' || @cap || ' seconds')
-             WHERE EndedAt IS NULL AND StartedAt < @cutoff;
+             WHERE EndedAt IS NULL AND julianday(StartedAt) < julianday(@cutoff);
             SELECT changes();";
         cmd.Parameters.AddWithValue("@cutoff", cutoffIso);
         cmd.Parameters.AddWithValue("@cap", capSeconds);

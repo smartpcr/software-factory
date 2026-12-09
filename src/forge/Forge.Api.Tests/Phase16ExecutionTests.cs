@@ -220,6 +220,7 @@ public class Phase16ExecutionTests
         {
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "step-coding",
                 Type = "step",
                 Track = "design",
@@ -327,7 +328,7 @@ public class Phase16ExecutionTests
         var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
         try
         {
-            db.WorkItems.Add(new WorkItemRow { Id = "wi-tc", Type = "step", Track = "design", State = "active", Title = "T", CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow });
+            db.WorkItems.Add(new WorkItemRow { Id = "wi-tc", RepoId = ForgeSeed.DefaultRepoId, Type = "step", Track = "design", State = "active", Title = "T", CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow });
             await control.SaveChangesAsync(); await db.SaveChangesAsync();
 
             var ch = f.Services.GetRequiredService<TaskChannel>();
@@ -367,6 +368,7 @@ public class Phase16ExecutionTests
             control.CrewMembers.Add(new CrewMemberRow { CrewId = "ad-crew", AgentId = "member-a", AddedAt = DateTimeOffset.UtcNow });
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-auto",
                 Type = "step",
                 Track = "design",
@@ -417,6 +419,7 @@ public class Phase16ExecutionTests
             // The candidate we hope to (not) dispatch.
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-blocked",
                 Type = "step", Track = "design", State = "active", Title = "X",
                 AssignedToJson = "{\"kind\":\"agent\",\"id\":\"L\",\"displayName\":\"Lead\"}",
@@ -500,6 +503,7 @@ public class Phase16ExecutionTests
             control.CrewMembers.Add(new CrewMemberRow { CrewId = "dq-crew", AgentId = "dq-member", AddedAt = DateTimeOffset.UtcNow });
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-dq-1",
                 Type = "step", Track = "design", State = "active", Title = "Dispatch→Queue",
                 AssignedToJson = "{\"kind\":\"agent\",\"id\":\"dq-lead\",\"displayName\":\"DQ Lead\"}",
@@ -544,6 +548,7 @@ public class Phase16ExecutionTests
             control.CrewMembers.Add(new CrewMemberRow { CrewId = "dup-crew", AgentId = "dup-m", AddedAt = DateTimeOffset.UtcNow });
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-dup",
                 Type = "step", Track = "design", State = "active", Title = "Dup",
                 AssignedToJson = "{\"kind\":\"agent\",\"id\":\"dup-lead\",\"displayName\":\"D\"}",
@@ -598,6 +603,7 @@ public class Phase16ExecutionTests
             // Work item assigned to the generator crew via queue (no deliverables yet).
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-pair-exec",
                 Type = "step", Track = "design", State = "active", Title = "Pair Exec",
                 AssignedToJson = "{\"crewId\":\"gen-crew\",\"agentId\":\"gen-member\",\"generatorAgentId\":\"gen-member\"}",
@@ -700,6 +706,7 @@ public class Phase16ExecutionTests
             control.CrewMembers.Add(new CrewMemberRow { CrewId = "e2e-crew", AgentId = "e2e-agent", AddedAt = DateTimeOffset.UtcNow });
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-e2e",
                 Type = "step", Track = "design", State = "active", Title = "End to End",
                 AssignedToJson = "{\"kind\":\"agent\",\"id\":\"e2e-lead\",\"displayName\":\"Lead\"}",
@@ -752,6 +759,7 @@ public class Phase16ExecutionTests
             control.CrewMembers.Add(new CrewMemberRow { CrewId = "qr-crew", AgentId = "qr-m", AddedAt = DateTimeOffset.UtcNow });
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-qr",
                 Type = "step", Track = "design", State = "active", Title = "Queue Route",
                 CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
@@ -793,6 +801,7 @@ public class Phase16ExecutionTests
             control.CrewMembers.Add(new CrewMemberRow { CrewId = "qw-crew", AgentId = "qw-agent", AddedAt = DateTimeOffset.UtcNow });
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-qw",
                 Type = "step", Track = "design", State = "active", Title = "Queue Worker Test",
                 CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
@@ -844,6 +853,7 @@ public class Phase16ExecutionTests
             control.CrewMembers.Add(new CrewMemberRow { CrewId = "stub-crew", AgentId = "stub-agent", AddedAt = DateTimeOffset.UtcNow });
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-stub",
                 Type = "task", Track = "dev", State = "active", Title = "Stub agent test",
                 DescriptionMd = "hello",
@@ -1044,9 +1054,10 @@ public class Phase16ExecutionTests
     /// PR created from feature branch → work item resolved.
     ///
     /// Uses a temp git repo. Each run creates a unique worktree. This test is slow
-    /// (~2-5min) and costs real tokens. Tag: Integration — skip in CI.
+    /// (~2-5min) and costs real tokens. Tag: Integration — skip in CI. Skipped
+    /// unless <see cref="RealAgentFactAttribute.OptInVariable"/> opts the run in.
     /// </summary>
-    [Fact]
+    [RealAgentFact]
     [Trait("Category", "Integration")]
     public async Task FullPipeline_RealAI_Worktree_Iterate_PR()
     {
@@ -1516,17 +1527,28 @@ public class Phase16ExecutionTests
         var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
         try
         {
-            // No work_items row — only a queue row.
+            // No work_items row — only a queue row. The queue row is keyed by a
+            // workstream id (as orchestrator tasks are), so the target is still
+            // owned by this product: the capability check resolves it through
+            // the workstream's repo. An id no row owns is denied with 403.
+            db.Workstreams.Add(new WorkstreamRow
+            {
+                Id = "ws-ghost", Name = "ghost", Branch = "ws/ghost",
+                RepoId = ForgeSeed.DefaultRepoId,
+            });
+            await db.SaveChangesAsync();
+            Assert.False(await db.WorkItems.AnyAsync(w => w.Id == "ws-ghost"));
+
             var queue = scope.ServiceProvider.GetRequiredService<ITaskQueueService>();
             var channel = f.Services.GetRequiredService<TaskChannel>();
-            await queue.EnqueueAsync("wi-ghost", "crew", "crew-eng", default);
+            await queue.EnqueueAsync("ws-ghost", "crew", "crew-eng", default);
 
             // Emit a transcript event as if the agent ran.
-            await channel.EmitAsync("wi-ghost", "task.delegated", new { note = "test" }, crewId: "crew-eng", ct: default);
+            await channel.EmitAsync("ws-ghost", "task.delegated", new { note = "test" }, crewId: "crew-eng", ct: default);
 
             using var client = f.CreateClient();
-            var resp = await client.GetAsync("/api/work-items/wi-ghost/execution");
-            resp.EnsureSuccessStatusCode(); // Must NOT be 404.
+            var resp = await client.GetAsync("/api/work-items/ws-ghost/execution");
+            resp.EnsureSuccessStatusCode(); // Must NOT be 404 or 403.
 
             var body = await resp.Content.ReadAsStringAsync();
             using var doc = JsonDocument.Parse(body);
@@ -1859,6 +1881,7 @@ public class Phase16ExecutionTests
             });
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-asg-pair", Type = "step", Track = "design",
                 State = "active", Title = "Pair Assign",
                 CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
@@ -2061,6 +2084,7 @@ public class Phase16ExecutionTests
         {
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-trunc",
                 Type = "step", Track = "design", State = "active",
                 Title = "Bulky tool truncation",

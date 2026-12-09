@@ -220,13 +220,32 @@ public class ProductsEndpointsTests
             await db.SaveChangesAsync();
         }
 
+        // A second, known product with its own repo and no workstreams.
+        await factory.SeedProductAsync("p-scope-other");
+
         using var client = factory.CreateClient();
-        // Asking for an unknown product should yield zero workstreams.
+        // An unknown product is a target the capability check cannot resolve,
+        // so it is denied with 403 (not an empty 200) and callers can't probe
+        // which products exist.
         client.DefaultRequestHeaders.Add("X-Forge-Product-Id", "no-such-product");
         var resp = await client.GetAsync("/api/workstreams");
-        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
-        var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
-        Assert.Empty(doc.RootElement.EnumerateArray());
+        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+
+        // A known product only sees its own workstreams: the other product
+        // gets none of atlas's, and atlas gets its own.
+        client.DefaultRequestHeaders.Remove("X-Forge-Product-Id");
+        client.DefaultRequestHeaders.Add("X-Forge-Product-Id", "p-scope-other");
+        var respOther = await client.GetAsync("/api/workstreams");
+        Assert.Equal(HttpStatusCode.OK, respOther.StatusCode);
+        var docOther = JsonDocument.Parse(await respOther.Content.ReadAsStringAsync());
+        Assert.DoesNotContain(docOther.RootElement.EnumerateArray(), ws => ws.GetProperty("id").GetString() == "ws-product-scope-test");
+
+        client.DefaultRequestHeaders.Remove("X-Forge-Product-Id");
+        client.DefaultRequestHeaders.Add("X-Forge-Product-Id", Forge.Api.Persistence.ForgeSeed.DefaultProductId);
+        var respAtlas = await client.GetAsync("/api/workstreams");
+        Assert.Equal(HttpStatusCode.OK, respAtlas.StatusCode);
+        var docAtlas = JsonDocument.Parse(await respAtlas.Content.ReadAsStringAsync());
+        Assert.Contains(docAtlas.RootElement.EnumerateArray(), ws => ws.GetProperty("id").GetString() == "ws-product-scope-test");
 
         // 'all' bypasses the scope.
         client.DefaultRequestHeaders.Remove("X-Forge-Product-Id");

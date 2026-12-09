@@ -94,7 +94,7 @@ public class ExecStatusReconcileTests
         Assert.NotNull(audit);
         Assert.Equal(ExecutionStatuses.Queued, audit!.FromExecutionStatus);
         Assert.Equal(ExecutionStatuses.Completed, audit.ToExecutionStatus);
-        Assert.Equal("po@forge.local", audit.AssignedBy);
+        Assert.Equal(ForgeWebApplicationFactory.DefaultOperatorId, audit.AssignedBy);
     }
 
     [Fact]
@@ -474,23 +474,41 @@ public class ExecStatusReconcileTests
     [Fact]
     public async Task Empty_Target_Returns_400()
     {
+        // An owned work item, so the request reaches the handler's validation
+        // (an unknown id is refused by authorization first; see below).
         using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot */ }
+        using (var scope = f.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            db.WorkItems.Add(new WorkItemRow
+            {
+                RepoId = ForgeSeed.DefaultRepoId,
+                Id = "wi-empty-target", Type = "task", Track = "dev",
+                State = "proposed", Title = "x",
+                ExecutionStatus = ExecutionStatuses.Idle,
+            });
+            await db.SaveChangesAsync();
+        }
+
         using var client = NewClient(f);
         var resp = await client.PostAsJsonAsync(
-            "/api/work-items/anything/execution-status",
+            "/api/work-items/wi-empty-target/execution-status",
             new { targetStatus = "" }, JsonOpts);
         Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
     }
 
     [Fact]
-    public async Task Missing_WorkItem_Returns_404()
+    public async Task Missing_WorkItem_Returns_403()
     {
+        // Authorization runs before the handler and must not reveal which ids
+        // exist, so an unknown id gets the same 403 as a foreign one, not a 404.
         using var f = new ForgeWebApplicationFactory();
         using var client = NewClient(f);
         var resp = await client.PostAsJsonAsync(
             "/api/work-items/does-not-exist/execution-status",
             new { targetStatus = ExecutionStatuses.Idle }, JsonOpts);
-        Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
     }
 
     // ─── auth ──────────────────────────────────────────────────────────
@@ -513,15 +531,22 @@ public class ExecStatusReconcileTests
             await db.SaveChangesAsync();
         }
 
-        // Anonymous client — no X-Forge-User.
-        using var client = f.CreateClient();
-        var resp = await client.PostAsJsonAsync(
+        // A signed-in reader of the product who is not its owner: dragging a
+        // work item is a product-owner write, so it is refused.
+        using var reader = await f.NonOwnerClientAsync("reader", role: "human");
+        var resp = await reader.PostAsJsonAsync(
             "/api/work-items/wi-auth/execution-status",
             new { targetStatus = ExecutionStatuses.Idle }, JsonOpts);
-        // RequireWriter returns 401 or 403 depending on the configured auth
-        // chain — either is acceptable as "blocked".
+        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+
+        // No session at all: blocked as well (401 or 403 depending on which
+        // layer of the auth chain answers first).
+        using var anonymous = f.AnonymousClient();
+        var anon = await anonymous.PostAsJsonAsync(
+            "/api/work-items/wi-auth/execution-status",
+            new { targetStatus = ExecutionStatuses.Idle }, JsonOpts);
         Assert.True(
-            resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden,
-            $"Expected 401/403, got {(int)resp.StatusCode}");
+            anon.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden,
+            $"Expected 401/403, got {(int)anon.StatusCode}");
     }
 }

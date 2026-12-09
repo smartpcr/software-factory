@@ -30,6 +30,9 @@ public class Phase89OperatorDecisionEndpointsTests
 
     private const string ActorHeader = "po@forge.local";
 
+    // X-Forge-User carries no authority; history records the signed-in operator.
+    private const string Actor = ForgeWebApplicationFactory.DefaultOperatorId;
+
     private static async Task<AgentRow> SeedAgent(ControlDbContext control, ProductDbContext db, string id, int level = 0)
     {
         if (await control.Agents.AnyAsync(a => a.Id == id))
@@ -79,7 +82,7 @@ public class Phase89OperatorDecisionEndpointsTests
         Assert.Equal(3, body.GetProperty("oldLevel").GetInt32());
         Assert.Equal(4, body.GetProperty("newLevel").GetInt32());
         Assert.Equal("operator-promote", body.GetProperty("reason").GetString());
-        Assert.Equal(ActorHeader, body.GetProperty("actor").GetString());
+        Assert.Equal(Actor, body.GetProperty("actor").GetString());
         Assert.Equal((double)ScoringConstants.HourlyForLevel(4), body.GetProperty("hourlyUsd").GetDouble());
 
         using (var scope = f.Services.CreateScope())
@@ -95,7 +98,7 @@ public class Phase89OperatorDecisionEndpointsTests
             Assert.Equal(3, hist.OldLevel);
             Assert.Equal(4, hist.NewLevel);
             Assert.Equal(PromotionPolicy.ReasonOperatorPromote, hist.Reason);
-            Assert.Equal(ActorHeader, hist.Actor);
+            Assert.Equal(Actor, hist.Actor);
             Assert.Equal(94.5m, hist.WindowAvg);
         }
     }
@@ -198,7 +201,7 @@ public class Phase89OperatorDecisionEndpointsTests
         Assert.Equal(4, hist.OldLevel);
         Assert.Equal(3, hist.NewLevel);
         Assert.Equal(PromotionPolicy.ReasonOperatorDemote, hist.Reason);
-        Assert.Equal(ActorHeader, hist.Actor);
+        Assert.Equal(Actor, hist.Actor);
     }
 
     [Fact]
@@ -304,7 +307,7 @@ public class Phase89OperatorDecisionEndpointsTests
         Assert.Equal(5, body.GetProperty("oldLevel").GetInt32());
         Assert.Equal(5, body.GetProperty("newLevel").GetInt32()); // unchanged
         Assert.Equal("operator-hold", body.GetProperty("reason").GetString());
-        Assert.Equal(ActorHeader, body.GetProperty("actor").GetString());
+        Assert.Equal(Actor, body.GetProperty("actor").GetString());
 
         using var verifyScope = f.Services.CreateScope();
         var control2 = verifyScope.ServiceProvider.GetRequiredService<ControlDbContext>();
@@ -317,7 +320,7 @@ public class Phase89OperatorDecisionEndpointsTests
         Assert.Equal(5, hist.OldLevel);
         Assert.Equal(5, hist.NewLevel);
         Assert.Equal(PromotionPolicy.ReasonOperatorHold, hist.Reason);
-        Assert.Equal(ActorHeader, hist.Actor);
+        Assert.Equal(Actor, hist.Actor);
     }
 
     // ── Cooldown sharing ──────────────────────────────────────────────────

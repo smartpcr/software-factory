@@ -23,7 +23,7 @@ public sealed class TelegramProviderTests
         Assert.Equal(new long[] { 0, 1 }, f.Calls.Where(c => c.Method == "getUpdates").Select(c => c.Body.GetProperty("offset").GetInt64()));
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         f.Override = async (_, method, _, ct) => { if (method == "getUpdates") { entered.TrySetResult(); await Task.Delay(Timeout.Infinite, ct); } return null; };
-        var receiving = s.ReceiveAsync(sink, CancellationToken.None); await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var receiving = s.ReceiveAsync(sink, CancellationToken.None); await entered.Task.WaitAsync(TimeSpan.FromSeconds(30));
         await s.DisposeAsync(); await Assert.ThrowsAnyAsync<OperationCanceledException>(() => receiving);
         f.Override = null; await using var replacement = await f.OpenAsync(); Assert.NotNull(replacement);
     }
@@ -188,7 +188,7 @@ public sealed class TelegramProviderTests
         f.Override = async (_, method, _, ct) => { if (method == "getUpdates") { entered.TrySetResult(); await Task.Delay(Timeout.Infinite, ct); } return null; };
         using var cancel = new CancellationTokenSource();
         var receiving = s.ReceiveAsync(new TelegramBatchSink(), cancel.Token);
-        await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(30));
         Assert.Equal("duplicate-telegram-receiver", (await s.PollOnceAsync(new TelegramBatchSink())).Failure!.Code);
         cancel.Cancel(); await Assert.ThrowsAnyAsync<OperationCanceledException>(() => receiving);
         f.Override = null; Assert.True((await s.PollOnceAsync(new TelegramBatchSink())).Succeeded);

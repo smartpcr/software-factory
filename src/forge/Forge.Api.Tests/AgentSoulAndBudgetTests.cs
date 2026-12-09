@@ -131,18 +131,38 @@ public class AgentSoulAndBudgetTests
     public async Task PutSoul_Without_PO_Returns_403()
     {
         using var factory = new ForgeWebApplicationFactory();
-        using (var scope = factory.Services.CreateScope())
+
+        // Point E4's soul at a temp file so the owner's PUT below stays out of LOCALAPPDATA.
+        var tmpRoot = Path.Combine(Path.GetTempPath(), $"forge-soul-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpRoot);
+        var soulPath = Path.Combine(tmpRoot, "E4.md");
+        try
         {
-            var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
-            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
-            control.Users.Add(new UserRow { Id = "u-po", DisplayName = "PO", Email = "po@x", Role = "product-owner", CreatedAt = DateTimeOffset.UtcNow });
-            control.Users.Add(new UserRow { Id = "u-h", DisplayName = "H", Email = "h@x", Role = "human", CreatedAt = DateTimeOffset.UtcNow });
-            await control.SaveChangesAsync(); await db.SaveChangesAsync();
+            using (var scope = factory.Services.CreateScope())
+            {
+                var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
+                var row = await control.Agents.FirstAsync(a => a.Id == "E4");
+                row.SoulPath = soulPath;
+                await control.SaveChangesAsync();
+            }
+
+            // A signed-in operator whose role on the product is 'human' is refused
+            // by the product-owner gate, and nothing is written.
+            using var human = await factory.NonOwnerClientAsync("u-h", role: "human");
+            var resp = await human.PutAsJsonAsync("/api/agents/E4/soul", new { contents = "x" }, JsonOpts);
+            Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+            Assert.False(File.Exists(soulPath));
+
+            // The same request from the product owner succeeds, so the 403 came from the role check.
+            using var owner = factory.CreateClient();
+            var ok = await owner.PutAsJsonAsync("/api/agents/E4/soul", new { contents = "x" }, JsonOpts);
+            Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
+            Assert.True(File.Exists(soulPath));
         }
-        using var client = factory.CreateClient();
-        client.DefaultRequestHeaders.Add("X-Forge-User", "h@x");
-        var resp = await client.PutAsJsonAsync("/api/agents/E4/soul", new { contents = "x" }, JsonOpts);
-        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+        finally
+        {
+            Directory.Delete(tmpRoot, recursive: true);
+        }
     }
 
     [Fact(Skip = "Stale after the agents/allocation.json regen — NZ (alias E4) now maps to crew_role 'arch', so the seed creates E4 with CrewId='crew-arch' even though crew-eng.Lead is hard-coded to 'E4'. Test asserts FromCrewId='crew-eng' which is now inconsistent. Fix is in ForgeSeed (align Lead with allocation), not in this test.")]

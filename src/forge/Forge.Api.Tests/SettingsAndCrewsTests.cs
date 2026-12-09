@@ -146,29 +146,23 @@ public class SettingsAndCrewsTests
     [Fact]
     public async Task RoleGate_Demotes_Once_Real_User_Exists()
     {
-        // Once a UserRow exists with a non-PO role, writes from a different
-        // identity hit the "human" fallback and get rejected.
+        // Authority comes from the signed-in operator's role, never from a
+        // display name or header: a real, paired operator whose role on the
+        // product is 'human' cannot create a crew.
         using var factory = new ForgeWebApplicationFactory();
-        using var client = factory.CreateClient();
-
-        // Insert a non-PO user via the DB to simulate a populated install.
-        var scope = factory.Services.CreateScope();
-        var control = scope.ServiceProvider.GetRequiredService<Forge.Api.Persistence.ControlDbContext>();
-        var db = scope.ServiceProvider.GetRequiredService<Forge.Api.Persistence.ProductDbContext>();
-        control.Users.Add(new Forge.Api.Persistence.UserRow
-        {
-            Id = "u1",
-            DisplayName = "Existing user",
-            Email = "owner@forge.local",
-            Role = "human",
-        });
-        await control.SaveChangesAsync();
-
-        client.DefaultRequestHeaders.Add("X-Forge-User", "owner@forge.local");
-        var resp = await client.PostAsJsonAsync(
+        using var nonOwner = await factory.NonOwnerClientAsync("u1", role: "human");
+        var resp = await nonOwner.PostAsJsonAsync(
             "/api/crews",
             new { id = "crew-blocked", name = "Blocked" },
             JsonOpts);
         Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+
+        // The same create from the owner succeeds, so the 403 came from the role check.
+        using var owner = factory.CreateClient();
+        var ok = await owner.PostAsJsonAsync(
+            "/api/crews",
+            new { id = "crew-blocked", name = "Blocked" },
+            JsonOpts);
+        Assert.Equal(HttpStatusCode.Created, ok.StatusCode);
     }
 }

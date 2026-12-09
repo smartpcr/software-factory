@@ -176,6 +176,7 @@ public class Phase50StorySpawnDeleteTests
         {
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = storyId,
                 Title = $"Test story {storyId}",
                 Provider = "local",
@@ -189,6 +190,7 @@ public class Phase50StorySpawnDeleteTests
 
         db.StorySpawns.Add(new StorySpawnRow
         {
+            RepoId = ForgeSeed.DefaultRepoId,
             Id = spawnId,
             StoryId = storyId,
             StoryTitle = $"Test story {storyId}",
@@ -227,6 +229,7 @@ public class Phase50StorySpawnDeleteTests
 
             db.Workstreams.Add(new WorkstreamRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = wsId,
                 StorySpawnId = spawnId,
                 Name = $"Stage {i + 1}",
@@ -252,6 +255,7 @@ public class Phase50StorySpawnDeleteTests
 
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = wsId,
                 Title = $"Stage {i + 1}",
                 Provider = "local",
@@ -391,33 +395,49 @@ public class Phase50StorySpawnDeleteTests
     }
 
     // -----------------------------------------------------------------------
-    // 404 / auth
+    // Unknown target / auth
     // -----------------------------------------------------------------------
 
     [Fact]
-    public async Task Delete_returns_404_when_no_spawn_exists()
+    public async Task Delete_returns_403_when_no_spawn_exists()
     {
         var (factory, client) = NewFactory();
         using var _f = factory;
 
         var resp = await DeleteAsync(client, "story-does-not-exist");
-        Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+        // The capability check denies any target it cannot resolve, so a story
+        // with no spawn is 403 (not 404) and callers can't probe which spawns exist.
+        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
     }
 
     [Fact]
     public async Task Delete_rejects_non_writer()
     {
-        var (factory, _) = NewFactory();
+        var (factory, owner) = NewFactory();
         using var _f = factory;
-        var anonClient = factory.CreateClient(); // no X-Forge-User → reader
 
         var storyId = "WI-50001";
         await SeedSpawnAsync(factory, storyId, wsCount: 1);
 
-        var resp = await anonClient.DeleteAsync($"/api/stories/{storyId}/spawn");
-        Assert.True(
-            resp.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized,
-            $"Expected 401/403, got {(int)resp.StatusCode}");
+        // No operator session: 401.
+        using var anonClient = factory.AnonymousClient();
+        var anon = await anonClient.DeleteAsync($"/api/stories/{storyId}/spawn");
+        Assert.Equal(HttpStatusCode.Unauthorized, anon.StatusCode);
+
+        // A signed-in operator who can read the product but is not its owner: 403.
+        using var nonOwner = await factory.NonOwnerClientAsync("p50-human", role: "human");
+        var resp = await nonOwner.DeleteAsync($"/api/stories/{storyId}/spawn");
+        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            Assert.True(await db.StorySpawns.AnyAsync(s => s.StoryId == storyId), "a refused delete must leave the spawn");
+        }
+
+        // The product owner deletes the same spawn, so the refusals came from the caller.
+        var ok = await DeleteAsync(owner, storyId);
+        Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
     }
 
     // -----------------------------------------------------------------------
@@ -438,6 +458,7 @@ public class Phase50StorySpawnDeleteTests
             var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
             db.StorySpawns.Add(new StorySpawnRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = $"spawn-{storyId}",
                 StoryId = storyId,
                 StoryTitle = "Empty",
@@ -659,7 +680,7 @@ public class Phase50StorySpawnDeleteTests
     // -----------------------------------------------------------------------
 
     [Fact]
-    public async Task Second_delete_returns_404_after_first_succeeded()
+    public async Task Second_delete_returns_403_after_first_succeeded()
     {
         var (factory, client) = NewFactory();
         using var _f = factory;
@@ -669,8 +690,17 @@ public class Phase50StorySpawnDeleteTests
         var first = await DeleteAsync(client, storyId);
         Assert.Equal(HttpStatusCode.OK, first.StatusCode);
 
+        using (var verifyScope = factory.Services.CreateScope())
+        {
+            var verifyDb = verifyScope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            Assert.False(await verifyDb.StorySpawns.AnyAsync(s => s.StoryId == storyId));
+        }
+
+        // The spawn row is gone, so the capability check can no longer resolve
+        // the target and denies it: 403, not 404, so callers can't probe which
+        // spawns exist. The second delete must not succeed or recreate anything.
         var second = await DeleteAsync(client, storyId);
-        Assert.Equal(HttpStatusCode.NotFound, second.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, second.StatusCode);
     }
 
     [Fact]

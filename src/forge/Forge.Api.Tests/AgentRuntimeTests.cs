@@ -253,36 +253,17 @@ public class AgentRuntimeTests
     {
         using var factory = new ForgeWebApplicationFactory();
 
-        // Seed a real user with role 'human' so the role gate has something to
-        // refuse. /api/me only lazy-creates rows when a provider is connected,
-        // which never happens in tests.
-        using (var scope = factory.Services.CreateScope())
-        {
-            var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
-            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
-            control.Users.Add(new UserRow
-            {
-                Id = "user-po",
-                DisplayName = "PO",
-                Email = "po@forge.local",
-                Role = "product-owner",
-                CreatedAt = DateTimeOffset.UtcNow,
-            });
-            control.Users.Add(new UserRow
-            {
-                Id = "user-human",
-                DisplayName = "Human",
-                Email = "human@forge.local",
-                Role = "human",
-                CreatedAt = DateTimeOffset.UtcNow,
-            });
-            await control.SaveChangesAsync(); await db.SaveChangesAsync();
-        }
-
-        using var human = factory.CreateClient();
-        human.DefaultRequestHeaders.Add("X-Forge-User", "human@forge.local");
+        // A signed-in operator whose role on the product is 'human' is refused
+        // by the product-owner gate; the session itself is valid.
+        using var human = await factory.NonOwnerClientAsync("user-human", role: "human");
         var resp = await human.PostAsync("/api/agents/E4/pause", content: null);
         Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+
+        // The same request from the product owner passes the gate, so the 403
+        // above came from the role check.
+        using var owner = factory.CreateClient();
+        var ok = await owner.PostAsync("/api/agents/E4/pause", content: null);
+        Assert.Equal(HttpStatusCode.NoContent, ok.StatusCode);
     }
 
     [Fact]

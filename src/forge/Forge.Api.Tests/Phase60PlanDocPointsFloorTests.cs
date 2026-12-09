@@ -264,7 +264,7 @@ public sealed class Phase60PlanDocPointsFloorTests
 
     [Theory]
     [InlineData("impl", 1, 540.0)]      // 1pt impl: max(180, 60) * 3.0 = 540s
-    [InlineData("review", 5, 300.0)]    // 5pt review: max(180, 300) * 1.0 = 300s
+    [InlineData("review", 5, 900.0)]    // 5pt review: max(180, 300) * 3.0 = 900s (review tier 3.0x since 684ef480)
     [InlineData("decompose", 5, 210.0)] // 5pt decompose: max(180, 300) * 0.7 = 210s
     public void BudgetForPhase_NonPlanPhases_UnchangedByPhase60(string prefix, int points, double expectedSeconds)
     {

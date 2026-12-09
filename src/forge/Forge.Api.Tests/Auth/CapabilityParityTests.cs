@@ -66,6 +66,7 @@ public sealed class CapabilityParityTests
         ForgeCapabilities.ConnectionManage or ForgeCapabilities.HostAlertManage or ForgeCapabilities.IdentityManage or ForgeCapabilities.LinkSelf => new(),
         ForgeCapabilities.SpawnRead or ForgeCapabilities.SpawnPause or ForgeCapabilities.SpawnResume or ForgeCapabilities.SubscriptionManage => new("p", SpawnId: "spawn-p"),
         ForgeCapabilities.QuestionAnswer => new("p", SpawnId: "spawn-p", WorkItemId: "ws-p"),
+        ForgeCapabilities.WorkItemWrite => new("p", WorkItemId: "story-p"),
         _ when capability.StartsWith("artifact.") => new("p", SpawnId: "spawn-p", ArtifactKey: "architecture"),
         _ => new("p", SpawnId: "spawn-p", WorkstreamId: "ws-p"),
     };
@@ -140,6 +141,9 @@ public sealed class CapabilityParityTests
                 await Assert.ThrowsAsync<ForgeAccessDeniedException>(() => action.RequireAsync(capability, invalid));
             }
         }
+        // A work-item write never covers an owned workstream or plan-doc id; those take workstream.* and artifact.*.
+        foreach (var id in new[] { "ws-p", "plan-doc:spawn-p:architecture.md", "missing" })
+            await Assert.ThrowsAsync<ForgeAccessDeniedException>(() => action.RequireAsync(ForgeCapabilities.WorkItemWrite, new("p", WorkItemId: id)));
         app.Services.GetRequiredService<HostIdentityStore>().RevokeLinks("po");
         await Assert.ThrowsAsync<ForgeAccessDeniedException>(() => action.RequireAsync("workstream.cancel", Target("workstream.cancel")));
         Assert.Null(await resolver.FromProviderAsync("telegram", "123", "123"));

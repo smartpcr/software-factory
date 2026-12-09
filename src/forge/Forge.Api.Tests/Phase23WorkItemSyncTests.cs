@@ -1579,13 +1579,15 @@ public class Phase23EndpointTests
     }
 
     [Fact]
-    public async Task POST_SyncWorkItems_Unknown_Repo_Returns_404()
+    public async Task POST_SyncWorkItems_Unknown_Repo_Returns_403()
     {
         using var factory = new ForgeWebApplicationFactory();
         using var client = factory.CreateClient();
         client.DefaultRequestHeaders.Add("X-Forge-User", "po@forge.local");
         var resp = await client.PostAsJsonAsync("/api/repos/no-such-repo/sync-work-items", new { }, JsonOpts);
-        Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+        // The capability check denies any target it cannot resolve, so an
+        // unknown repo is 403 (not 404) and callers can't probe which repos exist.
+        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
     }
 
     [Fact]
@@ -1742,21 +1744,23 @@ public class Phase23EndpointTests
     }
 
     [Fact]
-    public async Task GET_SyncWorkItemsStatus_Unknown_Repo_Returns_404()
+    public async Task GET_SyncWorkItemsStatus_Unknown_Repo_Returns_403()
     {
         using var factory = new ForgeWebApplicationFactory();
         using var client = factory.CreateClient();
         var resp = await client.GetAsync("/api/repos/no-such-repo/sync-work-items/status");
-        Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+        // Unresolvable target → 403, so callers can't probe which repos exist.
+        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
     }
 
     [Fact]
-    public async Task GET_SyncWorkItemsRuns_Unknown_Repo_Returns_404()
+    public async Task GET_SyncWorkItemsRuns_Unknown_Repo_Returns_403()
     {
         using var factory = new ForgeWebApplicationFactory();
         using var client = factory.CreateClient();
         var resp = await client.GetAsync("/api/repos/no-such-repo/sync-work-items/runs");
-        Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+        // Unresolvable target → 403, so callers can't probe which repos exist.
+        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
     }
 }
 

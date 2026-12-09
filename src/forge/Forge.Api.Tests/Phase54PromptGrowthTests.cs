@@ -61,6 +61,7 @@ public class Phase54PromptGrowthTests
         {
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-p54-write", Type = "step", Track = "design", State = "active",
                 Title = "T", CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
             });
@@ -103,6 +104,7 @@ public class Phase54PromptGrowthTests
         {
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-p54-null", Type = "step", Track = "design", State = "active",
                 Title = "T", CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
             });
@@ -137,6 +139,7 @@ public class Phase54PromptGrowthTests
         {
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-p54-growth", Type = "step", Track = "design", State = "active",
                 Title = "T", CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
             });
@@ -202,6 +205,7 @@ public class Phase54PromptGrowthTests
         {
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-p54-bloat", Type = "step", Track = "design", State = "active",
                 Title = "T", CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
             });
@@ -260,6 +264,7 @@ public class Phase54PromptGrowthTests
         {
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-p54-busy", Type = "step", Track = "design", State = "active",
                 Title = "T", CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
             });
@@ -302,6 +307,7 @@ public class Phase54PromptGrowthTests
         {
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-p54-iter1", Type = "step", Track = "design", State = "active",
                 Title = "T", CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
             });
@@ -341,6 +347,7 @@ public class Phase54PromptGrowthTests
         {
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = "wi-p54-snap", Type = "step", Track = "design", State = "active",
                 Title = "T", Points = 1, CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
             });

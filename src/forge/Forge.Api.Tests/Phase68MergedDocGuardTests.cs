@@ -194,6 +194,7 @@ public class Phase68MergedDocGuardTests
         // Story row required by ResumeArtifact lookup.
         db.WorkItems.Add(new WorkItemRow
         {
+            RepoId = ForgeSeed.DefaultRepoId,
             Id = StoryId,
             Type = "story",
             State = "active",
@@ -232,6 +233,7 @@ public class Phase68MergedDocGuardTests
         var spawn = SeedSequentialSpawn(control, db);
         db.WorkItems.Add(new WorkItemRow
         {
+            RepoId = ForgeSeed.DefaultRepoId,
             Id = StoryId,
             Type = "story",
             State = "active",
@@ -296,6 +298,7 @@ public class Phase68MergedDocGuardTests
         var spawn = SeedSequentialSpawn(control, db);
         db.WorkItems.Add(new WorkItemRow
         {
+            RepoId = ForgeSeed.DefaultRepoId,
             Id = StoryId,
             Type = "story",
             State = "active",
@@ -339,6 +342,7 @@ public class Phase68MergedDocGuardTests
     {
         var spawn = new StorySpawnRow
         {
+            RepoId = ForgeSeed.DefaultRepoId,
             Id = SpawnId,
             StoryId = StoryId,
             StoryTitle = "Phase 68 merged-doc guard",

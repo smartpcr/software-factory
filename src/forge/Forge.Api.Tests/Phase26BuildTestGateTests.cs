@@ -1216,12 +1216,12 @@ public class Phase26BuildTestGateTests
         try
         {
             var product = await control.Products.FirstAsync();
-            db.Repos.Add(new RepoRow
+            db.Repos.Add(OperatorTestIdentity.Registered(control, product.Slug, new RepoRow
             {
                 Id = "no-clone", DisplayName = "No Clone", Kind = "ado",
                 RemoteUrl = "https://example.com/repo", ProductId = product.Id,
                 CloneRoot = "/nonexistent/path/xyz",
-            });
+            }));
             await control.SaveChangesAsync(); await db.SaveChangesAsync();
 
             using var client = AuthedClient(f);
@@ -1261,7 +1261,7 @@ public class Phase26BuildTestGateTests
                 // Seed a minimal .csproj so dotnet restore/build/test have something to work with.
                 // We use "dotnet --version" as the command since it's fast and always exits 0.
                 var product = await control.Products.FirstAsync();
-                db.Repos.Add(new RepoRow
+                db.Repos.Add(OperatorTestIdentity.Registered(control, product.Slug, new RepoRow
                 {
                     Id = "val-repo", DisplayName = "Validate Repo", Kind = "local",
                     RemoteUrl = $"https://example.com/val-{Guid.NewGuid():N}",
@@ -1269,7 +1269,7 @@ public class Phase26BuildTestGateTests
                     CloneRoot = tempDir,
                     BuildCommand = "dotnet --version",
                     TestCommand = "dotnet --version",
-                });
+                }));
                 await control.SaveChangesAsync(); await db.SaveChangesAsync();
 
                 // No project markers — the detector won't find a restore command,
@@ -1318,7 +1318,7 @@ public class Phase26BuildTestGateTests
             try
             {
                 var product = await control.Products.FirstAsync();
-                db.Repos.Add(new RepoRow
+                db.Repos.Add(OperatorTestIdentity.Registered(control, product.Slug, new RepoRow
                 {
                     Id = "valfail-repo", DisplayName = "Fail Repo", Kind = "local",
                     RemoteUrl = $"https://example.com/valfail-{Guid.NewGuid():N}",
@@ -1326,7 +1326,7 @@ public class Phase26BuildTestGateTests
                     CloneRoot = tempDir,
                     BuildCommand = "dotnet build nonexistent-xyz.csproj",
                     TestCommand = "dotnet --version",
-                });
+                }));
                 await control.SaveChangesAsync(); await db.SaveChangesAsync();
 
                 using var client = AuthedClient(f);
@@ -1372,13 +1372,13 @@ public class Phase26BuildTestGateTests
             {
                 File.WriteAllText(Path.Combine(tempDir, "MyApp.sln"), "");
                 var product = await control.Products.FirstAsync();
-                db.Repos.Add(new RepoRow
+                db.Repos.Add(OperatorTestIdentity.Registered(control, product.Slug, new RepoRow
                 {
                     Id = "detect-api-repo", DisplayName = "Detect API", Kind = "local",
                     RemoteUrl = $"https://example.com/detect-api-{Guid.NewGuid():N}",
                     ProductId = product.Id,
                     CloneRoot = tempDir,
-                });
+                }));
                 await control.SaveChangesAsync(); await db.SaveChangesAsync();
 
                 using var client = AuthedClient(f);
@@ -1407,13 +1407,13 @@ public class Phase26BuildTestGateTests
         try
         {
             var product = await control.Products.FirstAsync();
-            db.Repos.Add(new RepoRow
+            db.Repos.Add(OperatorTestIdentity.Registered(control, product.Slug, new RepoRow
             {
                 Id = "val-noclone", DisplayName = "No Clone", Kind = "local",
                 RemoteUrl = $"https://example.com/val-noclone-{Guid.NewGuid():N}",
                 ProductId = product.Id,
                 CloneRoot = "/nonexistent/path/xyz",
-            });
+            }));
             await control.SaveChangesAsync(); await db.SaveChangesAsync();
 
             using var client = AuthedClient(f);
@@ -1438,13 +1438,13 @@ public class Phase26BuildTestGateTests
             try
             {
                 var product = await control.Products.FirstAsync();
-                db.Repos.Add(new RepoRow
+                db.Repos.Add(OperatorTestIdentity.Registered(control, product.Slug, new RepoRow
                 {
                     Id = "detect-repo", DisplayName = "Detect Repo", Kind = "ado",
                     RemoteUrl = $"https://example.com/detect-{Guid.NewGuid():N}",
                     ProductId = product.Id,
                     CloneRoot = "/old/path",
-                });
+                }));
                 await control.SaveChangesAsync(); await db.SaveChangesAsync();
 
                 using var client = AuthedClient(f);
@@ -1482,14 +1482,14 @@ public class Phase26BuildTestGateTests
             try
             {
                 var product = await control.Products.FirstAsync();
-                db.Repos.Add(new RepoRow
+                db.Repos.Add(OperatorTestIdentity.Registered(control, product.Slug, new RepoRow
                 {
                     Id = "keep-repo", DisplayName = "Keep Repo", Kind = "ado",
                     RemoteUrl = $"https://example.com/keep-{Guid.NewGuid():N}",
                     ProductId = product.Id,
                     CloneRoot = "/old/path",
                     BuildCommand = "my-custom-build",
-                });
+                }));
                 await control.SaveChangesAsync(); await db.SaveChangesAsync();
 
                 using var client = AuthedClient(f);
@@ -1542,13 +1542,13 @@ public class Phase26BuildTestGateTests
 
             // Seed a repo pointing at the project dir.
             var product = await control.Products.FirstAsync();
-            db.Repos.Add(new RepoRow
+            db.Repos.Add(OperatorTestIdentity.Registered(control, product.Slug, new RepoRow
             {
                 Id = "e2e-dotnet", DisplayName = "E2E Dotnet", Kind = "local",
                 RemoteUrl = $"https://example.com/e2e-dotnet-{Guid.NewGuid():N}",
                 ProductId = product.Id,
                 CloneRoot = projectDir,
-            });
+            }));
             await control.SaveChangesAsync(); await db.SaveChangesAsync();
 
             using var client = AuthedClient(f);
@@ -1641,13 +1641,13 @@ public class Phase26BuildTestGateTests
             var projectDir = Path.Combine(tempDir, "PatchLib");
 
             var product = await control.Products.FirstAsync();
-            db.Repos.Add(new RepoRow
+            db.Repos.Add(OperatorTestIdentity.Registered(control, product.Slug, new RepoRow
             {
                 Id = "e2e-patch", DisplayName = "E2E Patch", Kind = "local",
                 RemoteUrl = $"https://example.com/e2e-patch-{Guid.NewGuid():N}",
                 ProductId = product.Id,
                 CloneRoot = "/nonexistent/initial",
-            });
+            }));
             await control.SaveChangesAsync(); await db.SaveChangesAsync();
 
             using var client = AuthedClient(f);
@@ -1709,7 +1709,7 @@ public class UnitTest1
 ");
 
             var product = await control.Products.FirstAsync();
-            db.Repos.Add(new RepoRow
+            db.Repos.Add(OperatorTestIdentity.Registered(control, product.Slug, new RepoRow
             {
                 Id = "e2e-fail", DisplayName = "E2E Fail", Kind = "local",
                 RemoteUrl = $"https://example.com/e2e-fail-{Guid.NewGuid():N}",
@@ -1717,7 +1717,7 @@ public class UnitTest1
                 CloneRoot = projectDir,
                 BuildCommand = "dotnet build FailTests.csproj",
                 TestCommand = "dotnet test FailTests.csproj",
-            });
+            }));
             await control.SaveChangesAsync(); await db.SaveChangesAsync();
 
             using var client = AuthedClient(f);

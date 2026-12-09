@@ -36,6 +36,7 @@ public class Phase92OperatorSteeringTests
     public async Task Add_List_Dismiss_RoundTrips()
     {
         using var f = new ForgeWebApplicationFactory();
+        await f.SeedOwnedWorkstreamAsync(Ws);
         using var client = f.CreateClient();
         client.DefaultRequestHeaders.Add("X-Forge-User", "operator-jane");
 
@@ -45,7 +46,8 @@ public class Phase92OperatorSteeringTests
         var dto1 = await add1.Content.ReadFromJsonAsync<PromptDto>(Json);
         Assert.NotNull(dto1);
         Assert.Equal(Ws, dto1!.WorkstreamId);
-        Assert.Equal("operator-jane", dto1.CreatedBy);
+        // The header carries no authority; the signed-in operator is recorded.
+        Assert.Equal(ForgeWebApplicationFactory.DefaultOperatorId, dto1.CreatedBy);
         Assert.Null(dto1.DismissedAt);
 
         var add2 = await client.PostAsJsonAsync($"/api/workstreams/{Ws}/operator-prompts", new { body = "Prioritise correctness over speed." });
@@ -76,16 +78,32 @@ public class Phase92OperatorSteeringTests
     public async Task Add_RequiresWriterHeader()
     {
         using var f = new ForgeWebApplicationFactory();
-        using var client = f.CreateClient();
+        await f.SeedOwnedWorkstreamAsync(Ws);
 
-        var resp = await client.PostAsJsonAsync($"/api/workstreams/{Ws}/operator-prompts", new { body = "no header" });
+        // No operator session: 401 before the endpoint runs.
+        using var anonymous = f.AnonymousClient();
+        var resp = await anonymous.PostAsJsonAsync($"/api/workstreams/{Ws}/operator-prompts", new { body = "no session" });
         Assert.Equal(HttpStatusCode.Unauthorized, resp.StatusCode);
+
+        // A signed-in operator without the product-owner role cannot steer the workstream.
+        using var nonOwner = await f.NonOwnerClientAsync("p92-human", role: "human");
+        var denied = await nonOwner.PostAsJsonAsync($"/api/workstreams/{Ws}/operator-prompts", new { body = "not an owner" });
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+
+        // The product owner adds a prompt to the same workstream, so both refusals
+        // came from the caller, not the target; only that prompt is stored.
+        using var owner = f.CreateClient();
+        var ok = await owner.PostAsJsonAsync($"/api/workstreams/{Ws}/operator-prompts", new { body = "owner prompt" });
+        Assert.Equal(HttpStatusCode.Created, ok.StatusCode);
+        var list = await owner.GetFromJsonAsync<List<PromptDto>>($"/api/workstreams/{Ws}/operator-prompts", Json);
+        Assert.Equal("owner prompt", Assert.Single(list!).Body);
     }
 
     [Fact]
     public async Task Add_EmptyBody_Returns400()
     {
         using var f = new ForgeWebApplicationFactory();
+        await f.SeedOwnedWorkstreamAsync(Ws);
         using var client = f.CreateClient();
         client.DefaultRequestHeaders.Add("X-Forge-User", "operator");
 

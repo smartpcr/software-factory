@@ -263,10 +263,15 @@ public class Phase24PrSyncTests
         var createDoc = JsonDocument.Parse(await createResp.Content.ReadAsStringAsync());
         var commentId = createDoc.RootElement.GetProperty("id").GetInt64();
 
-        using var agentClient = f.CreateClient();
-        agentClient.DefaultRequestHeaders.Add("X-Forge-User", "agent:bot1");
+        // A signed-in agent identity is refused even with the product-owner role,
+        // so the 403 comes from the agent check, not the role gate.
+        using var agentClient = await f.NonOwnerClientAsync("agent:bot1", role: "product-owner");
         var resp = await agentClient.PostAsync($"/api/prs/p24-auth-res/comments/{commentId}/resolve", null);
         Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+
+        // The same comment resolves for the human operator.
+        var ok = await client.PostAsync($"/api/prs/p24-auth-res/comments/{commentId}/resolve", null);
+        Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
     }
 
     [Fact]
@@ -310,10 +315,15 @@ public class Phase24PrSyncTests
 
         await client.PostAsync($"/api/prs/p24-auth-reo/comments/{commentId}/resolve", null);
 
-        using var agentClient = f.CreateClient();
-        agentClient.DefaultRequestHeaders.Add("X-Forge-User", "agent:bot1");
+        // A signed-in agent identity is refused even with the product-owner role,
+        // so the 403 comes from the agent check, not the role gate.
+        using var agentClient = await f.NonOwnerClientAsync("agent:bot1", role: "product-owner");
         var resp = await agentClient.PostAsync($"/api/prs/p24-auth-reo/comments/{commentId}/reopen", null);
         Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+
+        // The same comment reopens for the human operator.
+        var ok = await client.PostAsync($"/api/prs/p24-auth-reo/comments/{commentId}/reopen", null);
+        Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
     }
 
     [Fact]

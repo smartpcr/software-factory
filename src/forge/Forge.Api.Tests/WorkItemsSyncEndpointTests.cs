@@ -108,28 +108,32 @@ public class WorkItemsSyncEndpointTests
     public async Task Sync_IgnoreThrottle_Requires_PO()
     {
         using var factory = new ForgeWebApplicationFactory();
+
+        // Stamp the throttle window so a caller that does not bypass it gets 429.
         using (var scope = factory.Services.CreateScope())
         {
-            var control = scope.ServiceProvider.GetRequiredService<Forge.Api.Persistence.ControlDbContext>();
-            var db = scope.ServiceProvider.GetRequiredService<Forge.Api.Persistence.ProductDbContext>();
-            control.Users.Add(new Forge.Api.Persistence.UserRow
-            {
-                Id = "u-h", DisplayName = "H", Email = "h@x", Role = "human",
-                CreatedAt = DateTimeOffset.UtcNow,
-            });
-            control.Users.Add(new Forge.Api.Persistence.UserRow
-            {
-                Id = "u-po", DisplayName = "PO", Email = "po@x", Role = "product-owner",
-                CreatedAt = DateTimeOffset.UtcNow,
-            });
-            await control.SaveChangesAsync();
+            var sync = scope.ServiceProvider.GetRequiredService<WorkItemSyncService>();
+            var field = typeof(WorkItemSyncService).GetField(
+                "lastSyncByRepo",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            var dict = (System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>)field.GetValue(sync)!;
+            dict["atlas-platform"] = DateTimeOffset.UtcNow;
         }
 
-        using var human = factory.CreateClient();
-        human.DefaultRequestHeaders.Add("X-Forge-User", "h@x");
+        // A signed-in operator whose role on the product is 'human' is refused.
+        using var human = await factory.NonOwnerClientAsync("u-h", role: "human");
         var resp = await human.PostAsJsonAsync("/api/work-items/sync/atlas-platform",
             new { ignoreThrottle = true }, JsonOpts);
         Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+
+        // The product owner's identical request is admitted and bypasses the
+        // throttle (no 429), so the 403 came from the role check.
+        using var owner = factory.CreateClient();
+        var ok = await owner.PostAsJsonAsync("/api/work-items/sync/atlas-platform",
+            new { ignoreThrottle = true }, JsonOpts);
+        Assert.True(
+            ok.StatusCode == HttpStatusCode.OK || ok.StatusCode == HttpStatusCode.BadRequest,
+            $"expected OK or BadRequest, got {(int)ok.StatusCode}");
     }
 
     [Fact]

@@ -226,7 +226,7 @@ public class Phase70WorkstreamAcceptTests
     }
 
     [Fact]
-    public async Task Accept_returns_404_when_workstream_does_not_exist()
+    public async Task Accept_returns_403_when_workstream_does_not_exist()
     {
         var f = new ForgeWebApplicationFactory();
         using var client = f.CreateClient();
@@ -235,15 +235,15 @@ public class Phase70WorkstreamAcceptTests
         var resp = await client.PostAsync(
             "/api/workstreams/ws-does-not-exist/accept", new StringContent(string.Empty));
 
-        Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+        // The capability check denies any target it cannot resolve, so an unknown
+        // workstream is 403 (not 404) and callers can't probe which workstreams exist.
+        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
     }
 
     [Fact]
     public async Task Accept_requires_writer_auth()
     {
         var f = new ForgeWebApplicationFactory();
-        using var client = f.CreateClient();
-        // No X-Forge-User header.
 
         using (var seed = f.Services.CreateScope())
         {
@@ -254,18 +254,52 @@ public class Phase70WorkstreamAcceptTests
             await control.SaveChangesAsync(); await db.SaveChangesAsync();
         }
 
-        var resp = await client.PostAsync(
+        // No operator session: 401 before the endpoint runs.
+        using var anonymous = f.AnonymousClient();
+        var resp = await anonymous.PostAsync(
             $"/api/workstreams/{WsId}/accept", new StringContent(string.Empty));
         Assert.Equal(HttpStatusCode.Unauthorized, resp.StatusCode);
+
+        // A signed-in operator without the product-owner role lacks workstream.accept.
+        using var nonOwner = await f.NonOwnerClientAsync("p70-human", role: "human");
+        var denied = await nonOwner.PostAsync(
+            $"/api/workstreams/{WsId}/accept", new StringContent(string.Empty));
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+
+        using (var verify = f.Services.CreateScope())
+        {
+            var db = verify.ServiceProvider.GetRequiredService<ProductDbContext>();
+            var verdicts = await db.Deliverables.AsNoTracking()
+                .Where(d => d.WorkItemId == WsId).Select(d => d.Verdict).ToListAsync();
+            Assert.Equal(new[] { "iterate" }, verdicts);
+        }
+
+        // The product owner accepts the same workstream, so both refusals came
+        // from the caller, not the target.
+        using var owner = f.CreateClient();
+        var ok = await owner.PostAsync(
+            $"/api/workstreams/{WsId}/accept", new StringContent(string.Empty));
+        Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
     }
 
     // ── Helpers ────────────────────────────────────────────────────────────
 
+    // The workstream and its parent spawn live in the default product's repo,
+    // so the signed-in product owner is authorized for them.
     private static void SeedWorkstream(ControlDbContext control, ProductDbContext db, string status)
     {
+        db.StorySpawns.Add(new StorySpawnRow
+        {
+            Id = "spawn-p70",
+            StoryId = "story-p70",
+            StoryTitle = "Phase 70 story",
+            RepoId = ForgeSeed.DefaultRepoId,
+            Phase = StorySpawnPhases.Implement,
+        });
         db.Workstreams.Add(new WorkstreamRow
         {
             Id = WsId,
+            RepoId = ForgeSeed.DefaultRepoId,
             Name = "Phase 70 test",
             Status = status,
             Summary = "Test workstream for ACCEPT endpoint.",

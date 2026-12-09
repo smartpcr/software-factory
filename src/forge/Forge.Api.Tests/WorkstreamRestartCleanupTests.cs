@@ -251,14 +251,14 @@ public class WorkstreamRestartCleanupTests
     {
         using var scope = f.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
-        var repoId = cloneRoot is null ? null : "repo-restart-cleanup";
+        var repoId = cloneRoot is null ? ForgeSeed.DefaultRepoId : "repo-restart-cleanup";
         if (cloneRoot is not null)
         {
             Directory.CreateDirectory(cloneRoot);
             db.Repos.Add(new RepoRow
             {
-                Id = repoId!,
-                ProductId = "prod-x",
+                Id = repoId,
+                ProductId = ForgeSeed.DefaultProductId,
                 Kind = "github",
                 RemoteUrl = "https://example.invalid/restart-cleanup.git",
                 DisplayName = "restart-cleanup",
@@ -288,6 +288,7 @@ public class WorkstreamRestartCleanupTests
             });
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = repoId,
                 Id = wsId,
                 Provider = "local",
                 Track = "dev",

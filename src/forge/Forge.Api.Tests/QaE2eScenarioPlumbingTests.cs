@@ -144,6 +144,9 @@ public class QaE2eScenarioPlumbingTests
                 CreatedAt = System.DateTimeOffset.UtcNow,
             });
 
+            // The spawn's repo belongs to the default product the signed-in
+            // operator owns; it has no clone root, so git cleanup stays skipped.
+            db.Repos.Add(OperatorTestIdentity.OwnedRepo("repo-x"));
             db.StorySpawns.Add(new StorySpawnRow
             {
                 Id = spawnId,

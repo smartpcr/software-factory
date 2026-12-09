@@ -70,21 +70,76 @@ public sealed class LocalBrowserIdentity : ILocalBrowserIdentity
                 var count = Marshal.ReadInt32(table);
                 var stride = v6 ? 56 : 24;
                 if (count < 0 || count > (allocated - 4) / stride) return null;
+                var rows = new List<TcpRow>(count);
                 for (var i = 0; i < count; i++)
                 {
                     var row = IntPtr.Add(table, 4 + i * stride);
-                    if (Marshal.ReadInt32(row, v6 ? 48 : 0) != 5 // ESTABLISHED
-                        || Port(row, v6 ? 20 : 8) != context.Connection.RemotePort
-                        || Port(row, v6 ? 44 : 16) != context.Connection.LocalPort
-                        || !Address(row, v6 ? 0 : 4, v6).Equals(client)
-                        || !Address(row, v6 ? 24 : 12, v6).Equals(server)) continue;
-                    return Marshal.ReadInt32(row, v6 ? 52 : 20);
+                    rows.Add(new TcpRow(
+                        State: Marshal.ReadInt32(row, v6 ? 48 : 0),
+                        LocalAddress: Address(row, v6 ? 0 : 4, v6),
+                        LocalPort: Port(row, v6 ? 20 : 8),
+                        RemoteAddress: Address(row, v6 ? 24 : 12, v6),
+                        RemotePort: Port(row, v6 ? 44 : 16),
+                        ProcessId: Marshal.ReadInt32(row, v6 ? 52 : 20)));
                 }
-                return null;
+
+                return SelectPeerProcess(
+                    rows, client, context.Connection.RemotePort, server, context.Connection.LocalPort, Environment.ProcessId);
             }
             finally { Marshal.FreeHGlobal(table); }
         }
         return null;
+    }
+
+    /// <summary>One row of the owner-PID TCP table (TCP_TABLE_OWNER_PID_ALL).</summary>
+    internal readonly record struct TcpRow(
+        int State, IPAddress LocalAddress, int LocalPort, IPAddress RemoteAddress, int RemotePort, int ProcessId);
+
+    private const int Established = 5;
+    private const int TimeWait = 11;
+    private const int DeleteTcb = 12;
+
+    /// <summary>
+    /// The process that owns the client end of this request's loopback connection, or
+    /// null. Liveness is proven by the SERVER-side row: it must be ESTABLISHED and owned
+    /// by this process. Windows reports the client-side row of an open loopback
+    /// connection in another state (0, CLOSED, LISTEN, FIN_WAIT1) for 1-3% of checks,
+    /// so requiring ESTABLISHED there made local sign-in fail at random. The client row
+    /// must then be the only row for these endpoints that has an owning process and is
+    /// not TIME_WAIT or DELETE_TCB. No match, or more than one, fails closed. The caller
+    /// still checks the owner's user and rechecks the process id.
+    /// </summary>
+    internal static int? SelectPeerProcess(
+        IReadOnlyList<TcpRow> rows, IPAddress client, int clientPort, IPAddress server, int serverPort, int currentProcessId)
+    {
+        var serverRows = rows.Count(r => r.State == Established
+            && r.ProcessId == currentProcessId
+            && r.LocalPort == serverPort && r.LocalAddress.Equals(server)
+            && r.RemotePort == clientPort && r.RemoteAddress.Equals(client));
+        if (serverRows != 1)
+        {
+            return null;
+        }
+
+        int? peer = null;
+        foreach (var r in rows)
+        {
+            if (r.LocalPort != clientPort || !r.LocalAddress.Equals(client)
+                || r.RemotePort != serverPort || !r.RemoteAddress.Equals(server)
+                || r.ProcessId <= 0 || r.State is TimeWait or DeleteTcb)
+            {
+                continue;
+            }
+
+            if (peer is not null)
+            {
+                return null;
+            }
+
+            peer = r.ProcessId;
+        }
+
+        return peer;
     }
 
     private static IPAddress? Normalize(IPAddress? ip) => ip?.IsIPv4MappedToIPv6 == true ? ip.MapToIPv4() : ip;

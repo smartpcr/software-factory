@@ -87,7 +87,7 @@ public sealed class ChatSlackRuntimeTests
         await f.StartAsync();
         f.Telegram.Updates.Enqueue(ChatTelegramRuntimeTestFactory.Callback(100, telegramToken, telegram.MessageId!));
         await f.ReceiveAsync(SlackProviderFixture.Button("choice", slack.MessageId!, f.Button(), thread: address.ConversationId));
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         while ((await f.InboxAsync()).Count < 2) await Task.Delay(10, timeout.Token);
         await Task.WhenAll(f.DispatchAsync(), f.DispatchAsync());
         Assert.Contains(Assert.Single(await f.QuestionsAsync()).Answer, new[] { "First", "Second" });

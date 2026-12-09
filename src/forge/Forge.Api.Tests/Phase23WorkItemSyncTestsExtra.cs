@@ -824,12 +824,12 @@ public class Phase23EndpointExtraTests
         var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
         var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
         var product = await control.Products.FirstAsync();
-        db.Repos.Add(new RepoRow
+        db.Repos.Add(OperatorTestIdentity.Registered(control, product.Slug, new RepoRow
         {
             Id = "ar-empty", ProductId = product.Id, Kind = "ado",
             DisplayName = "X", RemoteUrl = "x", DefaultBranch = "main", CloneRoot = "/tmp",
             AreaPathsJson = """["A\\B"]""",
-        });
+        }));
         await control.SaveChangesAsync(); await db.SaveChangesAsync();
 
         var resp = await c.PatchAsJsonAsync("/api/repos/ar-empty",
@@ -853,12 +853,12 @@ public class Phase23EndpointExtraTests
         var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
         var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
         var product = await control.Products.FirstAsync();
-        db.Repos.Add(new RepoRow
+        db.Repos.Add(OperatorTestIdentity.Registered(control, product.Slug, new RepoRow
         {
             Id = "kind-full", ProductId = product.Id, Kind = "ado",
             DisplayName = "X", RemoteUrl = "x", DefaultBranch = "main", CloneRoot = "/tmp",
             LastSyncAt = DateTimeOffset.UtcNow.AddDays(-3).ToString("o"),
-        });
+        }));
         await control.SaveChangesAsync(); await db.SaveChangesAsync();
 
         var resp = await c.PostAsJsonAsync(
@@ -931,33 +931,39 @@ public class Phase23EndpointExtraTests
     public async Task POST_SyncWorkItems_IgnoreThrottle_Requires_PO()
     {
         using var f = new ForgeWebApplicationFactory();
-        using var c = f.CreateClient();
-        c.DefaultRequestHeaders.Add("X-Forge-User", "po@forge.local");
 
-        using var scope = f.Services.CreateScope();
-        var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
-        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
-        var product = await control.Products.FirstAsync();
-        db.Repos.Add(new RepoRow
+        // The repo belongs to the default product in both the product DB and the
+        // control-DB registry, so /api/repos/rl-po resolves to a product the
+        // signed-in callers can read; a 403 below is then about the caller's role.
+        using (var scope = f.Services.CreateScope())
         {
-            Id = "rl-po", ProductId = product.Id, Kind = "ado",
-            DisplayName = "X", RemoteUrl = "x", DefaultBranch = "main", CloneRoot = "/tmp",
-        });
-        // Insert a non-PO user to demote subsequent callers below PO.
-        control.Users.Add(new UserRow
-        {
-            Id = "u-non-po", DisplayName = "Non PO", Email = "non-po@forge.local", Role = "human",
-        });
-        await control.SaveChangesAsync(); await db.SaveChangesAsync();
+            var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
+            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            db.Repos.Add(OperatorTestIdentity.Registered(control, ForgeSeed.DefaultProductId, new RepoRow
+            {
+                Id = "rl-po", ProductId = ForgeSeed.DefaultProductId, Kind = "ado",
+                DisplayName = "X", RemoteUrl = "x", DefaultBranch = "main", CloneRoot = "/tmp",
+            }));
+            await control.SaveChangesAsync(); await db.SaveChangesAsync();
+        }
 
-        // Non-PO with ignoreThrottle: true → 403.
-        c.DefaultRequestHeaders.Remove("X-Forge-User");
-        c.DefaultRequestHeaders.Add("X-Forge-User", "non-po@forge.local");
-        var resp = await c.PostAsJsonAsync(
+        // A signed-in operator whose role on the product is 'human', with ignoreThrottle: true → 403.
+        using var nonOwner = await f.NonOwnerClientAsync("u-non-po", role: "human");
+        var resp = await nonOwner.PostAsJsonAsync(
             "/api/repos/rl-po/sync-work-items",
             new { ignoreThrottle = true },
             JsonOpts);
         Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+
+        // The product owner passes the same request through both gates to the
+        // sync itself, so the 403 came from the role check, not the target.
+        using var owner = f.CreateClient();
+        var ok = await owner.PostAsJsonAsync(
+            "/api/repos/rl-po/sync-work-items",
+            new { ignoreThrottle = true },
+            JsonOpts);
+        Assert.NotEqual(HttpStatusCode.Forbidden, ok.StatusCode);
+        Assert.NotEqual(HttpStatusCode.NotFound, ok.StatusCode);
     }
 
     [Fact]
@@ -971,11 +977,11 @@ public class Phase23EndpointExtraTests
         var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
         var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
         var product = await control.Products.FirstAsync();
-        db.Repos.Add(new RepoRow
+        db.Repos.Add(OperatorTestIdentity.Registered(control, product.Slug, new RepoRow
         {
             Id = "limit-repo", ProductId = product.Id, Kind = "ado",
             DisplayName = "X", RemoteUrl = "x", DefaultBranch = "main", CloneRoot = "/tmp",
-        });
+        }));
         for (var i = 0; i < 10; i++)
         {
             db.WorkItemSyncRuns.Add(new WorkItemSyncRunRow
@@ -1005,11 +1011,11 @@ public class Phase23EndpointExtraTests
         var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
         var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
         var product = await control.Products.FirstAsync();
-        db.Repos.Add(new RepoRow
+        db.Repos.Add(OperatorTestIdentity.Registered(control, product.Slug, new RepoRow
         {
             Id = "clamp-repo", ProductId = product.Id, Kind = "ado",
             DisplayName = "X", RemoteUrl = "x", DefaultBranch = "main", CloneRoot = "/tmp",
-        });
+        }));
         // Seed 75 rows so the unclamped query would return more than 50 if
         // the cap regressed.
         for (var i = 0; i < 75; i++)

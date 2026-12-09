@@ -222,6 +222,7 @@ public class WorkstreamRestartAgentMemoryWipeTests
         const string wiId = "wi-mem-sloppy-reassign";
         var wi = new WorkItemRow
         {
+            RepoId = ForgeSeed.DefaultRepoId,
             Id = wiId, Type = "step", State = "active", Title = "T",
             CreatedAt = System.DateTimeOffset.UtcNow,
             UpdatedAt = System.DateTimeOffset.UtcNow,
@@ -315,6 +316,8 @@ public class WorkstreamRestartAgentMemoryWipeTests
             Description = "memory wipe regression",
             CreatedAt = System.DateTimeOffset.UtcNow,
         });
+        // The spawn's repo belongs to the default product the signed-in operator owns.
+        db.Repos.Add(OperatorTestIdentity.OwnedRepo("repo-x"));
         db.StorySpawns.Add(new StorySpawnRow
         {
             Id = spawnId,
@@ -348,6 +351,7 @@ public class WorkstreamRestartAgentMemoryWipeTests
             });
             db.WorkItems.Add(new WorkItemRow
             {
+                RepoId = ForgeSeed.DefaultRepoId,
                 Id = wsId,
                 Provider = "local",
                 Track = "dev",

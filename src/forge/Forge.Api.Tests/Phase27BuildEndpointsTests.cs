@@ -99,12 +99,16 @@ public class Phase27BuildEndpointsTests
             buildId = db.Builds.OrderByDescending(b => b.Id).First().Id;
         }
 
-        var anon = f.CreateClient();
-        // No X-Forge-User header — IsLeadOrPo returns false.
+        // No operator session: the request is refused before the endpoint runs.
+        using var anon = f.AnonymousClient();
         var resp = await anon.PostAsJsonAsync($"/api/builds/{buildId}/annotate", new { category = "infra" });
-        // Expect a non-2xx; auth middleware may also short-circuit before
-        // reaching the endpoint, so accept the broader refusal range.
-        ((int)resp.StatusCode >= 400).Should().BeTrue();
+        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+
+        // The same annotation from a signed-in operator succeeds, so the 401
+        // came from the missing session, not from the build or the body.
+        using var signedIn = f.CreateClient();
+        var ok = await signedIn.PostAsJsonAsync($"/api/builds/{buildId}/annotate", new { category = "infra" });
+        ok.StatusCode.Should().Be(HttpStatusCode.OK);
     }
 
     [Fact]

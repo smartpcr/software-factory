@@ -255,9 +255,13 @@ public sealed class RepoMoveToProductService
         return new Result(false, false, products.Count, totalMoved, Array.Empty<string>());
     }
 
-    // Full current RepoRow schema (incl Phase 59 TestImpactedOnly). Index
-    // names match DbModelProduct so EnsureCreated on a fresh {slug}.db and this
-    // raw DDL don't double-create.
+    // Full current RepoRow schema (incl Phase 59 TestImpactedOnly, Phase 83/84/94
+    // per-repo overrides). Every column a migration adds to `repos` must be
+    // added here too: the copy above carries only the intersected columns, so a
+    // missing one drops that column's data and leaves EF reading a column the
+    // product table lacks (Phase80MultiRepoTests guards this). Index names
+    // match DbModelProduct so EnsureCreated on a fresh {slug}.db and this raw
+    // DDL don't double-create.
     private const string ReposCreateTableSql = @"
 CREATE TABLE IF NOT EXISTS ""repos"" (
     ""Id"" TEXT NOT NULL CONSTRAINT ""PK_repos"" PRIMARY KEY,
@@ -299,7 +303,8 @@ CREATE TABLE IF NOT EXISTS ""repos"" (
     ""BuildSyncIntervalSeconds"" INTEGER NULL,
     ""LastUpstreamChangedDate"" TEXT NULL,
     ""PlanDocBaseDir"" TEXT NULL,
-    ""RunTestsElevated"" INTEGER NULL
+    ""RunTestsElevated"" INTEGER NULL,
+    ""E2eUseBddPattern"" INTEGER NULL
 );";
 
     private const string ReposIndexSql = @"
