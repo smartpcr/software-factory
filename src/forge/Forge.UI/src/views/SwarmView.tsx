@@ -1,11 +1,14 @@
 import { operatorFetch } from '@/api/operatorSession';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { useWorkItemsStore } from '@/workitems/useWorkItemsStore';
 import { forgeApi } from '@/api/forgeApi';
 import { avatarFor, agentTooltip } from '@/agentAvatar';
-import type { AgentDetail, Crew, OverviewAgent, OverviewActivity, Role } from '@/types';
+import type { AgentDetail, OverviewAgent, OverviewActivity, Role } from '@/types';
 import { useStateStore } from '@/state/useStateStore';
+import {
+  fetchSwarmActivity, fmtDuration, fmtTokens, fmtUsd, sinceText, SWARM_WINDOW_LABEL,
+  type SwarmActiveWork, type SwarmActivitySnapshot, type SwarmAgentStats, type SwarmWindow,
+} from './swarmActivity';
+import { ActiveWorkLane, AgentLeaderboard, RubricBadge } from './SwarmActivityPanels';
 
 // Map AgentDetail (from /api/agents) → OverviewAgent for the card grid.
 function agentToOverview(a: AgentDetail): OverviewAgent & { workItemCount: number } {
@@ -49,15 +52,13 @@ const STATUS_CHIPS: Array<{ key: StatusFilter; label: string; pulse?: boolean }>
 
 export function SwarmView() {
   const apiState = useStateStore((s) => s.state);
-  const workItems = useWorkItemsStore((s) => s.items);
-  const navigate = useNavigate();
 
   const [status, setStatus] = useState<StatusFilter>('all');
   const [roleFilter, setRoleFilter] = useState<RoleFilter>('all');
   const [roleDropdownOpen, setRoleDropdownOpen] = useState(false);
   const [collapsedRoles, setCollapsedRoles] = useState<Set<string>>(() => new Set());
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
-  const [dateRange, setDateRange] = useState<'day' | 'week' | 'month' | 'all'>('all');
+  const [dateRange, setDateRange] = useState<SwarmWindow>('week');
   const [dateDropdownOpen, setDateDropdownOpen] = useState(false);
   const [productFilter, setProductFilter] = useState<string[]>([]);
   const [repoFilter, setRepoFilter] = useState<string[]>([]);
@@ -85,9 +86,19 @@ export function SwarmView() {
     return () => { cancelled = true; clearInterval(id); };
   }, []);
 
+  // GET /api/swarm/activity — live work + per-agent period stats and rubric.
+  // Re-fetched when the period or the product/repo filters change, and every 15 s.
+  const [activity, setActivity] = useState<SwarmActivitySnapshot | null>(null);
+  const [activityError, setActivityError] = useState<string | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+
   const agents = useMemo<AgentWithCount[]>(
-    () => agentDetails.map(agentToOverview),
-    [agentDetails],
+    () => agentDetails.map((a) => {
+      const o = agentToOverview(a);
+      const holding = activity?.agents.find((s) => s.agentId === a.id)?.currentWorkItemIds.length ?? 0;
+      return holding > 0 ? { ...o, status: 'working' as const } : o;
+    }),
+    [agentDetails, activity],
   );
 
   // Fetch products and repos for multi-select filters
@@ -107,6 +118,35 @@ export function SwarmView() {
     });
     return () => { cancelled = true; };
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = () => fetchSwarmActivity(dateRange, productFilter, repoFilter)
+      .then((snap) => { if (!cancelled) { setActivity(snap); setActivityError(null); setNow(Date.now()); } })
+      .catch((e: unknown) => { if (!cancelled) setActivityError(e instanceof Error ? e.message : String(e)); });
+    void load();
+    const id = setInterval(() => { void load(); }, 15_000);
+    return () => { cancelled = true; clearInterval(id); };
+  }, [dateRange, productFilter, repoFilter]);
+
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(id);
+  }, []);
+
+  const statsById = useMemo(
+    () => new Map((activity?.agents ?? []).map((s) => [s.agentId, s])),
+    [activity],
+  );
+  const workById = useMemo(
+    () => new Map((activity?.active ?? []).map((w) => [w.workItemId, w])),
+    [activity],
+  );
+  const scoped = productFilter.length > 0 || repoFilter.length > 0;
+  const periodTotals = useMemo(() => (activity?.agents ?? []).reduce(
+    (t, a) => ({ seconds: t.seconds + a.activeSeconds, tokens: t.tokens + a.inputTokens + a.outputTokens, cost: t.cost + a.costUsd }),
+    { seconds: 0, tokens: 0, cost: 0 },
+  ), [activity]);
 
   // Filter agents by crew → product/repo (crewId maps to a crew which belongs to a product)
   const hasFilter = status !== 'all' || roleFilter !== 'all' || productFilter.length > 0 || repoFilter.length > 0;
@@ -135,39 +175,6 @@ export function SwarmView() {
       .slice(0, 8);
   }, [agentDetails]);
 
-  // Phase 16.11 — pull crews so we can render the pair lane. Server-driven
-  // because pair state lives on the crew row, not in sample data.
-  const [crews, setCrews] = useState<Crew[]>([]);
-  useEffect(() => {
-    let cancelled = false;
-    void forgeApi.listCrews()
-      .then((rows) => { if (!cancelled) setCrews(rows); })
-      .catch(() => { /* offline / unconfigured — pair lane stays empty */ });
-    return () => { cancelled = true; };
-  }, []);
-
-  const pairs = useMemo(() => {
-    // Pair-crew rows come back symmetric; collapse to one row per pair.
-    const byId = new Map(crews.map((c) => [c.id, c]));
-    const seen = new Set<string>();
-    const out: Array<{ generator: Crew; evaluator: Crew; activeWorkItemId: string | null }> = [];
-    for (const c of crews) {
-      if (c.pairRole !== 'generator' || !c.pairedWithCrewId) continue;
-      const peer = byId.get(c.pairedWithCrewId);
-      if (!peer) continue;
-      const pairKey = [c.id, peer.id].sort().join(':');
-      if (seen.has(pairKey)) continue;
-      seen.add(pairKey);
-      // Find an in-flight work item routed through this generator crew.
-      const wi = workItems.find((w) =>
-        w.autoDispatchedAt != null
-        && (w.state === 'proposed' || w.state === 'active')
-        && w.assignedTo?.id === c.lead);
-      out.push({ generator: c, evaluator: peer, activeWorkItemId: wi?.id ?? null });
-    }
-    return out;
-  }, [crews, workItems]);
-
   const counts = useMemo(() => {
     const acc = { all: agents.length, working: 0, queued: 0, idle: 0 };
     for (const a of agents) acc[a.status]++;
@@ -178,9 +185,14 @@ export function SwarmView() {
     return agents.filter((a: AgentWithCount) => {
       if (status !== 'all' && a.status !== status) return false;
       if (roleFilter !== 'all' && a.role !== roleFilter) return false;
+      // With a product/repo filter, show only agents that worked there in the period.
+      if (scoped) {
+        const s = statsById.get(a.id);
+        if (!s || (s.runs === 0 && s.invocations === 0 && s.iterations === 0)) return false;
+      }
       return true;
     });
-  }, [agents, status, roleFilter]);
+  }, [agents, status, roleFilter, scoped, statsById]);
 
   const grouped = useMemo(() => {
     const map = new Map<Role, AgentWithCount[]>();
@@ -194,7 +206,8 @@ export function SwarmView() {
       .filter((g) => g.agents.length > 0);
   }, [visible]);
 
-  const totalSpend = 0; // Real cost comes from agent_usage API — placeholder until wired
+  const totalSpend = activity?.spend24hUsd ?? 0;
+  const periodLabel = SWARM_WINDOW_LABEL[dateRange];
 
   return (
     <section className="view active" id="view-swarm">
@@ -268,7 +281,7 @@ export function SwarmView() {
         <div style={{ position: 'relative' }}>
           <button className="filter-select" onClick={() => setDateDropdownOpen((v) => !v)}>
             <span className="label">Period</span>
-            <span>{{ day: 'Past day', week: 'Past week', month: 'Past month', all: 'All time' }[dateRange]}</span>
+            <span>{periodLabel}</span>
             <Chevron />
           </button>
           {dateDropdownOpen && (
@@ -278,12 +291,12 @@ export function SwarmView() {
               borderRadius: 'var(--radius-sm)', boxShadow: 'var(--shadow-lg)',
               minWidth: 140, padding: '4px 0', marginTop: 4,
             }}>
-              {(['all', 'day', 'week', 'month'] as const).map((r) => (
+              {(['day', 'week', 'month', 'year', 'all'] as const).map((r) => (
                 <button
                   key={r}
                   style={{ display: 'block', width: '100%', textAlign: 'left', padding: '6px 12px', fontSize: 12, color: dateRange === r ? 'var(--accent)' : 'var(--text-primary)', background: 'none', border: 'none', cursor: 'pointer' }}
                   onClick={() => { setDateRange(r); setDateDropdownOpen(false); }}
-                >{{ day: 'Past day', week: 'Past week', month: 'Past month', all: 'All time' }[r]}</button>
+                >{SWARM_WINDOW_LABEL[r]}</button>
               ))}
             </div>
           )}
@@ -340,59 +353,35 @@ export function SwarmView() {
         <div className="stat-cell">
           <div className="stat-cell-label">Working now</div>
           <div className="stat-cell-val">{counts.working}<span className="unit">/ {agents.length}</span></div>
-          <div className="stat-cell-trend"><span className="up">+2</span> vs last hour</div>
+          <div className="stat-cell-trend">{activity ? `${activity.active.length} item(s) in progress` : 'loading…'}</div>
         </div>
         <div className="stat-cell">
-          <div className="stat-cell-label">Queued (waiting on input)</div>
-          <div className="stat-cell-val">{counts.queued}</div>
-          <div className="stat-cell-trend">avg wait 14m</div>
+          <div className="stat-cell-label">Time on task · {periodLabel.toLowerCase()}</div>
+          <div className="stat-cell-val">{fmtDuration(periodTotals.seconds)}</div>
+          <div className="stat-cell-trend">{(activity?.agents ?? []).filter((a) => a.runs > 0).length} agent(s) took work</div>
         </div>
         <div className="stat-cell">
-          <div className="stat-cell-label">Idle (capacity available)</div>
-          <div className="stat-cell-val">{counts.idle}</div>
-          <div className="stat-cell-trend">free capacity for {Math.max(0, counts.idle * 2)} cards</div>
+          <div className="stat-cell-label">Tokens · {periodLabel.toLowerCase()}</div>
+          <div className="stat-cell-val">{fmtTokens(periodTotals.tokens)}</div>
+          <div className="stat-cell-trend">{fmtUsd(periodTotals.cost)} spent</div>
         </div>
         <div className="stat-cell">
           <div className="stat-cell-label">Spend last 24h</div>
-          <div className="stat-cell-val">${totalSpend.toFixed(2)}<span className="unit">/ $7.50 cap</span></div>
-          <div className="stat-cell-trend">{Math.round((totalSpend / 7.5) * 100)}% of budget</div>
+          <div className="stat-cell-val">{fmtUsd(totalSpend)}</div>
+          <div className="stat-cell-trend">{scoped ? 'in the selected products / repos' : 'across your products'}</div>
         </div>
       </div>
+      {activityError && (
+        <div className="empty-state" style={{ margin: '0 28px 16px' }}>
+          <div className="title">Swarm activity unavailable</div>
+          <div className="sub">{activityError}</div>
+        </div>
+      )}
 
       <div className="swarm-wrap">
         <div className="swarm-main">
-          {pairs.length > 0 && (
-            <div className="swarm-role-section" key="__pair-lane">
-              <div className="swarm-role-head">
-                <span className="name">Pair crews</span>
-                <span className="meta">· generator + evaluator working a single work item</span>
-                <span className="swarm-role-pill arch">{pairs.length}</span>
-              </div>
-              <div className="swarm-grid">
-                {pairs.map((p) => (
-                  <button
-                    key={`${p.generator.id}-${p.evaluator.id}`}
-                    type="button"
-                    className="swarm-card"
-                    onClick={() => p.activeWorkItemId && navigate(`/work-items/${p.activeWorkItemId}/live`)}
-                    disabled={!p.activeWorkItemId}
-                    style={{ textAlign: 'left', cursor: p.activeWorkItemId ? 'pointer' : 'default' }}
-                    title={p.activeWorkItemId ? `Watch ${p.activeWorkItemId} live` : 'No active work item'}
-                  >
-                    <div style={{ fontSize: 12, fontWeight: 600 }}>{p.generator.name}</div>
-                    <div style={{ fontSize: 11, color: 'var(--text-tertiary)', margin: '4px 0' }}>
-                      ↔ {p.evaluator.name}
-                    </div>
-                    <div style={{ fontSize: 10, color: 'var(--text-secondary)' }}>
-                      {p.activeWorkItemId
-                        ? <>working <strong>{p.activeWorkItemId}</strong></>
-                        : 'idle'}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
+          {activity && <ActiveWorkLane active={activity.active} now={now} />}
+          {activity && <AgentLeaderboard agents={activity.agents} periodLabel={periodLabel} />}
           {grouped.map(({ role, agents: rs }) => {
             const collapsed = collapsedRoles.has(role);
             const working = rs.filter((a) => a.status === 'working').length;
@@ -435,7 +424,11 @@ export function SwarmView() {
               </button>
               {!collapsed && viewMode === 'grid' && (
                 <div className="swarm-grid">
-                  {rs.map((a) => <SwarmCard key={a.id} agent={a} />)}
+                  {rs.map((a) => {
+                    const s = statsById.get(a.id);
+                    const current = s?.currentWorkItemIds.map((id) => workById.get(id)).filter((w): w is SwarmActiveWork => !!w) ?? [];
+                    return <SwarmCard key={a.id} agent={a} stats={s} current={current} now={now} periodLabel={periodLabel} />;
+                  })}
                 </div>
               )}
               {!collapsed && viewMode === 'list' && (
@@ -514,8 +507,15 @@ export function SwarmView() {
   );
 }
 
-function SwarmCard({ agent }: { agent: AgentWithCount }) {
-  const taskEmpty = !agent.task || agent.task === '—';
+function SwarmCard({ agent, stats, current, now, periodLabel }: {
+  agent: AgentWithCount;
+  stats?: SwarmAgentStats;
+  current: SwarmActiveWork[];
+  now: number;
+  periodLabel: string;
+}) {
+  const work = current[0];
+  const taskEmpty = !work;
   const portrait = agent.avatar ?? avatarFor(agent.id, agent.name);
   const tip = agentTooltip(agent.id, agent.name, agent.role);
   return (
@@ -537,8 +537,14 @@ function SwarmCard({ agent }: { agent: AgentWithCount }) {
       </div>
 
       <div className="swarm-card-task" data-empty={taskEmpty || undefined}>
-        <span className="label">{agent.status === 'working' ? 'now' : agent.status === 'queued' ? 'waiting on' : 'idle'}</span>
-        {taskEmpty ? 'No task assigned' : agent.task}
+        <span className="label">{work ? `now · ${sinceText(work.since, now)}` : agent.status === 'queued' ? 'waiting on' : 'idle'}</span>
+        {taskEmpty ? 'No task assigned' : work.context.title}
+        {work && (
+          <span className="swarm-card-where">
+            {[work.context.storyTitle, work.context.repoId, work.context.productName].filter(Boolean).join(' · ')}
+            {current.length > 1 ? ` · +${current.length - 1} more` : ''}
+          </span>
+        )}
       </div>
 
       {agent.capabilities && agent.capabilities.length > 0 && (
@@ -550,7 +556,17 @@ function SwarmCard({ agent }: { agent: AgentWithCount }) {
       )}
 
       <div className="swarm-card-foot">
-        <span><span className="num">{agent.workItemCount}</span> work items</span>
+        {stats && (stats.runs > 0 || stats.invocations > 0) ? (
+          <span className="swarm-card-period" title={`${periodLabel}: ${stats.runs} run(s), ${stats.invocations} model call(s)`}>
+            <span>{stats.runs} runs</span>
+            <span>{fmtDuration(stats.activeSeconds)}</span>
+            <span>{fmtTokens(stats.inputTokens + stats.outputTokens)} tok</span>
+            <span>{fmtUsd(stats.costUsd)}</span>
+            <RubricBadge rubric={stats.rubric} />
+          </span>
+        ) : (
+          <span><span className="num">{agent.workItemCount}</span> work items · no runs {periodLabel.toLowerCase()}</span>
+        )}
       </div>
     </div>
   );

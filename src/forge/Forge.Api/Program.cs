@@ -1252,6 +1252,8 @@ app.MapBuildsEndpoints();
 // Phase 11 — /cost dashboard rollup.
 app.MapCostEndpoints();
 app.MapPerformanceEndpoints();
+// Swarm page — who is working on what now, and per-agent activity + rubric for a window.
+app.MapSwarmEndpoints();
 
 app.MapHub<ForgeHub>("/hubs/forge");
 
