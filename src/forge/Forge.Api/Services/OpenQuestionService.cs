@@ -227,6 +227,33 @@ public sealed class OpenQuestionService : IOpenQuestionService
             var spawn = await this.db.StorySpawns.FirstOrDefaultAsync(s => s.Id == spawnId, ct);
             if (spawn is null) return false;
 
+            // Answers to an implementation plan that already passed during implementation:
+            // a plain resume replays the pass and leaves the answers out of the plan
+            // (harness:DSH-M5, 2026-12-08). Reopen it as a plan gap instead; the orchestrator
+            // revises it with the answers, merges it, and resumes and notifies the stages.
+            if (string.Equals(docKey, "implementation-plan", StringComparison.OrdinalIgnoreCase)
+                && await PlanGaps.ReopenForLateAnswersAsync(this.db, spawnId, ct))
+            {
+                var revisedStoryId = spawn.StoryId;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        using var scope = this.scopeFactory.CreateScope();
+                        var orchestrator = scope.ServiceProvider.GetRequiredService<StorySpawnOrchestrator>();
+                        await orchestrator.DriveAsync(revisedStoryId, CancellationToken.None);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        // Best-effort: the scheduler tick drives the revision.
+                    }
+                });
+
+                await this.hub.Clients.All.SendAsync("story-spawn.changed",
+                    new { kind = "plan-reopened", storyId = revisedStoryId, key = docKey, workItemId }, ct);
+                return true;
+            }
+
             if (!string.IsNullOrEmpty(spawn.LastError)
                 && spawn.LastError.StartsWith(StorySpawnOrchestrator.AwaitingAnswersErrorPrefix, StringComparison.Ordinal))
             {

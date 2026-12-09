@@ -211,6 +211,31 @@ public sealed class PlanReconciler
                 {
                     // Phase 46 — even on a no-op content-hash match, refresh
                     // DepsJson + PhaseAnchor when null so the columns
+        // Paused rows stay out of the diff below (never cancelled, dropped or split),
+        // but they resume on the plan in force: a stage waiting for a plan revision is
+        // resumed as soon as it merges, so refresh its dependencies and brief here, or
+        // it was dispatched on its old dependencies (harness:IMPLEMENT-E2E-USING
+        // Stage 1.7, 2026-12-08).
+        foreach (var paused in existing.Where(w => w.Status == "paused"
+            && !string.IsNullOrEmpty(w.PlanAnchor)
+            && planByAnchor.ContainsKey(w.PlanAnchor!)))
+        {
+            var pausedStage = planByAnchor[paused.PlanAnchor!];
+            SyncDepsAndAnchor(paused, pausedStage, resolvedDeps);
+            if (!string.Equals(paused.PlanContentHash, pausedStage.ContentHash, StringComparison.Ordinal))
+            {
+                paused.Name = pausedStage.Name;
+                paused.Summary = StageSummary(pausedStage);
+                paused.PlanContentHash = pausedStage.ContentHash;
+                UpdateMatchingWorkItem(control, db, paused.Id, wi =>
+                {
+                    wi.Title = pausedStage.Name;
+                    wi.DescriptionMd = StageDescription(pausedStage);
+                    wi.UpdatedAt = DateTimeOffset.UtcNow;
+                });
+            }
+        }
+
                     // backfill incrementally on legacy rows the migration
                     // didn't catch (e.g. WorkstreamRow created by the
                     // pre-Phase-46 manual API path).

@@ -2618,6 +2618,15 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     // verify → don't silently disable the guard). New-file targets survive when
     // their parent directory exists; module-relative paths that don't resolve
     // under the worktree root are dropped (→ fail-open, the safe direction).
+    // A target under directories the stage creates survives too, when the nearest
+    // directory that does exist is at least two levels deep: a new package
+    // `src/harness/internal/x/sessionshare` sits under the existing
+    // `src/harness/internal`, while `src/CodeIntelligence` hangs off `src` alone
+    // (harness:DSH-M5 stage 10.1, 2026-12-08: the new package was dropped, the
+    // scope shrank to the stage's test directory, and building the package stalled
+    // the stage as off-task).
+    internal const int MinExistingAncestorDepthForNewTarget = 2;
+
     internal static IReadOnlyList<string> FilterTargetsToExisting(string? workspace, IReadOnlyList<string>? targets)
     {
         if (targets is null || targets.Count == 0
@@ -2640,6 +2649,18 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 if (File.Exists(full) || (!string.IsNullOrEmpty(dir) && Directory.Exists(dir)))
                 {
                     kept.Add(t);
+                    continue;
+                }
+
+                // The nearest existing ancestor, counted in segments below the root.
+                var segs = norm.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
+                for (var depth = segs.Length - 1; depth >= MinExistingAncestorDepthForNewTarget; depth--)
+                {
+                    if (Directory.Exists(Path.Combine(workspace, Path.Combine(segs[..depth]))))
+                    {
+                        kept.Add(t);
+                        break;
+                    }
                 }
             }
             catch
@@ -11368,6 +11389,13 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// </summary>
     private static readonly Regex TargetPathRegex = new(
         @"`(?<bt>[A-Za-z0-9_./\\-]+\.(?:cs|csproj|sln|ts|tsx|js|jsx|json|md|yml|yaml|py|go|rs|java|kt|cpp|h|hpp|fs|fsproj|xml|ps1|sh|sql))`"
+        // A backticked directory of three or more segments (`src/harness/internal/x/sessionshare`):
+        // stages that add a package name its directory, not its files, and without it
+        // the package was missing from the targets and building it read as off-task
+        // (harness:DSH-M5 stage 10.1, 2026-12-08). The first segment has no dot
+        // (unless it leads, as in `.github`), so a member list such as
+        // `Shares.Create/List/Stop` is not taken for a directory.
+        + @"|`(?<dir>\.?[A-Za-z0-9_-]+(?:/[A-Za-z0-9_.-]+)+/[A-Za-z0-9_-]+)/?`"
         + @"|(?<bare>(?<![A-Za-z0-9_])(?:[A-Za-z0-9_.-]+[/\\])+[A-Za-z0-9_.-]+\.(?:cs|csproj|sln|ts|tsx|js|jsx|json|md|yml|yaml|py|go|rs|java|kt|cpp|h|hpp|fs|fsproj|xml|ps1|sh|sql))",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
@@ -11378,7 +11406,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// 200 chars). Order is preserved so the engineer reads the most
     /// prominent file first.
     /// </summary>
-    private static IReadOnlyList<string> ExtractTargetPaths(params string?[] sources)
+    internal static IReadOnlyList<string> ExtractTargetPaths(params string?[] sources)
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var ordered = new List<string>();
@@ -11387,7 +11415,11 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             if (string.IsNullOrEmpty(source)) continue;
             foreach (Match m in TargetPathRegex.Matches(source))
             {
-                var raw = m.Groups["bt"].Success ? m.Groups["bt"].Value : m.Groups["bare"].Value;
+                // A directory target keeps a trailing slash, which marks it as a
+                // directory for WorkstreamScopeGuard.ScopeKeysFromTargets.
+                var raw = m.Groups["bt"].Success ? m.Groups["bt"].Value
+                    : m.Groups["dir"].Success ? m.Groups["dir"].Value + "/"
+                    : m.Groups["bare"].Value;
                 var path = raw.Replace('\\', '/').Trim();
                 if (path.Length == 0 || path.Length > 200) continue;
                 if (path.StartsWith('/')) continue;
@@ -11429,19 +11461,47 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // occurrence; the stage body runs until the next anchor or end of
         // file. Best-effort -- if the anchor format differs, we just return
         // empty and the discovery agent picks up.
-        var anchor = workstream.PlanAnchor;
-        var startIdx = planMd.IndexOf(anchor, StringComparison.OrdinalIgnoreCase);
-        if (startIdx < 0) return string.Empty;
-        // Find the next anchor (any phase-N/stage-M) after our match;
-        // truncate body to that point so we don't bleed into the next stage.
-        var nextAnchorMatch = Regex.Match(
-            planMd[(startIdx + anchor.Length)..],
-            @"phase-\d+/stage-\d+",
-            RegexOptions.IgnoreCase);
-        var endIdx = nextAnchorMatch.Success
-            ? startIdx + anchor.Length + nextAnchorMatch.Index
-            : planMd.Length;
-        return planMd.Substring(startIdx, endIdx - startIdx);
+        return PlanStageSection(planMd, workstream.PlanAnchor);
+    }
+
+    /// <summary>
+    /// The markdown of the stage <paramref name="planAnchor"/> names in
+    /// <paramref name="planMd"/>: from its <c>Stage N.M:</c> heading to the next
+    /// heading of the same or a higher level. Empty when no parsed stage has that
+    /// anchor. The stage is found through <see cref="PlanParser"/>, which assigns the
+    /// anchors, not by searching the text for the anchor: a plan mentions other
+    /// stages' anchors in its Dependencies lists, and the first mention was taken as
+    /// the stage, which then ran to the end of the plan (harness:DSH-M5 Stage 5.4,
+    /// 2026-12-08: 92 targets from the later stages, none of its own, and the
+    /// off-task guard stalled it for building exactly what its brief asks).
+    /// </summary>
+    internal static string PlanStageSection(string? planMd, string? planAnchor)
+    {
+        if (string.IsNullOrEmpty(planMd) || string.IsNullOrEmpty(planAnchor)) return string.Empty;
+
+        // A workstream's anchor may carry a content-hash suffix (`…@1a2b3c4d`), and
+        // a stage's qa-e2e workstream adds `/e2e`: both read their stage's section.
+        var anchor = planAnchor.Split('@')[0];
+        if (anchor.EndsWith(QaE2eAnchorSuffix, StringComparison.Ordinal))
+        {
+            anchor = anchor[..^QaE2eAnchorSuffix.Length];
+        }
+
+        var text = planMd.Replace("\r\n", "\n");
+        var stage = PlanParser.Parse(text).AllStages()
+            .FirstOrDefault(s => string.Equals(s.Anchor, anchor, StringComparison.OrdinalIgnoreCase));
+        if (stage is null) return string.Empty;
+
+        var heading = Regex.Match(
+            text,
+            $@"^(?<hashes>#{{2,3}})\s+Stage\s+{stage.PhaseNumber}\.{stage.StageNumber}\s*[:\-—]",
+            RegexOptions.IgnoreCase | RegexOptions.Multiline);
+        if (!heading.Success) return string.Empty;
+
+        var level = heading.Groups["hashes"].Value.Length;
+        var next = new Regex($@"^#{{1,{level}}}\s+\S", RegexOptions.Multiline)
+            .Match(text, heading.Index + heading.Length);
+        return text[heading.Index..(next.Success ? next.Index : text.Length)];
     }
 
     /// <summary>

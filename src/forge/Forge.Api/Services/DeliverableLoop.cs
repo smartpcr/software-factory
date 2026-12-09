@@ -1171,7 +1171,7 @@ public sealed class DeliverableLoop : IDeliverableLoop
             }, ct);
         }
 
-        await this.TryMarkWorkItemLiveAsync(request, ct);
+        await this.TryMarkWorkItemLiveAsync(request, reopening, ct);
 
         while (iter < maxIter)
         {
@@ -3033,8 +3033,11 @@ public sealed class DeliverableLoop : IDeliverableLoop
     /// <summary>
     /// Marks inline deliverable loops (notably plan-doc runs, which bypass
     /// <see cref="CrewQueueWorker"/>) as live before the first generator turn.
+    /// A passed doc reopened for a plan gap (<paramref name="reopening"/>) leaves
+    /// <c>completed</c> too: otherwise the doc read "completed" through a whole
+    /// revision (harness:DSH-M5, 2026-12-08).
     /// </summary>
-    private async Task TryMarkWorkItemLiveAsync(DeliverableLoopRequest request, CancellationToken ct)
+    private async Task TryMarkWorkItemLiveAsync(DeliverableLoopRequest request, bool reopening, CancellationToken ct)
     {
         var wi = await this.db.WorkItems.FirstOrDefaultAsync(w => w.Id == request.WorkItemId, ct);
         if (wi is null) return;
@@ -3042,7 +3045,8 @@ public sealed class DeliverableLoop : IDeliverableLoop
         var fromStatus = string.IsNullOrWhiteSpace(wi.ExecutionStatus)
             ? ExecutionStatuses.Idle
             : wi.ExecutionStatus;
-        if (IsParkedOrTerminalExecutionStatus(fromStatus))
+        var reopenedFromCompleted = reopening && string.Equals(fromStatus, ExecutionStatuses.Completed, StringComparison.Ordinal);
+        if (IsParkedOrTerminalExecutionStatus(fromStatus) && !reopenedFromCompleted)
         {
             return;
         }

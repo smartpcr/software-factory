@@ -220,6 +220,8 @@ public sealed class PlanGapTests
                 Notes = "passed",
                 CreatedAt = DateTimeOffset.UtcNow,
             });
+            var item = await db.WorkItems.SingleAsync(w => w.Id == "plan-doc:spawn-x:implementation-plan.md");
+            item.ExecutionStatus = ExecutionStatuses.Completed;
             await db.SaveChangesAsync();
 
             var evaluated = 0;
@@ -229,13 +231,25 @@ public sealed class PlanGapTests
             Assert.True(replay.ReplayedFromHistory);
             Assert.Equal(0, evaluated);
 
+            // A reopened doc reads live while it is revised, not "completed".
+            string? statusWhileRevised = null;
             var reopened = await loop.RunAsync(
-                Request("plan-doc:spawn-x:implementation-plan.md", new Queue<string>(new[] { "settled the gap" }), new Queue<int>(new[] { 95 }), () => evaluated++, reopen: true),
+                Request(
+                    "plan-doc:spawn-x:implementation-plan.md",
+                    new Queue<string>(new[] { "settled the gap" }),
+                    new Queue<int>(new[] { 95 }),
+                    () =>
+                    {
+                        evaluated++;
+                        statusWhileRevised = db.WorkItems.AsNoTracking().Single(w => w.Id == "plan-doc:spawn-x:implementation-plan.md").ExecutionStatus;
+                    },
+                    reopen: true),
                 CancellationToken.None);
             Assert.False(reopened.ReplayedFromHistory);
             Assert.Equal("pass", reopened.FinalVerdict);
             Assert.Equal(5, reopened.Iterations);
             Assert.Equal(1, evaluated);
+            Assert.Equal(ExecutionStatuses.Live, statusWhileRevised);
         }
         finally { f.Dispose(); }
     }
@@ -355,6 +369,148 @@ public sealed class PlanGapTests
         var live = await db.OperatorPrompts.AsNoTracking().Where(p => p.DismissedAt == null).Select(p => p.Body).ToListAsync();
         Assert.Equal(new[] { "PLAN REVISED: arrived mid-turn", "use the v2 API" }, live.OrderBy(b => b, StringComparer.Ordinal));
         Assert.Equal(0, await PlanGaps.ExpireNoticesAsync(db, "ws-n", read, default));
+    }
+
+    /// <summary>
+    /// harness:DSH-M5 (2026-12-08): a plan revision passed and merged with two questions
+    /// open; the operator answered after the merge, a plain resume replayed the pass, and
+    /// the answers never reached the plan. Late answers now reopen the plan as a gap.
+    /// </summary>
+    [Fact]
+    public async Task Answers_Given_After_The_Plan_Passed_Reopen_It_With_The_Answers()
+    {
+        using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot + apply migrations */ }
+        using var scope = f.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        const string SpawnId = "spawn-WI-late";
+        var docId = PlanGaps.DocWorkItemId(SpawnId);
+        var passedAt = DateTimeOffset.UtcNow.AddMinutes(-10);
+        db.StorySpawns.Add(new StorySpawnRow
+        {
+            Id = SpawnId,
+            StoryId = "WI-late",
+            StoryTitle = "late",
+            Phase = StorySpawnPhases.Plan,
+            DecompositionApproved = true,
+            PlanDocPrsJson = """[{"key":"architecture","branch":null,"prId":"PR #1"},{"key":"implementation-plan","branch":null,"prId":"PR #3"}]""",
+            CreatedAt = passedAt,
+            UpdatedAt = passedAt,
+        });
+        db.Deliverables.Add(new DeliverableRow { WorkItemId = docId, Iter = 24, Score = 94, Verdict = "pass", CreatedAt = passedAt });
+        db.DeliverableQuestions.AddRange(
+            new DeliverableQuestionRow { WorkItemId = docId, ExternalId = "update-key-security-review", Iter = 24, Text = "Who reviews the signing files?", Kind = "choice", CreatedAt = passedAt },
+            new DeliverableQuestionRow { WorkItemId = docId, ExternalId = "src-go-m5-tag", Iter = 24, Text = "Which src/go tag?", Kind = "choice", CreatedAt = passedAt });
+        await db.SaveChangesAsync();
+
+        // Still in the plan phase: the plan doc's own loop takes the answers.
+        Assert.False(await PlanGaps.ReopenForLateAnswersAsync(db, SpawnId, default));
+
+        var spawn = await db.StorySpawns.FirstAsync(s => s.Id == SpawnId);
+        spawn.Phase = StorySpawnPhases.Implement;
+        await db.SaveChangesAsync();
+
+        // No answer yet: nothing to write in, and the questions hold a revision's merge.
+        Assert.False(await PlanGaps.ReopenForLateAnswersAsync(db, SpawnId, default));
+        Assert.Equal(2, (await PlanGaps.UnansweredQuestionsAsync(db, docId, 24, default)).Count);
+
+        foreach (var q in await db.DeliverableQuestions.ToListAsync())
+        {
+            q.Answer = q.ExternalId == "src-go-m5-tag" ? "Tag M as src/go/v0.1.5" : "The operator reviews them on the Stage 3.7 PR";
+            q.AnsweredAt = passedAt.AddMinutes(5);
+        }
+
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        Assert.Empty(await PlanGaps.UnansweredQuestionsAsync(db, docId, 24, default));
+        Assert.True(await PlanGaps.ReopenForLateAnswersAsync(db, SpawnId, default));
+
+        var gap = await db.OperatorPrompts.AsNoTracking().SingleAsync();
+        Assert.Equal(docId, gap.WorkstreamId);
+        Assert.Equal(PlanGaps.Author, gap.CreatedBy);
+        Assert.Contains("`src-go-m5-tag` (Which src/go tag?): Tag M as src/go/v0.1.5.", gap.Body);
+        Assert.Contains("`update-key-security-review`", gap.Body);
+        Assert.True(await PlanGaps.OpenSinceAsync(db, docId, passedAt, default));
+        spawn = await db.StorySpawns.AsNoTracking().FirstAsync(s => s.Id == SpawnId);
+        Assert.Null(PlanDocStateHelpers.GetEntry(spawn, "implementation-plan").PrId);
+        Assert.Equal("PR #1", PlanDocStateHelpers.GetEntry(spawn, "architecture").PrId);
+        Assert.StartsWith(PlanGaps.SpawnNotePrefix, spawn.LastError);
+
+        // Once the revision with the answers passed, the same answers reopen nothing.
+        db.Deliverables.Add(new DeliverableRow { WorkItemId = docId, Iter = 25, Score = 95, Verdict = "pass", CreatedAt = DateTimeOffset.UtcNow });
+        await db.SaveChangesAsync();
+        Assert.False(await PlanGaps.ReopenForLateAnswersAsync(db, SpawnId, default));
+    }
+
+    [Fact]
+    public async Task Unanswered_Questions_Are_Those_The_Latest_Iteration_Asks_And_Nobody_Answered()
+    {
+        using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot + apply migrations */ }
+        using var scope = f.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        const string Doc = "plan-doc:spawn-WI-q:implementation-plan.md";
+        db.DeliverableQuestions.AddRange(
+            new DeliverableQuestionRow { WorkItemId = Doc, ExternalId = "dropped", Iter = 1, Text = "No longer asked" },
+            new DeliverableQuestionRow { WorkItemId = Doc, ExternalId = "answered", Iter = 2, Text = "Answered earlier", Answer = "yes", AnsweredAt = DateTimeOffset.UtcNow },
+            new DeliverableQuestionRow { WorkItemId = Doc, ExternalId = "answered", Iter = 3, Text = "Answered earlier, asked again" },
+            new DeliverableQuestionRow { WorkItemId = Doc, ExternalId = "open", Iter = 2, Text = "Open, older wording" },
+            new DeliverableQuestionRow { WorkItemId = Doc, ExternalId = "open", Iter = 3, Text = "Open, current wording" });
+        await db.SaveChangesAsync();
+
+        Assert.Equal(new[] { "Open, current wording" }, await PlanGaps.UnansweredQuestionsAsync(db, Doc, 3, default));
+    }
+
+    [Fact]
+    public async Task A_Merged_Revision_Resumes_Stages_Stalled_On_An_Operator_Step()
+    {
+        using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot + apply migrations */ }
+        using var scope = f.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        const string SpawnId = "spawn-WI-opwait";
+        db.StorySpawns.Add(new StorySpawnRow
+        {
+            Id = SpawnId,
+            StoryId = "WI-opwait",
+            StoryTitle = "opwait",
+            Phase = StorySpawnPhases.Implement,
+            DecompositionApproved = true,
+            PlanDocPrsJson = """[{"key":"implementation-plan","branch":null,"prId":"PR #3"}]""",
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow,
+        });
+        var waiting = Ws(SpawnId, "ws-op-wait", WorkstreamStatuses.Stalled, "phase-a/stage-publisher");
+        waiting.StallReason = $"{PlanGaps.OperatorWaitReasonPrefix}: the security review question is unanswered.";
+        var offTask = Ws(SpawnId, "ws-off-task", WorkstreamStatuses.Stalled, "phase-a/stage-share");
+        offTask.StallReason = "Off-task: the agent left its declared scope.";
+        db.Workstreams.AddRange(waiting, offTask, Ws(SpawnId, "ws-reporter", "active", "phase-a/stage-tools"));
+        db.WorkItems.Add(new WorkItemRow
+        {
+            Id = "ws-op-wait",
+            Type = "step",
+            State = "active",
+            Title = "publisher",
+            ExecutionStatus = ExecutionStatuses.Failed,
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow,
+        });
+        await db.SaveChangesAsync();
+        await PlanGaps.RecordAsync(db, SpawnId, "ws-reporter", new[] { "The tool registry path is undecided." }, default);
+        db.ChangeTracker.Clear();
+
+        var finish = await PlanGaps.FinishAsync(db, SpawnId, "PR #7", default);
+
+        Assert.Equal(new[] { "ws-op-wait", "ws-reporter" }, finish.Resumed.OrderBy(x => x, StringComparer.Ordinal));
+        Assert.Equal(new[] { "ws-off-task", "ws-op-wait" }, finish.Notified.OrderBy(x => x, StringComparer.Ordinal));
+        var rows = await db.Workstreams.AsNoTracking().Where(w => w.StorySpawnId == SpawnId).ToDictionaryAsync(w => w.Id);
+        Assert.Equal("active", rows["ws-op-wait"].Status);
+        Assert.Null(rows["ws-op-wait"].StallReason);
+        Assert.Equal(WorkstreamStatuses.Stalled, rows["ws-off-task"].Status);
+        Assert.StartsWith("Off-task", rows["ws-off-task"].StallReason);
+        Assert.Equal(ExecutionStatuses.Queued, (await db.WorkItems.AsNoTracking().SingleAsync(w => w.Id == "ws-op-wait")).ExecutionStatus);
+        Assert.Contains("PR #7", (await db.OperatorPrompts.AsNoTracking().SingleAsync(p => p.WorkstreamId == "ws-op-wait" && p.CreatedBy == PlanGaps.RevisedAuthor)).Body);
     }
 
     [Fact]

@@ -29,6 +29,12 @@ using Microsoft.EntityFrameworkCore;
 /// and evaluator have both read it. At the start of their next iteration those
 /// workstreams also merge the base into their branch and rebuild their brief from the
 /// reconciled stage, so the revision reaches them without disturbing a turn in progress.</para>
+///
+/// <para>A revision that passed while asking the operator something does not merge until
+/// the operator answers (<see cref="UnansweredQuestionsAsync"/>). Answers given after the
+/// plan passed reopen it (<see cref="ReopenForLateAnswersAsync"/>), so they are written into
+/// the plan instead of a resume replaying the pass, and the stages that waited on them
+/// resume when that revision merges.</para>
 /// </summary>
 public static class PlanGaps
 {
@@ -44,6 +50,23 @@ public static class PlanGaps
     /// <summary>Start of the spawn's LastError while a gap is open; the swarm banner shows it as a soft block.</summary>
     public const string SpawnNotePrefix = "Plan reopened";
 
+    /// <summary>
+    /// Start of the stall reason on a workstream waiting for an operator step the plan
+    /// names (<see cref="OperatorStepPendingException"/>). <see cref="FinishAsync"/> resumes
+    /// it too: the revision may carry the operator's answer, and a step still undone
+    /// stalls it again at its next iteration.
+    /// </summary>
+    public const string OperatorWaitReasonPrefix = "Waiting for the operator";
+
+    /// <summary>
+    /// True when <paramref name="spawn"/>'s implementation plan is revised through plan gaps:
+    /// a per-doc-branch plan whose story is past decomposition, so the orchestrator's
+    /// implement, review and qa drives merge revisions (<c>DrivePlanRevisionAsync</c>).
+    /// </summary>
+    public static bool RevisedThroughGaps(StorySpawnRow spawn) =>
+        PlanDocStateHelpers.IsSequentialMode(spawn)
+        && spawn.Phase is StorySpawnPhases.Implement or StorySpawnPhases.Review or StorySpawnPhases.Qa;
+
     /// <summary>The implementation plan's work item: where gaps are recorded and which plan doc is revised.</summary>
     public static string DocWorkItemId(string spawnId) => $"plan-doc:{spawnId}:implementation-plan.md";
 
@@ -52,7 +75,7 @@ public static class PlanGaps
     public sealed record RecordResult(bool Recorded);
 
     /// <summary>What <see cref="FinishAsync"/> did.</summary>
-    /// <param name="Resumed">The workstreams that were waiting for the plan.</param>
+    /// <param name="Resumed">The workstreams that were waiting for the plan or stalled on an operator step.</param>
     /// <param name="Notified">The other active workstreams told the plan changed.</param>
     public sealed record FinishResult(IReadOnlyList<string> Resumed, IReadOnlyList<string> Notified);
 
@@ -145,22 +168,88 @@ public static class PlanGaps
             }
         }
 
-        // A cleared PR makes the orchestrator drive implementation-plan again. An open
-        // revision PR is found again by its branch, so a gap arriving mid-revision only
-        // adds its directive.
-        var states = PlanDocStateHelpers.GetPlanDocStates(spawn).ToList();
-        var idx = states.FindIndex(e => string.Equals(e.Key, "implementation-plan", StringComparison.OrdinalIgnoreCase));
-        var reset = new PlanDocPrEntry("implementation-plan", PlanDocStateHelpers.CanonicalDocBranch(spawn.StoryId, "implementation-plan"), PrId: null);
-        if (idx >= 0) states[idx] = reset;
-        else states.Add(reset);
-        PlanDocStateHelpers.SetPlanDocStates(spawn, states);
-
+        ClearPlanPr(spawn);
         spawn.LastError = $"{SpawnNotePrefix}: \"{reporterName}\" found a gap the plan does not settle: {Shorten(firstGap, 500)} "
             + "implementation-plan.md is being revised; only that stage waits, the others continue.";
         spawn.LastErrorAt = now;
         spawn.UpdatedAt = now;
         await db.SaveChangesAsync(ct);
         return new RecordResult(true);
+    }
+
+    /// <summary>
+    /// The questions the implementation plan's iteration <paramref name="iter"/> asks that
+    /// the operator has not answered, one text each. A revision that passed with these
+    /// does not merge: only the operator can settle them, and a stage that needs the
+    /// answer would otherwise stall on a plan that still says "unanswered".
+    /// </summary>
+    public static async Task<IReadOnlyList<string>> UnansweredQuestionsAsync(
+        ProductDbContext db, string docWorkItemId, int iter, CancellationToken ct)
+    {
+        var rows = await db.DeliverableQuestions.AsNoTracking()
+            .Where(q => q.WorkItemId == docWorkItemId)
+            .ToListAsync(ct);
+
+        // An id answered on any row stays answered (a re-asked question carries the answer).
+        return rows
+            .GroupBy(q => q.ExternalId, StringComparer.OrdinalIgnoreCase)
+            .Where(g => g.Any(q => q.Iter == iter) && g.All(q => string.IsNullOrEmpty(q.Answer)))
+            .Select(g => g.Where(q => q.Iter == iter).OrderByDescending(q => q.Id).First().Text)
+            .ToList();
+    }
+
+    /// <summary>
+    /// The operator answered questions on the implementation plan after its last passing
+    /// iteration. Replaying that pass would leave the answers out of the plan, so record
+    /// them as a gap: the orchestrator iterates the plan again with the answers, merges
+    /// the revision, and <see cref="FinishAsync"/> resumes and notifies the stages.
+    /// Returns false, changing nothing, when the plan is not revised through gaps, has no
+    /// passing iteration, or got no answer after it. Saves the changes.
+    /// </summary>
+    public static async Task<bool> ReopenForLateAnswersAsync(ProductDbContext db, string spawnId, CancellationToken ct)
+    {
+        var spawn = await db.StorySpawns.FirstOrDefaultAsync(s => s.Id == spawnId, ct);
+        if (spawn is null || !RevisedThroughGaps(spawn)) return false;
+
+        var docId = DocWorkItemId(spawnId);
+
+        // SQLite cannot order by DateTimeOffset in SQL; a doc has few iterations.
+        var lastPass = (await db.Deliverables.AsNoTracking()
+                .Where(d => d.WorkItemId == docId)
+                .ToListAsync(ct))
+            .OrderByDescending(d => d.CreatedAt)
+            .FirstOrDefault();
+        if (lastPass is null || !string.Equals(lastPass.Verdict, "pass", StringComparison.OrdinalIgnoreCase)) return false;
+
+        var answered = (await db.DeliverableQuestions.AsNoTracking()
+                .Where(q => q.WorkItemId == docId && q.AnsweredAt != null && q.Answer != null && q.Answer != "")
+                .ToListAsync(ct))
+            .Where(q => q.AnsweredAt > lastPass.CreatedAt)
+            .GroupBy(q => q.ExternalId, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.OrderByDescending(q => q.Id).First())
+            .ToList();
+        if (answered.Count == 0) return false;
+
+        var now = DateTimeOffset.UtcNow;
+        var list = string.Join(" ", answered.Select(q => $"`{q.ExternalId}` ({q.Text}): {q.Answer}."));
+        db.OperatorPrompts.Add(new OperatorPromptRow
+        {
+            WorkstreamId = docId,
+            Body = $"ANSWERS ARRIVED after implementation-plan.md passed: {list}\n"
+                + "Write each answer into the plan where the plan depends on it (`# Prerequisites and Decisions` and the "
+                + "stages that wait on it) and take it out of Open Questions. Change only what the answers settle, because "
+                + "stages in progress follow the revised plan.",
+            CreatedAt = now,
+            CreatedBy = Author,
+        });
+
+        ClearPlanPr(spawn);
+        spawn.LastError = $"{SpawnNotePrefix}: you answered {answered.Count} question(s) after implementation-plan.md passed; "
+            + "it is being revised to write the answers in. The stages keep going.";
+        spawn.LastErrorAt = now;
+        spawn.UpdatedAt = now;
+        await db.SaveChangesAsync(ct);
+        return true;
     }
 
     /// <summary>
@@ -182,7 +271,7 @@ public static class PlanGaps
         foreach (var p in open) p.DismissedAt = now;
 
         var workstreams = await db.Workstreams.Where(w => w.StorySpawnId == spawnId).ToListAsync(ct);
-        var resumed = new List<string>();
+        var waitedForPlan = new List<string>();
         foreach (var w in workstreams.Where(w => w.Status == "paused"
             && w.StallReason is not null
             && w.StallReason.StartsWith(WaitingReasonPrefix, StringComparison.Ordinal)))
@@ -190,13 +279,40 @@ public static class PlanGaps
             w.Status = string.IsNullOrEmpty(w.PausedFromStatus) ? "planning" : w.PausedFromStatus;
             w.PausedFromStatus = null;
             w.StallReason = null;
-            resumed.Add(w.Id);
+            waitedForPlan.Add(w.Id);
         }
 
+        // A stage stalled on an operator step goes again too, as a Retry would: the
+        // revision may carry the operator's answer (harness:DSH-M5, 2026-12-08: a stage
+        // waited for a security-review answer the operator gave after the plan merged).
+        // Its waiting-operator verdict resumes at the next iteration; a step still undone
+        // stalls it again there.
+        var waitedForOperator = workstreams
+            .Where(w => w.Status == WorkstreamStatuses.Stalled
+                && w.StallReason is not null
+                && w.StallReason.StartsWith(OperatorWaitReasonPrefix, StringComparison.Ordinal))
+            .ToList();
+        var waitedForOperatorIds = waitedForOperator.Select(w => w.Id).ToList();
+        var waitedForOperatorItems = await db.WorkItems.Where(wi => waitedForOperatorIds.Contains(wi.Id)).ToListAsync(ct);
+        foreach (var w in waitedForOperator)
+        {
+            w.Status = "active";
+            w.StallReason = null;
+        }
+
+        foreach (var wi in waitedForOperatorItems.Where(wi => wi.ExecutionStatus is not (ExecutionStatuses.Cancelled or ExecutionStatuses.Completed)))
+        {
+            wi.ExecutionStatus = ExecutionStatuses.Queued;
+            wi.UpdatedAt = now;
+        }
+
+        var resumed = waitedForPlan.Concat(waitedForOperatorIds).ToList();
+
         // Active = has work under way that was planned against the old text. A stage not
-        // started yet reads the revised plan when it starts.
+        // started yet reads the revised plan when it starts. A stage that waited for the
+        // operator is told too: what it waited for may be settled in the revised plan.
         var notifiedRows = workstreams
-            .Where(w => !resumed.Contains(w.Id) && w.Status is "active" or "review" or "blocked" or WorkstreamStatuses.Stalled)
+            .Where(w => !waitedForPlan.Contains(w.Id) && w.Status is "active" or "review" or "blocked" or WorkstreamStatuses.Stalled)
             .ToList();
         var notifiedIds = notifiedRows.Select(w => w.Id).ToList();
         var earlier = await db.OperatorPrompts
@@ -253,6 +369,21 @@ public static class PlanGaps
         foreach (var p in notices) p.DismissedAt = now;
         await db.SaveChangesAsync(ct);
         return notices.Count;
+    }
+
+    /// <summary>
+    /// Clear the implementation plan's PR so the orchestrator drives the doc again. An open
+    /// revision PR is found again by its branch, so a gap arriving mid-revision only adds
+    /// its directive.
+    /// </summary>
+    private static void ClearPlanPr(StorySpawnRow spawn)
+    {
+        var states = PlanDocStateHelpers.GetPlanDocStates(spawn).ToList();
+        var idx = states.FindIndex(e => string.Equals(e.Key, "implementation-plan", StringComparison.OrdinalIgnoreCase));
+        var reset = new PlanDocPrEntry("implementation-plan", PlanDocStateHelpers.CanonicalDocBranch(spawn.StoryId, "implementation-plan"), PrId: null);
+        if (idx >= 0) states[idx] = reset;
+        else states.Add(reset);
+        PlanDocStateHelpers.SetPlanDocStates(spawn, states);
     }
 
     private static string Shorten(string text, int max) =>

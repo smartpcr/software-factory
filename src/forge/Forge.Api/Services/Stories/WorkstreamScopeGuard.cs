@@ -120,7 +120,15 @@ public static class WorkstreamScopeGuard
                 continue; // docs and CI config carry no scoping signal
             }
 
+            // A trailing slash marks a directory target (a package the stage adds):
+            // its key is that directory's parent area, as for a file inside it.
+            var isDirectory = raw.Replace('\\', '/').TrimEnd().EndsWith('/');
             var p = raw.Replace('\\', '/').Trim().Trim('/');
+            if (isDirectory && p.Length > 0)
+            {
+                p += "/_";
+            }
+
             var lastSlash = p.LastIndexOf('/');
             if (lastSlash < 0)
             {

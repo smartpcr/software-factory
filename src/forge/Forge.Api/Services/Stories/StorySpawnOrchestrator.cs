@@ -1754,7 +1754,8 @@ public sealed class StorySpawnOrchestrator
     /// While a plan gap is open (<see cref="PlanGaps"/>), revise implementation-plan.md
     /// during implementation: run the doc's gen/eval loop as background work (its agents
     /// may ask the operator questions), merge its PR into the base branch once it passes
-    /// with no newer gap, then resume the waiting workstreams, notify the other active
+    /// with no newer gap and no unanswered question, then resume the waiting workstreams
+    /// (and those stalled on an operator step), notify the other active
     /// ones, and reconcile the workstreams with the revised plan. Other workstreams keep
     /// running throughout; they take the revised base at their next iteration.
     /// </summary>
@@ -1808,6 +1809,24 @@ public sealed class StorySpawnOrchestrator
             return false;
         }
 
+        // A revision that asks the operator something waits for the answer before it
+        // merges; answering reopens it (PlanGaps.ReopenForLateAnswersAsync) to write the
+        // answer in. harness:DSH-M5 (2026-12-08) merged a revision with two questions open,
+        // and the stage that needed one stalled on a plan that still said "unanswered".
+        var unanswered = await PlanGaps.UnansweredQuestionsAsync(db, docId, latest!.Iter, ct);
+        if (unanswered.Count > 0)
+        {
+            var hold = $"{PlanGaps.SpawnNotePrefix}: the revised implementation-plan.md waits for your answer to "
+                + $"{unanswered.Count} question(s) before it merges: {string.Join(" | ", unanswered)}";
+            if (hold.Length > 1500) hold = hold[..1500].TrimEnd() + "…";
+            if (!string.Equals(fresh.LastError, hold, StringComparison.Ordinal))
+            {
+                await PersistLastErrorAsync(control, db, spawn.Id, hold, hub, ct);
+            }
+
+            return false;
+        }
+
         if (!string.Equals(pr.Col, "merged", StringComparison.OrdinalIgnoreCase))
         {
             var reviewer = this.allocation.ForTeam("Review").FirstOrDefault()?.Id ?? "rev-default";
@@ -1831,7 +1850,11 @@ public sealed class StorySpawnOrchestrator
             await this.git.DeleteBranchAsync(repo, docBranch, deleteRemote: true, ct);
         }
 
-        var finish = await PlanGaps.FinishAsync(db, spawn.Id, entry.PrId, ct);
+        // Reconcile first, so a stage resumed below already carries the revised plan's
+        // dependencies: resumed before the reconcile, a stage was dispatched by a
+        // concurrent drive on its old ones and ran ahead of a stage the revision made
+        // it wait for (harness:IMPLEMENT-E2E-USING Stage 1.7 and Stage 1.10, PR #100,
+        // 2026-12-08). The reconciler refreshes paused rows' dependencies too.
         using (var rscope = this.services.CreateScope())
         {
             if (rscope.ServiceProvider.GetService<PlanReconciler>() is { } reconciler)
@@ -1841,12 +1864,14 @@ public sealed class StorySpawnOrchestrator
         }
 
         // The reconciler writes through its own context. Rows this context already
-        // holds (FinishAsync loaded the story's workstreams) keep their pre-revision
-        // DepsJson for the rest of the tick, because a tracking query does not
-        // overwrite a tracked row, so the implement drive below would start a stage
-        // the revision just made wait for a new one (harness:IMPLEMENT-E2E-USING 1.7,
-        // 2026-12-08 22:07:38: claimed 15 s before its edge to "H0 Gate Recovery — E2E").
+        // holds keep their pre-revision DepsJson for the rest of the tick, because a
+        // tracking query does not overwrite a tracked row, so the implement drive below
+        // would start a stage the revision just made wait for a new one
+        // (harness:IMPLEMENT-E2E-USING 1.7, 2026-12-08 22:07:38: claimed 15 s before its
+        // edge to "H0 Gate Recovery — E2E").
         await ReloadTrackedWorkstreamsAsync(db, ct);
+
+        var finish = await PlanGaps.FinishAsync(db, spawn.Id, entry.PrId, ct);
 
         this.logger?.LogInformation(
             "Spawn {SpawnId} ({StoryId}): revised implementation-plan.md merged ({PrId}); resumed {Resumed}, notified {Notified}.",
@@ -1886,8 +1911,8 @@ public sealed class StorySpawnOrchestrator
         if (row is not null && row.Status is not "cancelled" and not "complete" and not "paused")
         {
             row.Status = WorkstreamStatuses.Stalled;
-            row.StallReason = $"Waiting for the operator: {string.Join(" | ", pending.Steps)} "
-                + "Do it, then click Retry; the work resumes at its next iteration.";
+            row.StallReason = $"{PlanGaps.OperatorWaitReasonPrefix}: {string.Join(" | ", pending.Steps)} "
+                + "Do it, then click Retry; the work resumes at its next iteration. A revision of the plan resumes it too.";
             await db.SaveChangesAsync(CancellationToken.None);
             await EmitChange(hub, "ws-stalled", spawn, CancellationToken.None);
         }
@@ -2536,7 +2561,11 @@ public sealed class StorySpawnOrchestrator
                 continue;
             }
 
-            if (w.Status is "review" or "merging" or "complete" or "cancelled" or "paused") continue;
+            // A historic row shipped under an earlier plan version and is never driven
+            // again. Without it here the sweep moved a historic row with a merged PR to
+            // "review", the next reconcile set it back to historic, and the two flipped
+            // every tick (harness:IMPLEMENT-E2E-USING stage 2.1, PR #80, 2026-12-08).
+            if (w.Status is "review" or "merging" or "complete" or "cancelled" or "paused" or WorkstreamStatuses.Historic) continue;
 
             // 2026-05-28 — auto-heal the "pass-stalled-no-PR" pattern.
             // When the gen↔eval loop's evaluator scored a pass but the

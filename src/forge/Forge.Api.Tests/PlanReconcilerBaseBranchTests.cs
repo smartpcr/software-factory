@@ -178,6 +178,57 @@ public class PlanReconcilerBaseBranchTests
         Assert.Equal(SetupAnchor, row.PlanAnchor);
     }
 
+    /// <summary>
+    /// A stage waiting for a plan revision is paused and resumes as soon as the
+    /// revision merges, so the reconcile must give it the revised dependencies while
+    /// it is still paused: harness:IMPLEMENT-E2E-USING Stage 1.7 was resumed on its old
+    /// ones and ran ahead of the Stage 1.10 the revision made it wait for (2026-12-08).
+    /// </summary>
+    [Fact]
+    public async Task A_Paused_Stage_Gets_The_Revised_Dependencies_And_Stays_Paused()
+    {
+        using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot + apply migrations */ }
+        var s = await Seed(f, "WI-paused-deps", decompositionApproved: true);
+
+        await s.Commit(f, "main", PlanV2);
+        Assert.Equal(2, (await Reconcile(f, s.SpawnId))!.Added);
+        using (var scope = f.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            var row = await db.Workstreams.FirstAsync(w => w.StorySpawnId == s.SpawnId && w.PlanAnchor == EndpointsAnchor);
+            row.PausedFromStatus = row.Status;
+            row.Status = "paused";
+            row.StallReason = $"{PlanGaps.WaitingReasonPrefix}: implementation-plan.md is being revised.";
+            await db.SaveChangesAsync();
+        }
+
+        var revised = PlanV2
+            .Replace("- phase-foundation/stage-setup", "- phase-foundation/stage-setup\n- phase-foundation/stage-recovery")
+            + """
+
+
+            ## Stage 1.3: Recovery
+
+            ### Implementation Steps
+            - [ ] fix the build
+
+            ### Dependencies
+            - phase-foundation/stage-setup
+
+            ### Test Scenarios
+            """;
+        await s.Commit(f, "main", revised);
+        await Reconcile(f, s.SpawnId);
+
+        using var check = f.Services.CreateScope();
+        var cdb = check.ServiceProvider.GetRequiredService<ProductDbContext>();
+        var endpoints = await cdb.Workstreams.AsNoTracking().SingleAsync(w => w.StorySpawnId == s.SpawnId && w.PlanAnchor == EndpointsAnchor);
+        Assert.Equal("paused", endpoints.Status);
+        Assert.StartsWith(PlanGaps.WaitingReasonPrefix, endpoints.StallReason);
+        Assert.Contains("Recovery", endpoints.DepsJson);
+    }
+
     private static async Task<PlanReconciler.ReconciliationReport?> Reconcile(ForgeWebApplicationFactory f, string spawnId)
     {
         using var scope = f.Services.CreateScope();
