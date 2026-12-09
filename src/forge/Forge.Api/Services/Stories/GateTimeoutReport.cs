@@ -30,6 +30,13 @@ public static class GateTimeoutReport
         @"^\s*(Passed|Failed|Skipped)!\s+-.*-\s+(?<dll>[^\s\\/]+\.dll)\b",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+    // A project whose own filter selects nothing finishes without a result line:
+    // "No test matches the given testcase filter `...` in e:\...\OpaNet.Acceptance.MsTest.dll"
+    // (or "No test is available in ...dll").
+    private static readonly Regex NoTestsLine = new(
+        @"^\s*No test (matches the given testcase filter .* in|is available in) (?<path>.+?\.dll)\b",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
     /// <summary>
     /// Test assemblies (without the <c>.dll</c> suffix) that the <c>dotnet test</c>
     /// log shows starting but never reporting a result, in start order.
@@ -56,6 +63,13 @@ public static class GateTimeoutReport
             if (result.Success)
             {
                 finished.Add(result.Groups["dll"].Value);
+                continue;
+            }
+
+            var noTests = NoTestsLine.Match(line);
+            if (noTests.Success)
+            {
+                finished.Add(Path.GetFileName(noTests.Groups["path"].Value.Trim()));
             }
         }
 

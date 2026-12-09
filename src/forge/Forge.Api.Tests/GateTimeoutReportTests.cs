@@ -18,22 +18,32 @@ using Xunit;
 /// </summary>
 public sealed class GateTimeoutReportTests
 {
-    // Trimmed from the real iter-3 gate log: two projects started and never reported.
+    // Trimmed from the real iter-3 gate log. OpaNet.Acceptance.MsTest selects no
+    // test under its own category filter, so it finishes with a "No test matches"
+    // line instead of a result line; OpaNet.E2E.Tests was still running.
     private const string Log =
         "Test run for e:\\w\\tests\\OpaNet.Compiler.Tests\\bin\\Debug\\net10.0\\OpaNet.Compiler.Tests.dll (.NETCoreApp,Version=v10.0)\r\n"
         + "Passed!  - Failed:     0, Passed:   293, Skipped:     0, Total:   293, Duration: 2 s - OpaNet.Compiler.Tests.dll (net10.0)\r\n"
         + "Test run for e:\\w\\tests\\bdd\\bindings\\dotnet\\OpaNet.Acceptance.MsTest\\bin\\Debug\\net10.0\\OpaNet.Acceptance.MsTest.dll (.NETCoreApp,Version=v10.0)\r\n"
         + "Test run for e:\\w\\tests\\OpaNet.Conformance\\bin\\Debug\\net10.0\\OpaNet.Conformance.dll (.NETCoreApp,Version=v10.0)\r\n"
+        + "No test matches the given testcase filter `(FullyQualifiedName!~CloudVsrDiscovery)&TestCategory=active&TestCategory=gate` in e:\\w\\tests\\bdd\\bindings\\dotnet\\OpaNet.Acceptance.MsTest\\bin\\Debug\\net10.0\\OpaNet.Acceptance.MsTest.dll\r\n"
         + "  Skipped withkeyword/test-with-builtin-mock.yaml#withkeyword/builtin: nested scope handling [3 ms]\r\n"
         + "Passed!  - Failed:     0, Passed:  1495, Skipped:  1138, Total:  2633, Duration: 23 s - OpaNet.Conformance.dll (net10.0)\r\n"
         + "Test run for e:\\w\\tests\\OpaNet.E2E.Tests\\bin\\Debug\\net10.0\\OpaNet.E2E.Tests.dll (.NETCoreApp,Version=v10.0)\r\n"
         + "Test run for e:\\w\\tests\\OpaNet.Failing.Tests\\bin\\Debug\\net10.0\\OpaNet.Failing.Tests.dll (.NETCoreApp,Version=v10.0)\r\n"
-        + "Failed!  - Failed:     1, Passed:    10, Skipped:     0, Total:    11, Duration: 1 s - OpaNet.Failing.Tests.dll (net10.0)\r\n";
+        + "Failed!  - Failed:     1, Passed:    10, Skipped:     0, Total:    11, Duration: 1 s - OpaNet.Failing.Tests.dll (net10.0)\r\n"
+        + "Test run for e:\\w\\tests\\OpaNet.Slow.Tests\\bin\\Debug\\net10.0\\OpaNet.Slow.Tests.dll (.NETCoreApp,Version=v10.0)\r\n";
 
     [Fact]
     public void UnfinishedAssemblies_Lists_Started_Without_A_Result_In_Start_Order()
     {
-        Assert.Equal(new[] { "OpaNet.Acceptance.MsTest", "OpaNet.E2E.Tests" }, GateTimeoutReport.UnfinishedAssemblies(Log));
+        Assert.Equal(new[] { "OpaNet.E2E.Tests", "OpaNet.Slow.Tests" }, GateTimeoutReport.UnfinishedAssemblies(Log));
+    }
+
+    [Fact]
+    public void UnfinishedAssemblies_Counts_A_Project_With_No_Matching_Test_As_Finished()
+    {
+        Assert.DoesNotContain("OpaNet.Acceptance.MsTest", GateTimeoutReport.UnfinishedAssemblies(Log));
     }
 
     [Fact]
