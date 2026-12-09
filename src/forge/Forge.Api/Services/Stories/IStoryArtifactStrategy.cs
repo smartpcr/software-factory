@@ -578,6 +578,25 @@ public sealed class BuildFailedException : Exception
     /// <summary>Comma-separated failing test files used to render the inherited-failure
     /// <c>StallReason</c> (empty unless <see cref="InheritedGateFailure"/> is true).</summary>
     public string? InheritedFailingTests { get; init; }
+
+    /// <summary>
+    /// True when the test gate was stopped at its time limit rather than failing.
+    /// The orchestrator then writes a timeout <c>StallReason</c> instead of the
+    /// generic "rejected pass" text, which claims retries and passing scores that
+    /// a first-time timeout never had (harness:IMPLEMENT-E2E-USING Stage 3.3,
+    /// 2026-12-09).
+    /// </summary>
+    public bool TimedOut { get; init; }
+
+    /// <summary>How long the gate ran before it was stopped (set with <see cref="TimedOut"/>).</summary>
+    public TimeSpan GateDuration { get; init; }
+
+    /// <summary>
+    /// Test assemblies the gate log shows starting but never reporting a result,
+    /// i.e. the ones still running when a timed-out gate was stopped. Empty when
+    /// the log was unavailable or every assembly finished.
+    /// </summary>
+    public IReadOnlyList<string> UnfinishedTestAssemblies { get; init; } = [];
 }
 
 /// <summary>

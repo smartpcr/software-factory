@@ -9939,6 +9939,9 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                                 LastIteration = iter,
                                 Stage = perIterFailure.Stage,
                                 Command = perIterFailure.Command,
+                                TimedOut = true,
+                                GateDuration = perIterFailure.Result.Duration,
+                                UnfinishedTestAssemblies = GateTimeoutReport.UnfinishedAssembliesFromFile(perIterFailure.Result.LogPath),
                             };
                         }
 
