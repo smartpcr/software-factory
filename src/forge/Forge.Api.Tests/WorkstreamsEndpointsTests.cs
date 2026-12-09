@@ -162,7 +162,8 @@ public class WorkstreamsEndpointsTests : IClassFixture<ForgeWebApplicationFactor
             {
                 db.Workstreams.Add(new Forge.Api.Persistence.WorkstreamRow
                 {
-                    Id = "ws-delete-target", Name = "Delete target", Branch = "ws/delete",
+                    Id = "ws-delete-target", RepoId = Forge.Api.Persistence.ForgeSeed.DefaultRepoId,
+                    Name = "Delete target", Branch = "ws/delete",
                     Epic = "EPIC-024", Status = "active",
                 });
                 await db.SaveChangesAsync();
@@ -190,21 +191,30 @@ public class WorkstreamsEndpointsTests : IClassFixture<ForgeWebApplicationFactor
         Assert.DoesNotContain("ws-delete-target", ids);
     }
 
+    /// <summary>
+    /// A caller with no operator session is refused. <c>factory.CreateClient()</c>
+    /// signs in, so this uses the anonymous client.
+    /// </summary>
     [Fact]
     public async Task SyncWorkstream_Requires_User_Header()
     {
-        using var client = this.factory.CreateClient();
+        using var client = this.factory.AnonymousClient();
         var resp = await client.PostAsync("/api/workstreams/ws-oidc/sync", null);
         Assert.Equal(HttpStatusCode.Unauthorized, resp.StatusCode);
     }
 
+    /// <summary>
+    /// An id that is not a workstream of the caller's product is refused before the
+    /// endpoint runs: the authorizer cannot show the caller owns it, so it fails
+    /// closed with 403 and does not reveal whether the id exists in another product.
+    /// </summary>
     [Fact]
-    public async Task SyncWorkstream_Unknown_Returns_404()
+    public async Task SyncWorkstream_Unknown_Returns_403()
     {
         using var client = this.factory.CreateClient();
         client.DefaultRequestHeaders.Add("X-Forge-User", "test@forge.local");
         var resp = await client.PostAsync("/api/workstreams/ws-nope/sync", null);
-        Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
     }
 
     // ── Phase 56: POST /api/workstreams/{id}/retry ─────────────────
