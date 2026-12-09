@@ -231,6 +231,21 @@ public sealed class SloppyReassignmentReconciler : BackgroundService
         // Reassignment path. Wipe execution-side state for the clean slate,
         // requeue. The CrewQueueWorker picker reads PriorPairsJson and
         // excludes prior pairs from the next claim's busy set.
+        //
+        // The pair excluded is the one that went sloppy, as the loop stamped it
+        // on its pair assignment. The parking path records its own view of the
+        // pair, which can name a different evaluator (harness:DSH-M5
+        // implementation-plan.md, 2026-12-09: TZ+CL went sloppy, TZ+SN was
+        // recorded, and TZ+CL drew the doc again).
+        var sloppyPair = await db.AgentPairAssignments.AsNoTracking()
+            .Where(p => p.WorkItemId == wi.Id && p.Outcome == AgentPairAssignmentOutcomes.ReassignedSloppy)
+            .OrderByDescending(p => p.SequenceNo)
+            .FirstOrDefaultAsync(ct);
+        if (sloppyPair is not null)
+        {
+            wi.PriorPairsJson = AppendPriorPair(wi.PriorPairsJson, sloppyPair.GeneratorAgentId, sloppyPair.EvaluatorAgentId);
+        }
+
         var newAttempt = wi.PairAttemptCount + 1;
         wi.PairAttemptCount = newAttempt;
         // Reset the budget window so the new pair's token+cost meter starts
@@ -254,15 +269,53 @@ public sealed class SloppyReassignmentReconciler : BackgroundService
         // Q52.4 clean slate wipes — each is a bulk DELETE keyed on
         // WorkItemId; SQLite handles each statement in its own transaction.
         // Order doesn't matter (no FKs across these tables).
-        var transcriptDeleted = await db.TaskTranscriptEvents
-            .Where(t => t.WorkItemId == wi.Id)
-            .ExecuteDeleteAsync(ct);
-        var deliverablesDeleted = await db.Deliverables
-            .Where(d => d.WorkItemId == wi.Id)
-            .ExecuteDeleteAsync(ct);
-        var questionsDeleted = await db.DeliverableQuestions
-            .Where(q => q.WorkItemId == wi.Id)
-            .ExecuteDeleteAsync(ct);
+        //
+        // Work that passed before it was reopened keeps that pass and everything
+        // up to it: only the reopened run went sloppy. Wiping the pass made a
+        // revised plan doc count as never passed, which sent its whole story back
+        // to the plan phase and would have had the new pair write the doc from
+        // scratch (harness:DSH-M5, 2026-12-09 11:43: 65 iterations deleted).
+        var keepThrough = delivs
+            .Where(d => string.Equals(d.Verdict, "pass", StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(d => d.CreatedAt)
+            .FirstOrDefault();
+        int transcriptDeleted, deliverablesDeleted, questionsDeleted;
+        if (keepThrough is null)
+        {
+            transcriptDeleted = await db.TaskTranscriptEvents
+                .Where(t => t.WorkItemId == wi.Id)
+                .ExecuteDeleteAsync(ct);
+            deliverablesDeleted = await db.Deliverables
+                .Where(d => d.WorkItemId == wi.Id)
+                .ExecuteDeleteAsync(ct);
+            questionsDeleted = await db.DeliverableQuestions
+                .Where(q => q.WorkItemId == wi.Id)
+                .ExecuteDeleteAsync(ct);
+        }
+        else
+        {
+            // SQLite cannot compare DateTimeOffset in SQL: pick the rows after the
+            // pass here, then delete them by id.
+            var keepAt = keepThrough.CreatedAt;
+            var afterPassDelivs = delivs.Where(d => d.CreatedAt > keepAt).Select(d => d.Id).ToList();
+            var transcriptAfter = (await db.TaskTranscriptEvents.AsNoTracking()
+                    .Where(t => t.WorkItemId == wi.Id)
+                    .Select(t => new { t.Id, t.At })
+                    .ToListAsync(ct))
+                .Where(t => t.At > keepAt)
+                .Select(t => t.Id)
+                .ToList();
+            transcriptDeleted = 0;
+            foreach (var chunk in transcriptAfter.Chunk(500))
+            {
+                transcriptDeleted += await db.TaskTranscriptEvents.Where(t => chunk.Contains(t.Id)).ExecuteDeleteAsync(ct);
+            }
+
+            deliverablesDeleted = await db.Deliverables.Where(d => afterPassDelivs.Contains(d.Id)).ExecuteDeleteAsync(ct);
+            questionsDeleted = await db.DeliverableQuestions
+                .Where(q => q.WorkItemId == wi.Id && q.Iter > keepThrough.Iter)
+                .ExecuteDeleteAsync(ct);
+        }
 
         // Phase 55 agent_memory wipe. Without this, sloppy reassignment
         // would hand the new pair a half-clean slate: transcript /
@@ -360,6 +413,35 @@ public sealed class SloppyReassignmentReconciler : BackgroundService
         await this.hub.Clients.All.SendAsync("queue.changed", new { kind = "enqueued", item = queueRow }, ct);
 
         return true;
+    }
+
+    /// <summary>
+    /// <paramref name="priorPairsJson"/> with the pair (<paramref name="generator"/>,
+    /// <paramref name="evaluator"/>) added, unless it already lists that pair.
+    /// </summary>
+    internal static string AppendPriorPair(string? priorPairsJson, string generator, string evaluator)
+    {
+        var pairs = new List<string[]>();
+        if (!string.IsNullOrWhiteSpace(priorPairsJson))
+        {
+            try
+            {
+                pairs = JsonSerializer.Deserialize<List<string[]>>(priorPairsJson) ?? pairs;
+            }
+            catch (JsonException)
+            {
+                // Malformed: start over with the pair we know.
+            }
+        }
+
+        if (!pairs.Any(p => p.Length == 2
+            && string.Equals(p[0], generator, StringComparison.Ordinal)
+            && string.Equals(p[1], evaluator, StringComparison.Ordinal)))
+        {
+            pairs.Add(new[] { generator, evaluator });
+        }
+
+        return JsonSerializer.Serialize(pairs);
     }
 
     private async Task MarkTerminalFailedAsync(ControlDbContext control, ProductDbContext db, WorkItemRow wi, CancellationToken ct)

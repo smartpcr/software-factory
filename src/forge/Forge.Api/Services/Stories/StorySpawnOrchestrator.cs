@@ -1811,11 +1811,22 @@ public sealed class StorySpawnOrchestrator
             .OrderByDescending(d => d.CreatedAt)
             .FirstOrDefault();
         var passed = latest is not null && string.Equals(latest.Verdict, "pass", StringComparison.OrdinalIgnoreCase);
-        var newerGap = passed && await PlanGaps.OpenSinceAsync(db, docId, latest!.CreatedAt, ct);
-        if (pr is null || newerGap)
+
+        // A gap that arrived after the revision passed does not hold its merge: the
+        // revision merges and resumes the stages whose gaps it settled, and the newer gap
+        // goes into the next revision (PlanGaps.FinishAsync). Only once the merged revision
+        // has finished, with nothing it read still open, does the doc run again.
+        var readThrough = passed ? await PlanGaps.ReadThroughAsync(db, docId, latest!, ct) : DateTimeOffset.MinValue;
+        var openTimes = passed ? await PlanGaps.OpenTimesAsync(db, docId, ct) : Array.Empty<DateTimeOffset>();
+        var onlyNewerGaps = passed
+            && openTimes.Count > 0
+            && openTimes.All(at => at > readThrough)
+            && pr is not null
+            && string.Equals(pr.Col, "merged", StringComparison.OrdinalIgnoreCase);
+        if (pr is null || onlyNewerGaps)
         {
-            // The PR row is gone, or a gap arrived after the revision passed: drive the
-            // doc again (it finds its open PR by branch).
+            // The PR row is gone, or the merged revision left only gaps that arrived after
+            // it passed: drive the doc again (it finds an open PR by branch).
             var row = await db.StorySpawns.FirstAsync(s => s.Id == spawn.Id, ct);
             var states = PlanDocStateHelpers.GetPlanDocStates(row).ToList();
             var idx = states.FindIndex(e => string.Equals(e.Key, "implementation-plan", StringComparison.OrdinalIgnoreCase));
@@ -1893,7 +1904,7 @@ public sealed class StorySpawnOrchestrator
         // edge to "H0 Gate Recovery — E2E").
         await ReloadTrackedWorkstreamsAsync(db, ct);
 
-        var finish = await PlanGaps.FinishAsync(db, spawn.Id, entry.PrId, ct);
+        var finish = await PlanGaps.FinishAsync(db, spawn.Id, entry.PrId, ct, settledThrough: readThrough);
 
         this.logger?.LogInformation(
             "Spawn {SpawnId} ({StoryId}): revised implementation-plan.md merged ({PrId}); resumed {Resumed}, notified {Notified}.",
@@ -1953,6 +1964,34 @@ public sealed class StorySpawnOrchestrator
         }, CancellationToken.None);
     }
 
+    /// <summary>
+    /// Park the plan doc <paramref name="docWorkItemId"/> for the
+    /// <c>SloppyReassignmentReconciler</c>: pending-reassign, with the pair that went sloppy
+    /// recorded so the next claim draws a different one. Saves the changes. Leaves a doc
+    /// already parked, failed or cancelled alone.
+    /// </summary>
+    internal static async Task ParkPlanDocForReassignAsync(ProductDbContext db, string docWorkItemId, CancellationToken ct)
+    {
+        var wi = await db.WorkItems.FirstOrDefaultAsync(w => w.Id == docWorkItemId, ct);
+        if (wi is null || wi.ExecutionStatus is ExecutionStatuses.PendingReassign or ExecutionStatuses.Failed or ExecutionStatuses.Cancelled)
+        {
+            return;
+        }
+
+        var pair = await db.AgentPairAssignments.AsNoTracking()
+            .Where(p => p.WorkItemId == docWorkItemId && p.Outcome == AgentPairAssignmentOutcomes.ReassignedSloppy)
+            .OrderByDescending(p => p.SequenceNo)
+            .FirstOrDefaultAsync(ct);
+        if (pair is not null)
+        {
+            wi.PriorPairsJson = SloppyReassignmentReconciler.AppendPriorPair(wi.PriorPairsJson, pair.GeneratorAgentId, pair.EvaluatorAgentId);
+        }
+
+        wi.ExecutionStatus = ExecutionStatuses.PendingReassign;
+        wi.UpdatedAt = DateTimeOffset.UtcNow;
+        await db.SaveChangesAsync(ct);
+    }
+
     /// <summary>One run of the implementation plan's revision, in a scope of its own.</summary>
     private async Task RunPlanRevisionAsync(string spawnId, string docBranch, IHubContext<ForgeHub>? hub)
     {
@@ -1972,6 +2011,21 @@ public sealed class StorySpawnOrchestrator
         catch (PlanDocInFlightException)
         {
             // Another drive owns the doc; a later tick looks again.
+        }
+        catch (SloppyVerdictException sve)
+        {
+            // The revision went sloppy (its iteration cap, a score plateau): hand it to a
+            // fresh pair now. Nothing else parks a plan doc driven from here, so it waited
+            // for an unrelated path to touch it (harness:DSH-M5, 2026-12-09: 44 minutes,
+            // with the stages that reported gaps paused throughout).
+            this.logger?.LogWarning(sve,
+                "Revising implementation-plan.md for {SpawnId} went sloppy ({Reason}); handing it to a fresh pair.",
+                spawnId, sve.SloppyReason);
+            await ParkPlanDocForReassignAsync(db, PlanGaps.DocWorkItemId(spawnId), CancellationToken.None);
+            await PersistLastErrorAsync(control, db, spawnId,
+                $"{PlanGaps.SpawnNotePrefix}: revising implementation-plan.md went sloppy ({sve.SloppyReason ?? "no convergence"}); "
+                + "a fresh pair of agents takes it over from its last passing version.",
+                hub, CancellationToken.None);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

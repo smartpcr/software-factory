@@ -41,6 +41,18 @@ public static class ForgeEndpointCapabilities
         ["PutMyRole"] = new(ForgeCapabilities.IdentityManage, "host"),
     };
 
+    /// <summary>
+    /// The target of an <c>/api/workstreams/{id}</c> route. A plan doc's work item
+    /// (<c>plan-doc:{spawnId}:{file}.md</c>) shares these routes but has no workstream row,
+    /// so it is checked as a work item, which the authorizer resolves to its parent spawn;
+    /// looked up as a workstream it was denied (the plan-doc RUNTIME panel's
+    /// agent-overrides read, harness:DSH-M5, 2026-12-09).
+    /// </summary>
+    internal static ForgeActionTarget WorkstreamRouteTarget(ForgeActionTarget target, string? id) =>
+        id?.StartsWith("plan-doc:", StringComparison.Ordinal) == true
+            ? target with { WorkItemId = id }
+            : target with { WorkstreamId = id };
+
     public static (string Capability, ForgeActionTarget Target) Resolve(ForgeEndpointCapability entry, HttpContext ctx, string? productId)
     {
         string? Route(string key) => ctx.Request.RouteValues.GetValueOrDefault(key)?.ToString();
@@ -115,7 +127,7 @@ public sealed class ForgeEndpointCapabilityMiddleware(RequestDelegate next)
                 target = target with { StoryId = storyId?.ToString() };
             else if (ctx.Request.RouteValues.TryGetValue("id", out var itemId))
             {
-                if (path.StartsWith("/api/workstreams/", StringComparison.Ordinal)) target = target with { WorkstreamId = itemId?.ToString() };
+                if (path.StartsWith("/api/workstreams/", StringComparison.Ordinal)) target = ForgeEndpointCapabilities.WorkstreamRouteTarget(target, itemId?.ToString());
                 if (path.StartsWith("/api/work-items/", StringComparison.Ordinal)) target = target with { WorkItemId = itemId?.ToString() };
             }
             if (target.WorkstreamId is not null || target.WorkItemId is not null || target.StoryId is not null)
@@ -141,7 +153,7 @@ public sealed class ForgeEndpointCapabilityMiddleware(RequestDelegate next)
             if (ctx.Request.RouteValues.TryGetValue("storyId", out var story)) target = target with { StoryId = story?.ToString() };
             else if (ctx.Request.RouteValues.TryGetValue("id", out var id))
             {
-                if (path.StartsWith("/api/workstreams/", StringComparison.Ordinal)) target = target with { WorkstreamId = id?.ToString() };
+                if (path.StartsWith("/api/workstreams/", StringComparison.Ordinal)) target = ForgeEndpointCapabilities.WorkstreamRouteTarget(target, id?.ToString());
                 else if (path.StartsWith("/api/work-items/", StringComparison.Ordinal)) target = target with { WorkItemId = id?.ToString() };
             }
             await authorizer.RequireAsync(actor, ForgeCapabilities.SpawnRead, target, ctx.RequestAborted);

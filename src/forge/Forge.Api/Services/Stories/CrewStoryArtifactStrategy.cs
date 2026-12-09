@@ -624,7 +624,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // four-doc roster preserves the Phase-47 pair distribution contract;
         // requesting count=1 here re-pinned every sequential doc to slot 0.
         var (generatorAgentId, evaluatorAgentId) =
-            await this.LoadPlanDocAgentPairAsync(docKey, ct);
+            await this.LoadPlanDocAgentPairAsync(docKey, ct, $"plan-doc:{spawn.Id}:{PlanDocStateHelpers.PlanDocFileName[docKey]}");
 
         // Siblings are the three non-active canonical keys, in canonical
         // order. The agent's filesystem tools resolve them against the
@@ -2836,7 +2836,8 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// </summary>
     internal async Task<(string? GeneratorAgentId, string? EvaluatorAgentId)> LoadPlanDocAgentPairAsync(
         string docKey,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? docWorkItemId = null)
     {
         var docIndex = PlanDocStateHelpers.PlanDocIndexOf(docKey);
         if (docIndex < 0)
@@ -2854,7 +2855,72 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             ? NullIfEmpty(evaluatorAgentIds[docIndex])
             : null;
 
+        if (docWorkItemId is not null)
+        {
+            (generatorAgentId, evaluatorAgentId) =
+                await this.AvoidSloppyPairsAsync(docWorkItemId, docIndex, generatorAgentId, evaluatorAgentId, ct);
+        }
+
         return (generatorAgentId, evaluatorAgentId);
+    }
+
+    /// <summary>
+    /// A plan doc handed to a fresh pair after going sloppy (its PriorPairsJson) does not
+    /// draw a prior pair's agents again: its roster slot would, because the slot is fixed
+    /// per doc (harness:DSH-M5 implementation-plan.md, 2026-12-09: TZ+CL went sloppy and
+    /// drew the doc again eight minutes after the hand-over). A prior generator gives way
+    /// to the next crew member, from the doc's slot on; a prior evaluator, or one equal
+    /// to the new generator, to the next other member. Keeps a role's agent when no
+    /// other member is left.
+    /// </summary>
+    private async Task<(string? Generator, string? Evaluator)> AvoidSloppyPairsAsync(
+        string docWorkItemId, int docIndex, string? generator, string? evaluator, CancellationToken ct)
+    {
+        using var scope = this.scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        var priorJson = await db.WorkItems.AsNoTracking()
+            .Where(w => w.Id == docWorkItemId)
+            .Select(w => w.PriorPairsJson)
+            .FirstOrDefaultAsync(ct);
+        if (string.IsNullOrWhiteSpace(priorJson)) return (generator, evaluator);
+
+        List<string[]> prior;
+        try
+        {
+            prior = System.Text.Json.JsonSerializer.Deserialize<List<string[]>>(priorJson) ?? new();
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return (generator, evaluator);
+        }
+
+        var priorGens = prior.Where(p => p.Length > 0).Select(p => p[0]).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var priorEvals = prior.Where(p => p.Length > 1).Select(p => p[1]).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (priorGens.Count == 0 && priorEvals.Count == 0) return (generator, evaluator);
+
+        var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
+        var roster = await control.Agents.AsNoTracking()
+            .Where(a => a.CrewId == "crew-arch")
+            .OrderBy(a => a.Sort)
+            .Select(a => a.Id)
+            .ToListAsync(ct);
+        if (roster.Count == 0) return (generator, evaluator);
+
+        var fromSlot = Enumerable.Range(0, roster.Count).Select(i => roster[(docIndex + i) % roster.Count]).ToList();
+        if (generator is null || priorGens.Contains(generator))
+        {
+            generator = fromSlot.FirstOrDefault(a => !priorGens.Contains(a)) ?? generator;
+        }
+
+        if (evaluator is null || priorEvals.Contains(evaluator) || string.Equals(evaluator, generator, StringComparison.OrdinalIgnoreCase))
+        {
+            evaluator = fromSlot.Skip(1).Concat(fromSlot.Take(1))
+                .FirstOrDefault(a => !priorEvals.Contains(a) && !string.Equals(a, generator, StringComparison.OrdinalIgnoreCase))
+                ?? fromSlot.FirstOrDefault(a => !string.Equals(a, generator, StringComparison.OrdinalIgnoreCase))
+                ?? evaluator;
+        }
+
+        return (generator, evaluator);
     }
 
     private static string? NullIfEmpty(string? value) =>
@@ -3100,7 +3166,10 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         {
             using var gapScope = this.scopeFactory.CreateScope();
             var gapDb = gapScope.ServiceProvider.GetRequiredService<ProductDbContext>();
-            reopenForGaps = await PlanGaps.OpenSinceAsync(gapDb, docWorkItemId, latestDeliverable.CreatedAt, ct);
+            // Since the passing iteration started: a gap recorded during it was not
+            // read, and a revision that merged leaves it open (PlanGaps.FinishAsync).
+            var readThrough = await PlanGaps.ReadThroughAsync(gapDb, docWorkItemId, latestDeliverable, ct);
+            reopenForGaps = await PlanGaps.OpenSinceAsync(gapDb, docWorkItemId, readThrough, ct);
         }
 
         if (!forceResume && !reopenForGaps)
@@ -4130,7 +4199,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // a Restart of doc-3 picks the same gen+eval pair the full run would
         // have assigned to doc-3.
         var (generatorOverride, evaluatorOverride) =
-            await this.LoadPlanDocAgentPairAsync(key, ct);
+            await this.LoadPlanDocAgentPairAsync(key, ct, $"plan-doc:{spawn.Id}:{spec.FileName}");
 
         // Phase 42 -- same git-worktree plumbing as the full plan run.
         // Phase 62 (operator-reported 2026-05-14 on

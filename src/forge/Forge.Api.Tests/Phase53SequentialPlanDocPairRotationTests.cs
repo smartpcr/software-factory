@@ -52,6 +52,40 @@ public sealed class Phase53SequentialPlanDocPairRotationTests
     }
 
     [Fact]
+    public async Task LoadPlanDocAgentPairAsync_AvoidsThePairsADocWentSloppyWith()
+    {
+        var (conn, services) = await NewServicesAsync();
+        await using (conn)
+        using (services)
+        {
+            await SeedArchitectCrewAsync(services);
+            const string DocId = "plan-doc:spawn-x:implementation-plan.md";
+            using (var scope = services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+                db.WorkItems.Add(new WorkItemRow
+                {
+                    Id = DocId, Type = "step", State = "active", Title = "plan",
+                    CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
+                    PriorPairsJson = """[["A2","A3"]]""",
+                });
+                await db.SaveChangesAsync();
+            }
+
+            var strategy = new CrewStoryArtifactStrategy(
+                services.GetRequiredService<IServiceScopeFactory>(),
+                null!, null!, null!, null!, null!, null!, null!);
+
+            // The doc's slot is (A2, A3), the pair that went sloppy: the next members take it.
+            Assert.Equal(("A3", "A0"), await strategy.LoadPlanDocAgentPairAsync("implementation-plan", CancellationToken.None, DocId));
+
+            // Without a work item, or for a doc that never went sloppy, the slot stands.
+            Assert.Equal(("A2", "A3"), await strategy.LoadPlanDocAgentPairAsync("implementation-plan", CancellationToken.None));
+            Assert.Equal(("A1", "A2"), await strategy.LoadPlanDocAgentPairAsync("tech-spec", CancellationToken.None, "plan-doc:spawn-x:tech-spec.md"));
+        }
+    }
+
+    [Fact]
     public void PlanDocIndexOf_UsesCanonicalPhase53Order()
     {
         Assert.Equal(0, PlanDocStateHelpers.PlanDocIndexOf("architecture"));

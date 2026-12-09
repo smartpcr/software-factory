@@ -792,6 +792,26 @@ public sealed class DeliverableLoop : IDeliverableLoop
     public static int PointsToMaxIter(int points) =>
         points <= 0 ? ScoringConstants.MaxIterations : points * IterationsPerPoint;
 
+    /// <summary>
+    /// The latest passing iteration before <paramref name="lastPersisted"/>, when the work
+    /// was reopened after that pass and later iterations followed it; null otherwise. A
+    /// pass is terminal unless the work is reopened, so a non-pass iteration after one
+    /// belongs to a reopened run, whose iteration budget counts from that pass.
+    /// </summary>
+    internal static DeliverableRow? LastPassBefore(IReadOnlyList<DeliverableRow> rows, DeliverableRow? lastPersisted)
+    {
+        if (lastPersisted is null || string.Equals(lastPersisted.Verdict, "pass", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        return rows
+            .Where(d => string.Equals(d.Verdict, "pass", StringComparison.OrdinalIgnoreCase) && d.Iter < lastPersisted.Iter)
+            .OrderByDescending(d => d.Iter)
+            .ThenByDescending(d => d.CreatedAt)
+            .FirstOrDefault();
+    }
+
     public DeliverableLoop(ControlDbContext control, ProductDbContext db) : this(control, db, channel: null) { }
 
     /// <summary>
@@ -1111,6 +1131,17 @@ public sealed class DeliverableLoop : IDeliverableLoop
             }, ct);
         }
 
+        // A reopened run that stopped before its verdict (cancelled, a restart) resumes
+        // from its last iteration, no longer from a pass, so the reopening above does not
+        // apply. Its budget still counts from the pass it reopened: counted from the
+        // doc's first iteration instead, a twice-revised plan had 8 of 65 left and went
+        // sloppy (harness:DSH-M5 implementation-plan.md, 2026-12-09, iterations 57 → 65).
+        var reopenedFrom = reopening ? null : LastPassBefore(existingDeliverables, lastPersisted);
+        if (reopenedFrom is not null)
+        {
+            maxIter = reopenedFrom.Iter + maxIter;
+        }
+
         if (lastPersisted is not null && !reopening)
         {
             var persistedTerminal =
@@ -1159,7 +1190,11 @@ public sealed class DeliverableLoop : IDeliverableLoop
             // Seed the chain from every prior non-terminal row so the
             // resumed generator turn gets the same history a fresh run
             // would have built up in-memory.
+            // A reopened run's chain starts after the pass it reopened; the rows before
+            // it belong to an earlier revision of the doc.
+            var seedFloor = reopenedFrom?.Iter ?? 0;
             var seedRows = existingDeliverables
+                .Where(d => d.Iter > seedFloor)
                 .Where(d => d.Verdict is "iterate" or "stalled" or "stalled-budget" or "sloppy" or "stalled-questions")
                 .OrderBy(d => d.Iter)
                 .ThenBy(d => d.CreatedAt);

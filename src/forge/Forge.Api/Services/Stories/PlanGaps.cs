@@ -100,9 +100,43 @@ public static class PlanGaps
         return open.Any(at => at > since);
     }
 
+    /// <summary>
+    /// The plan gaps of <paramref name="docWorkItemId"/> not yet dismissed, with when each
+    /// was recorded, so a caller can tell the gaps a passed revision read from those that
+    /// arrived after it passed.
+    /// </summary>
+    public static async Task<IReadOnlyList<DateTimeOffset>> OpenTimesAsync(ProductDbContext db, string docWorkItemId, CancellationToken ct) =>
+        await db.OperatorPrompts.AsNoTracking()
+            .Where(p => p.WorkstreamId == docWorkItemId && p.CreatedBy == Author && p.DismissedAt == null)
+            .Select(p => p.CreatedAt)
+            .ToListAsync(ct);
+
+    /// <summary>
+    /// Up to when the passing iteration <paramref name="pass"/> of
+    /// <paramref name="docWorkItemId"/> read the plan gaps: the start of that iteration,
+    /// when its agents' prompts carried every gap recorded so far. A gap recorded later,
+    /// even before the pass was scored, was not read and goes into the next revision.
+    /// Falls back to the pass itself when the iteration's start was not recorded.
+    /// </summary>
+    public static async Task<DateTimeOffset> ReadThroughAsync(
+        ProductDbContext db, string docWorkItemId, DeliverableRow pass, CancellationToken ct)
+    {
+        // SQLite cannot compare DateTimeOffset in SQL; take the starts and pick here.
+        var starts = await db.TaskTranscriptEvents.AsNoTracking()
+            .Where(e => e.WorkItemId == docWorkItemId && e.Kind == "task.iteration.started")
+            .Select(e => e.At)
+            .ToListAsync(ct);
+        var before = starts.Where(at => at <= pass.CreatedAt).ToList();
+        return before.Count > 0 ? before.Max() : pass.CreatedAt;
+    }
+
+    /// <summary>How every gap <see cref="Body"/> writes for the stage <paramref name="workstreamName"/> begins.</summary>
+    public static string GapPrefix(string workstreamName) =>
+        $"PLAN GAP found during implementation of stage \"{workstreamName}\"";
+
     /// <summary>The steering text a plan agent reads for one gap.</summary>
     public static string Body(string workstreamName, string? planAnchor, string gap) =>
-        $"PLAN GAP found during implementation of stage \"{workstreamName}\""
+        GapPrefix(workstreamName)
         + (string.IsNullOrEmpty(planAnchor) ? string.Empty : $" ({planAnchor})")
         + $": {gap}\n"
         + "That stage waits until this revision merges; the other stages keep going. Settle the gap in "
@@ -256,18 +290,31 @@ public static class PlanGaps
     }
 
     /// <summary>
-    /// After the revision merged as <paramref name="revisionPrId"/>: dismiss
-    /// <paramref name="spawnId"/>'s open gaps, resume the workstreams waiting for the
-    /// plan, and tell every other active workstream the plan changed (replacing an
-    /// earlier notice). Saves the changes; the caller reconciles the workstreams with
-    /// the revised plan. Does nothing when no gap is open.
+    /// After the revision merged as <paramref name="revisionPrId"/>: dismiss the gaps it
+    /// settled, resume the workstreams waiting for the plan, and tell every other active
+    /// workstream the plan changed (replacing an earlier notice). Saves the changes; the
+    /// caller reconciles the workstreams with the revised plan. Does nothing when no gap
+    /// is open.
+    ///
+    /// <para>The revision settled the gaps recorded up to its passing iteration
+    /// (<paramref name="settledThrough"/>; every open gap when null). A gap recorded after
+    /// that pass stays open for the next revision, and the stage that reported it keeps
+    /// waiting; the others resume now. Holding the merge for it instead let a stream of
+    /// new gaps keep every passed revision from merging (harness:DSH-M5, 2026-12-09: a
+    /// revision passed at 10:21:32, a gap arrived at 10:21:59, and nine stages stayed
+    /// paused).</para>
     /// </summary>
-    public static async Task<FinishResult> FinishAsync(ProductDbContext db, string spawnId, string? revisionPrId, CancellationToken ct)
+    public static async Task<FinishResult> FinishAsync(
+        ProductDbContext db, string spawnId, string? revisionPrId, CancellationToken ct, DateTimeOffset? settledThrough = null)
     {
         var docId = DocWorkItemId(spawnId);
-        var open = await db.OperatorPrompts
+        var allOpen = await db.OperatorPrompts
             .Where(p => p.WorkstreamId == docId && p.CreatedBy == Author && p.DismissedAt == null)
             .ToListAsync(ct);
+
+        // SQLite cannot compare DateTimeOffset in SQL; a doc has few prompts.
+        var open = settledThrough is { } through ? allOpen.Where(p => p.CreatedAt <= through).ToList() : allOpen;
+        var pending = allOpen.Except(open).ToList();
         if (open.Count == 0) return new FinishResult(Array.Empty<string>(), Array.Empty<string>());
 
         var now = DateTimeOffset.UtcNow;
@@ -277,7 +324,8 @@ public static class PlanGaps
         var waitedForPlan = new List<string>();
         foreach (var w in workstreams.Where(w => w.Status == "paused"
             && w.StallReason is not null
-            && w.StallReason.StartsWith(WaitingReasonPrefix, StringComparison.Ordinal)))
+            && w.StallReason.StartsWith(WaitingReasonPrefix, StringComparison.Ordinal)
+            && !pending.Any(p => p.Body.StartsWith(GapPrefix(w.Name), StringComparison.Ordinal))))
         {
             w.Status = string.IsNullOrEmpty(w.PausedFromStatus) ? "planning" : w.PausedFromStatus;
             w.PausedFromStatus = null;
@@ -342,7 +390,15 @@ public static class PlanGaps
         }
 
         var spawn = await db.StorySpawns.FirstOrDefaultAsync(s => s.Id == spawnId, ct);
-        if (spawn?.LastError is not null && spawn.LastError.StartsWith(SpawnNotePrefix, StringComparison.Ordinal))
+        if (spawn is not null && pending.Count > 0)
+        {
+            spawn.LastError = $"{SpawnNotePrefix}: the revision{(string.IsNullOrEmpty(revisionPrId) ? string.Empty : $" ({revisionPrId})")} "
+                + $"merged; {pending.Count} gap(s) reported after it passed go into the next revision, and only the stages "
+                + "that reported them wait.";
+            spawn.LastErrorAt = now;
+            spawn.UpdatedAt = now;
+        }
+        else if (spawn?.LastError is not null && spawn.LastError.StartsWith(SpawnNotePrefix, StringComparison.Ordinal))
         {
             spawn.LastError = null;
             spawn.LastErrorAt = null;
