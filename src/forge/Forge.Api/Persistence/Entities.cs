@@ -3345,6 +3345,14 @@ public class StorySpawnRow
     /// clears the field.
     /// </summary>
     public string? PausedFromPhase { get; set; }
+
+    /// <summary>
+    /// Phase 115 — how many of this story's implementation stages may run at
+    /// once (<c>StorySpawnOrchestrator</c>'s per-story run slots). <c>null</c>
+    /// uses the default (8). The operator sets it per story; a lower value takes
+    /// effect as runs finish, a higher one at the next tick.
+    /// </summary>
+    public int? MaxParallelImplRuns { get; set; }
 }
 
 /// <summary>Well-known phase constants for <see cref="StorySpawnRow.Phase"/>.</summary>

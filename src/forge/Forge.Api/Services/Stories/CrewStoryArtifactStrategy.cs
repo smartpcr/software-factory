@@ -61,6 +61,13 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         reservation in Stage 2.1") is fine; inventing whether, when or what is not. A
         status line must say what is true now (e.g. "expired 11/04/26; renewal not yet
         confirmed"), not what is planned.
+
+        Pushing a release or module tag is NOT an operator step: the implementation
+        agent of the stage that needs it pushes it (Forge lets it push a tag the plan
+        names, at a merged commit). Which tag to cut, when the plan cannot settle it
+        from the repository, is still an Open Question; once decided, write the exact
+        tag name and the commit it goes on (e.g. "the squash commit of Stage 2.1's
+        PR") into that stage's steps as its own step.
         """;
 
     internal const string QuestionOptionsRule = """
@@ -4586,6 +4593,28 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 uncommitted changes in the worktree -- that's all Forge needs.
                 (You may use read-only git commands like `git log`, `git diff`,
                 `git blame` if they help you understand existing code.)
+
+                One exception: a tag the implementation plan tells this stage to
+                push. Push it yourself; it is not the operator's step. Only when
+                `implementation-plan.md` names the exact tag and the commit it goes
+                on (e.g. "tag M, the squash commit of Stage 2.1's PR, as
+                `src/go/v0.1.5`"):
+                1. `git fetch origin` and check that the commit is on
+                   `origin/<base branch>`; a tag on a commit that is not merged
+                   breaks every consumer of it.
+                2. If the tag already exists on origin at that commit, it is done.
+                   If it exists at any OTHER commit, stop and report a plan gap:
+                   never move, delete or force-push a tag (a published Go module
+                   or package version is permanent).
+                3. Create it annotated, in the style of the repo's existing tags
+                   (`git for-each-ref refs/tags --sort=-creatordate --count=3
+                   --format='%(refname:short) %(contents:subject)'`), then push
+                   only that ref: `git push origin refs/tags/<tag>`. Never
+                   `git push --tags`.
+                4. A tag that matches a `push: tags:` trigger in
+                   `.github/workflows/*` publishes a release when pushed: push it
+                   only if the plan says to publish that release.
+                Say in your summary which tag you pushed, at which commit.
 
                 ## Add a `.gitignore` if this is a from-scratch project
                 If this workstream is bootstrapping a new project (creating

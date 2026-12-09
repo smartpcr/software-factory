@@ -42,6 +42,19 @@ interface Props {
 // keep a local alias so the existing progress-pct math reads cleanly.
 const PHASES = CANONICAL_PHASES;
 
+/** The story row's counts: what is running, stopped, not started yet, done and cancelled. Pure for tests. */
+export function storyRowCounts(ws: ReadonlyArray<{ status: string }>) {
+  const by = (pred: (s: string) => boolean) => ws.filter((w) => pred(w.status)).length;
+  return {
+    active: by((s) => s === 'active' || s === 'review' || s === 'merging' || s === 'live' || s === 'iterating'),
+    stalled: by((s) => s === 'stalled' || s === 'failed'),
+    paused: by((s) => s === 'paused'),
+    notStarted: by((s) => s === 'planning' || s === 'blocked' || s === 'pending'),
+    complete: by((s) => s === 'complete'),
+    cancelled: by((s) => s === 'cancelled'),
+  };
+}
+
 export function SwarmStoryRow({ spawn, index, onDeleted, onDeleteFailed }: Props) {
   const navigate = useNavigate();
   const tick = useSpawnStore((s) => s.ticks[spawn.storyId] ?? 0);
@@ -62,9 +75,8 @@ export function SwarmStoryRow({ spawn, index, onDeleted, onDeleteFailed }: Props
   const phaseIdx = PHASES.indexOf(spawn.phase);
   const ws = detail?.workstreams ?? [];
   const wsCount = ws.length;
-  const blockedCount = ws.filter((w) => w.status === 'blocked').length;
-  const mergingCount = ws.filter((w) => w.status === 'merging').length;
-  const completeCount = ws.filter((w) => w.status === 'complete').length;
+  const counts = storyRowCounts(ws);
+  const completeCount = counts.complete;
   // Progress bar/percentage tracks REAL completion (workstreams done within
   // the implement→review band), not the coarse phase index — a 46/50 story
   // in `implement` reads ~91%, not a flat 60%. The "N/5 phases" label below
@@ -198,9 +210,12 @@ export function SwarmStoryRow({ spawn, index, onDeleted, onDeleteFailed }: Props
         <div className="sr-title">{spawn.storyTitle}</div>
         <div className="sr-sub">
           <span className="seg"><b>{wsCount}</b> workstreams</span>
-          {mergingCount > 0 && <span className="seg" style={{ color: 'var(--sc-cyan)' }}><b>{mergingCount}</b> merging</span>}
-          {blockedCount > 0 && <span className="seg" style={{ color: 'var(--sc-red)' }}><b>{blockedCount}</b> blocked</span>}
-          {completeCount > 0 && <span className="seg" style={{ color: 'var(--sc-green)' }}><b>{completeCount}</b> complete</span>}
+          {counts.active > 0 && <span className="seg" style={{ color: 'var(--sc-amber)' }} title="Running, in review or merging"><b>{counts.active}</b> active</span>}
+          {counts.stalled > 0 && <span className="seg" style={{ color: 'var(--sc-red)' }} title="Stopped for the operator: open the stage to see why"><b>{counts.stalled}</b> stalled</span>}
+          {counts.paused > 0 && <span className="seg" title="Paused, by the operator or waiting for a plan revision"><b>{counts.paused}</b> paused</span>}
+          {counts.notStarted > 0 && <span className="seg" title="Not started yet: waiting for the stages they depend on"><b>{counts.notStarted}</b> not started</span>}
+          {counts.complete > 0 && <span className="seg" style={{ color: 'var(--sc-green)' }}><b>{counts.complete}</b> complete</span>}
+          {counts.cancelled > 0 && <span className="seg" title="Cancelled: their stage was removed or the operator cancelled them"><b>{counts.cancelled}</b> cancelled</span>}
           {(spawn.unansweredQuestionCount ?? 0) > 0 && (
             <span
               className="seg"

@@ -15,6 +15,7 @@ import { Toaster } from '@/board/Toaster';
 import { ChatRowControl } from './plugins/ChatRowControl';
 import { StoryRulesButton } from './StoryRulesButton';
 import { StoryPoliciesButton } from './StoryPoliciesButton';
+import { StoryRunsButton } from './StoryRunsButton';
 
 /** Map the StorySpawn lifecycle phase to one of the three swarm-control modes. */
 function modeForPhase(p: StorySpawnPhase): SwarmMode {
@@ -442,6 +443,7 @@ export function SwarmStoryView() {
                 </button>
               )}
               <StoryRulesButton storyId={storyId} />
+              <StoryRunsButton storyId={storyId} />
               {(detail.spawn.productId || activeProductId) && (
                 <StoryPoliciesButton
                   productId={(detail.spawn.productId || activeProductId)!}

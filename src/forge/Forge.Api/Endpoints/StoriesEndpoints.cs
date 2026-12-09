@@ -91,6 +91,10 @@ public static class StoriesEndpoints
         // PRs are replayed onto the new base so downstream phases see the
         // already-checked-in story work.
         grp.MapPatch("/{storyId}/spawn/base-branch", ChangeBaseBranch).WithName("ChangeStoryBaseBranch");
+        // How many of the story's implementation stages may run at once, and the
+        // live slot state (running / waiting, resumed stages first).
+        grp.MapGet("/{storyId}/spawn/impl-runs", GetImplRuns).WithName("GetStoryImplRuns");
+        grp.MapPatch("/{storyId}/spawn/impl-runs", SetImplRunCap).WithName("SetStoryImplRunCap");
         grp.MapPost("/{storyId}/spawn/retry", RetrySpawn).WithName("RetryStorySpawn");
         grp.MapPost("/{storyId}/spawn/dismiss-error", DismissError).WithName("DismissStorySpawnError");
         grp.MapPost("/{storyId}/spawn/decompose", SubmitDecomposition).WithName("SubmitStoryDecomposition");
@@ -143,6 +147,72 @@ public static class StoriesEndpoints
     public sealed record SpawnRequest(string? RepoId, IReadOnlyList<string>? UploadIds = null, string? BaseBranch = null, bool? AutoMerge = null);
 
     public sealed record ChangeBaseBranchRequest(string BaseBranch);
+
+    /// <summary>
+    /// Body of <c>PATCH /api/stories/{storyId}/spawn/impl-runs</c>. A null
+    /// <paramref name="MaxParallelImplRuns"/> returns the story to the default.
+    /// </summary>
+    public sealed record SetImplRunCapRequest(int? MaxParallelImplRuns);
+
+    private static object ImplRunsView(StorySpawnRow spawn, StorySpawnOrchestrator orchestrator)
+    {
+        var state = orchestrator.ImplRunSlotState(spawn.Id);
+        return new
+        {
+            storyId = spawn.StoryId,
+            maxParallelImplRuns = spawn.MaxParallelImplRuns,
+            defaultCap = StorySpawnOrchestrator.MaxImplRunsPerSpawn,
+            maxCap = StorySpawnOrchestrator.MaxImplRunsCeiling,
+            cap = StorySpawnOrchestrator.ImplRunCapFor(spawn),
+            running = state?.Running,
+            waiting = state?.Waiting,
+            waitingResumed = state?.WaitingResumed,
+        };
+    }
+
+    private static async Task<IResult> GetImplRuns(string storyId, ProductDbContext db, StorySpawnOrchestrator orchestrator)
+    {
+        var spawn = await db.StorySpawns.AsNoTracking().FirstOrDefaultAsync(s => s.StoryId == storyId);
+        return spawn is null
+            ? Results.Problem(title: $"No spawn for story {storyId}", statusCode: 404)
+            : Results.Ok(ImplRunsView(spawn, orchestrator));
+    }
+
+    /// <summary>
+    /// Set how many of the story's implementation stages may run at once
+    /// (1..<see cref="StorySpawnOrchestrator.MaxImplRunsCeiling"/>), or null for the
+    /// default. The orchestrator applies it at its next tick: a higher cap starts
+    /// waiting stages, a lower one takes effect as running stages finish.
+    /// </summary>
+    private static async Task<IResult> SetImplRunCap(
+        HttpContext ctx,
+        string storyId,
+        [FromBody] SetImplRunCapRequest? req,
+        ProductDbContext db,
+        IHubContext<ForgeHub> hub,
+        StorySpawnOrchestrator orchestrator)
+    {
+        var auth = ForgeUser.RequireWriter(ctx);
+        if (auth is not null) return auth;
+        if (req is null) return Results.Problem(title: "Body required: { maxParallelImplRuns: number | null }", statusCode: 400);
+        if (req.MaxParallelImplRuns is { } n && (n < 1 || n > StorySpawnOrchestrator.MaxImplRunsCeiling))
+        {
+            return Results.Problem(
+                title: "maxParallelImplRuns out of range",
+                detail: $"Use 1 to {StorySpawnOrchestrator.MaxImplRunsCeiling}, or null for the default ({StorySpawnOrchestrator.MaxImplRunsPerSpawn}).",
+                statusCode: 400);
+        }
+
+        var spawn = await db.StorySpawns.FirstOrDefaultAsync(s => s.StoryId == storyId, ctx.RequestAborted);
+        if (spawn is null) return Results.Problem(title: $"No spawn for story {storyId}", statusCode: 404);
+
+        spawn.MaxParallelImplRuns = req.MaxParallelImplRuns;
+        spawn.UpdatedAt = DateTimeOffset.UtcNow;
+        await db.SaveChangesAsync(ctx.RequestAborted);
+        await hub.Clients.All.SendAsync("story-spawn.changed",
+            new { kind = "impl-run-cap", storyId, maxParallelImplRuns = spawn.MaxParallelImplRuns }, ctx.RequestAborted);
+        return Results.Ok(ImplRunsView(spawn, orchestrator));
+    }
 
     public sealed record DecomposeRequest(IReadOnlyList<DecomposeWorkstream> Workstreams);
 
@@ -4128,6 +4198,9 @@ public static class StoriesEndpoints
         baseBranch = string.IsNullOrEmpty(row.BaseBranch) ? "main" : row.BaseBranch,
         // Phase 46 — auto-merge flag.
         autoMerge = row.AutoMerge,
+        // Phase 115 — per-story cap on running implementation stages (null = default).
+        maxParallelImplRuns = row.MaxParallelImplRuns,
+        implRunCap = StorySpawnOrchestrator.ImplRunCapFor(row),
         planBranch = row.PlanBranch,
         planPrId = row.PlanPrId,
         // Phase 53 — sequential plan-doc PRs. Null on legacy spawns;

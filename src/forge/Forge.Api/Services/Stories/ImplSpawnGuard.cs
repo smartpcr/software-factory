@@ -565,6 +565,46 @@ internal static class ImplSpawnGuard
     /// True when <c>task.impl.spawn-finished</c> represents a Phase 74
     /// skipped-concurrent no-op rather than a real engineer success/failure.
     /// </summary>
+    /// <summary>
+    /// The workstreams of <paramref name="workstreamIds"/> whose last run ended in a
+    /// stop (a failed <see cref="SpawnFinishedKind"/>: waiting on the operator, a
+    /// plan gap, a stalled gate, a crash) and that are being started again, i.e. a
+    /// Retry or a merged plan revision resumed them. Their runs take the next free
+    /// slot ahead of other stages (<see cref="ImplRunSlots"/>). A run only cut off by a
+    /// restart, or skipped because another run owned the stage, is not a stop.
+    /// </summary>
+    internal static async Task<HashSet<string>> ResumedAfterStopAsync(
+        ProductDbContext db, IReadOnlyCollection<string> workstreamIds, CancellationToken ct)
+    {
+        var resumed = new HashSet<string>(StringComparer.Ordinal);
+        if (workstreamIds.Count == 0)
+        {
+            return resumed;
+        }
+
+        var ids = workstreamIds.ToList();
+        var rows = await db.TaskTranscriptEvents.AsNoTracking()
+            .Where(e => ids.Contains(e.WorkItemId)
+                     && (e.Kind == SpawnStartedKind || e.Kind == SpawnFinishedKind))
+            .Select(e => new { e.Id, e.WorkItemId, e.Kind, e.PayloadJson })
+            .ToListAsync(ct);
+
+        foreach (var group in rows.GroupBy(r => r.WorkItemId, StringComparer.Ordinal))
+        {
+            // The latest finish, and no start after it: a later start without a
+            // finish is a run the restart cut off, which resumes in plan order.
+            var latest = group.OrderByDescending(r => r.Id).First();
+            if (latest.Kind == SpawnFinishedKind
+                && !SpawnFinishedSkippedConcurrent(latest.PayloadJson)
+                && LastSpawnFailed(latest.PayloadJson))
+            {
+                resumed.Add(group.Key);
+            }
+        }
+
+        return resumed;
+    }
+
     private static bool SpawnFinishedSkippedConcurrent(string? payloadJson)
     {
         if (string.IsNullOrWhiteSpace(payloadJson)) return false;

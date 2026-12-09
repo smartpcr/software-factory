@@ -368,6 +368,22 @@ function catalogHeaders(productId: string, write = false): Record<string, string
   return { 'X-Forge-Product-Id': productId, ...(write ? { 'X-Forge-User': writerHeader() } : {}) };
 }
 
+/** How many of a story's implementation stages may run at once, and how many do. */
+export interface StoryImplRuns {
+  storyId: string;
+  /** The operator's cap; null = the default. */
+  maxParallelImplRuns: number | null;
+  defaultCap: number;
+  maxCap: number;
+  /** The cap in force. */
+  cap: number;
+  /** Live counts; null before the story's first implementation drive since Forge started. */
+  running: number | null;
+  waiting: number | null;
+  /** Waiting stages resumed after a stop (Retry, a merged plan revision): served first. */
+  waitingResumed: number | null;
+}
+
 export interface StorySpawn {
   id: string;
   /** Explicit ownership from the list response, including the all-products view. */
@@ -386,6 +402,10 @@ export interface StorySpawn {
   /** Phase 46 — when true, agents auto-merge PRs against the base branch.
    *  Honoured for any base (including "main"); operator-armed. */
   autoMerge?: boolean;
+  /** Phase 115 — the operator's cap on this story's running implementation stages; null = the default. */
+  maxParallelImplRuns?: number | null;
+  /** The cap in force (the operator's, else the default). */
+  implRunCap?: number;
   planBranch: string | null;
   planPrId: string | null;
   decompositionJson: string | null;
@@ -1817,6 +1837,20 @@ export const forgeApi = {
     return fetchJson(`/api/stories/${encodeURIComponent(storyId)}/spawn/base-branch`, {
       method: 'PATCH',
       body: JSON.stringify({ baseBranch }),
+      headers: { 'X-Forge-User': writerHeader() },
+    });
+  },
+
+  /** GET /api/stories/{storyId}/spawn/impl-runs — the story's run cap and live slot state. */
+  async getStoryImplRuns(storyId: string): Promise<StoryImplRuns> {
+    return fetchJson<StoryImplRuns>(`/api/stories/${encodeURIComponent(storyId)}/spawn/impl-runs`);
+  },
+
+  /** PATCH /api/stories/{storyId}/spawn/impl-runs — set the cap (1..maxCap) or null for the default. */
+  async setStoryImplRunCap(storyId: string, maxParallelImplRuns: number | null): Promise<StoryImplRuns> {
+    return fetchJson<StoryImplRuns>(`/api/stories/${encodeURIComponent(storyId)}/spawn/impl-runs`, {
+      method: 'PATCH',
+      body: JSON.stringify({ maxParallelImplRuns }),
       headers: { 'X-Forge-User': writerHeader() },
     });
   },

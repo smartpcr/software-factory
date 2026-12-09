@@ -426,7 +426,9 @@ the step as its reason. Do the step, then click **Retry**; the workstream
 resumes at its next iteration. When the step was answering a plan
 question, no Retry is needed: the revision that writes your answer in
 resumes the workstream when it merges, and a step that is still undone
-stalls it again. Plan agents never write such a step as
+stalls it again. Pushing a release or module tag is not one of your steps:
+the stage's agent pushes the tag the plan names, at the merged commit it
+names, and never moves or deletes an existing tag. Plan agents never write such a step as
 settled ("the operator renews until ...") unless you said so; they ask.
 
 **Your own plan revisions.** You can also edit `implementation-plan.md`

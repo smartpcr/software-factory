@@ -403,6 +403,12 @@ public static class PhaseMigrationCatalog
         new PhaseMigrationSpec(114, PhaseMigrationKind.Product,
             ControlTables: Array.Empty<string>(),
             ProductTables: new[] { "workstreams" }),
+        // Phase 115 — story_spawns.MaxParallelImplRuns (per-story cap on running
+        // implementation stages). Product-only, one additive column; runs first
+        // (see PhaseMigrationRunner).
+        new PhaseMigrationSpec(115, PhaseMigrationKind.Product,
+            ControlTables: Array.Empty<string>(),
+            ProductTables: new[] { "story_spawns" }),
     };
 
     /// <summary>Lookup table keyed by phase number.</summary>

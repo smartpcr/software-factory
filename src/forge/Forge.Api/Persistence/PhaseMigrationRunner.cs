@@ -53,6 +53,10 @@ public sealed class PhaseMigrationRunner
     /// </summary>
     public static readonly IReadOnlyList<int> ExecutionOrder = new[]
     {
+        // Phase 115 — story_spawns.MaxParallelImplRuns. Runs FIRST: the column is
+        // in the StorySpawnRow EF model and Phases 38 and 40 materialize
+        // StorySpawnRow. Additive nullable column, table-existence guarded.
+        115,
         // Phase 114 — workstreams.CancelReason / AmendsWorkstreamId /
         // PlanScopeHash. Runs FIRST: the columns are in the WorkstreamRow EF
         // model and Phase 38 materializes WorkstreamRow. Additive nullable

@@ -89,8 +89,15 @@ public sealed class StorySpawnOrchestrator
     // this re-entry remains for a drive stuck on anything else.
     private const int DriveStuckMinutes = 5;
 
-    /// <summary>Most impl runs one spawn has at once, across the ticks that started them.</summary>
-    private const int MaxImplRunsPerSpawn = 8;
+    /// <summary>
+    /// Default for how many impl runs one spawn has at once, across the ticks that
+    /// started them; the operator overrides it per story
+    /// (<see cref="StorySpawnRow.MaxParallelImplRuns"/>).
+    /// </summary>
+    internal const int MaxImplRunsPerSpawn = 8;
+
+    /// <summary>Highest per-story cap the operator may set.</summary>
+    internal const int MaxImplRunsCeiling = 32;
 
     /// <summary>
     /// Agent work a drive started for a workstream (an impl run, a first
@@ -102,8 +109,8 @@ public sealed class StorySpawnOrchestrator
     // Open deferred-gap count DriveDoneAsync last reported per spawn.
     private readonly ConcurrentDictionary<string, int> storyCloseBlockedCounts = new(StringComparer.Ordinal);
 
-    /// <summary>Per spawn: the slots that cap its impl runs at <see cref="MaxImplRunsPerSpawn"/>.</summary>
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> implSlots = new(StringComparer.Ordinal);
+    /// <summary>Per spawn: the slots that cap its impl runs (<see cref="ImplRunCapFor"/>), resumed stages first.</summary>
+    private readonly ConcurrentDictionary<string, ImplRunSlots> implSlots = new(StringComparer.Ordinal);
 
     /// <summary>Per spawn: serialises the late agent pick across impl runs, whichever tick started them.</summary>
     private readonly ConcurrentDictionary<string, SemaphoreSlim> pickLocks = new(StringComparer.Ordinal);
@@ -214,6 +221,21 @@ public sealed class StorySpawnOrchestrator
     /// drive awaits, and a failure surfaces in the drive as before. Returns
     /// false, starting nothing, when the workstream already has work going.
     /// </summary>
+    /// <summary>How many of <paramref name="spawn"/>'s impl stages may run at once: its own cap, else the default.</summary>
+    internal static int ImplRunCapFor(StorySpawnRow spawn) =>
+        Math.Clamp(spawn.MaxParallelImplRuns ?? MaxImplRunsPerSpawn, 1, MaxImplRunsCeiling);
+
+    /// <summary>
+    /// The live state of a spawn's impl run slots, for the story view: the cap in
+    /// force, how many stages hold a slot, and how many wait (and of those, how many
+    /// are resumed stages served first). Null before the spawn's first impl drive in
+    /// this process.
+    /// </summary>
+    public (int Capacity, int Running, int Waiting, int WaitingResumed)? ImplRunSlotState(string spawnId) =>
+        this.implSlots.TryGetValue(spawnId, out var slots)
+            ? (slots.Capacity, slots.Running, slots.Waiting, slots.WaitingResumed)
+            : null;
+
     private bool StartWorkstreamRun(string wsId, string what, Func<Task> work, out Task wait)
     {
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2079,9 +2101,13 @@ public sealed class StorySpawnOrchestrator
         if (workstreams.Count == 0) return;
 
         var nameToId = workstreams
-            .Where(w => w.Status != "cancelled" && w.Status != "paused" && w.Status != WorkstreamStatuses.Historic)
+            // A paused stage is not done: its dependents wait for it. Leaving paused
+            // rows out dropped the edge, and a stage waiting for a plan revision let
+            // its E2E stage run and merge ahead of it (harness:DSH-M5 Stage 1.3,
+            // PR #627, 2026-12-08). An unpaused row of the same name still wins.
+            .Where(w => w.Status != "cancelled" && w.Status != WorkstreamStatuses.Historic)
             .GroupBy(w => w.Name, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key, g => g.First().Id, StringComparer.OrdinalIgnoreCase);
+            .ToDictionary(g => g.Key, g => (g.FirstOrDefault(w => w.Status != "paused") ?? g.First()).Id, StringComparer.OrdinalIgnoreCase);
 
         var wsIds = workstreams.Select(w => w.Id).ToList();
         var existing = await db.WorkstreamDeps
@@ -2393,9 +2419,13 @@ public sealed class StorySpawnOrchestrator
             .Where(d => workstreams.Select(w => w.Id).Contains(d.WorkstreamId))
             .ToListAsync(ct);
         var nameToId = workstreams
-            .Where(w => w.Status != "cancelled" && w.Status != "paused" && w.Status != WorkstreamStatuses.Historic)
+            // A paused stage is not done: its dependents wait for it. Leaving paused
+            // rows out dropped the edge, and a stage waiting for a plan revision let
+            // its E2E stage run and merge ahead of it (harness:DSH-M5 Stage 1.3,
+            // PR #627, 2026-12-08). An unpaused row of the same name still wins.
+            .Where(w => w.Status != "cancelled" && w.Status != WorkstreamStatuses.Historic)
             .GroupBy(w => w.Name, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key, g => g.First().Id, StringComparer.OrdinalIgnoreCase);
+            .ToDictionary(g => g.Key, g => (g.FirstOrDefault(w => w.Status != "paused") ?? g.First()).Id, StringComparer.OrdinalIgnoreCase);
         var depsByWs = fkDeps
             .GroupBy(d => d.WorkstreamId, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => new HashSet<string>(g.Select(d => d.DependsOnId), StringComparer.Ordinal),
@@ -2623,6 +2653,25 @@ public sealed class StorySpawnOrchestrator
             // has run against the post-merge tip before the
             // downstream worktree is created. ~15-30s slower pipeline,
             // zero stale-base races.
+            // Waiting for a stage's E2E also waits for the stage itself: the E2E
+            // stage tests what the stage builds, and one that ran ahead of its stage
+            // (Stage 1.3 above) must not let the next stages start on code that is
+            // not on the base branch yet (harness:DSH-M5 Stage 3.4).
+            if (depsByWs.TryGetValue(w.Id, out var withStages) && withStages.Count > 0)
+            {
+                foreach (var e2eDep in withStages.ToList())
+                {
+                    var depRow = workstreams.FirstOrDefault(ww => ww.Id == e2eDep);
+                    var anchor = depRow?.PlanAnchor?.Split('@')[0];
+                    if (anchor is null || !anchor.EndsWith(CrewStoryArtifactStrategy.QaE2eAnchorSuffix, StringComparison.Ordinal)) continue;
+                    var stageAnchor = anchor[..^CrewStoryArtifactStrategy.QaE2eAnchorSuffix.Length];
+                    var stageRow = workstreams.FirstOrDefault(ww => ww.Id != w.Id
+                        && ww.Status is not "cancelled" and not WorkstreamStatuses.Historic
+                        && string.Equals(ww.PlanAnchor?.Split('@')[0], stageAnchor, StringComparison.Ordinal));
+                    if (stageRow is not null) withStages.Add(stageRow.Id);
+                }
+            }
+
             if (depsByWs.TryGetValue(w.Id, out var depIds) && depIds.Count > 0)
             {
                 // Phase 63 — "historic" and "cancelled" deps are treated
@@ -2839,7 +2888,14 @@ public sealed class StorySpawnOrchestrator
         var changedFlag = 0;
         // Shared by the runs every tick starts for this spawn: a tick no
         // longer waits for its runs, so a per-tick semaphore would not cap them.
-        var semaphore = this.implSlots.GetOrAdd(spawn.Id, _ => new SemaphoreSlim(MaxImplRunsPerSpawn, MaxImplRunsPerSpawn));
+        // The operator sets the cap per story; a change reaches the slots here, at
+        // the next tick. Stages resumed after a stop (Retry, or a merged plan
+        // revision) take the next free slot ahead of the others.
+        var cap = ImplRunCapFor(spawn);
+        var slots = this.implSlots.GetOrAdd(spawn.Id, _ => new ImplRunSlots(cap));
+        slots.SetCapacity(cap);
+        var resumedIds = await ImplSpawnGuard.ResumedAfterStopAsync(
+            db, readyList.Select(i => i.ws.Id).ToList(), ct);
         // Phase 49 follow-up — agent assignment lock. Serialises the
         // "load busy set → pick pair → save AgentsJson" critical section
         // across parallel tasks so two concurrent workstreams don't read
@@ -2848,7 +2904,7 @@ public sealed class StorySpawnOrchestrator
         // is short (DB read + in-memory pick + DB write ≈ <50 ms).
         var pickLock = this.pickLocks.GetOrAdd(spawn.Id, _ => new SemaphoreSlim(1, 1));
         var waits = new List<Task>();
-        foreach (var item in readyList)
+        foreach (var item in readyList.OrderByDescending(i => resumedIds.Contains(i.ws.Id)))
         {
             if (this.StartWorkstreamRun(item.ws.Id, "impl run", () => RunImplAsync(item), out var wait))
             {
@@ -2863,7 +2919,7 @@ public sealed class StorySpawnOrchestrator
 
         async Task RunImplAsync((WorkstreamRow ws, string baseBranch, int wsPoints) item)
         {
-            await semaphore.WaitAsync(ct);
+            await slots.AcquireAsync(resumedIds.Contains(item.ws.Id), ct);
             // Emit the spawn-started marker BEFORE any orchestrator work so
             // the in-flight guard sees this attempt even if the failure
             // happens during worktree setup / target discovery (i.e. before
@@ -3378,7 +3434,7 @@ public sealed class StorySpawnOrchestrator
             }
             finally
             {
-                semaphore.Release();
+                slots.Release();
             }
         }
     }
