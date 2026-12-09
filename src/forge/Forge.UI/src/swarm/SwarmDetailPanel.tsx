@@ -19,6 +19,8 @@ import type { Pr } from '@/types';
 import { DocumentPane } from './DocumentPane';
 import { DocConversationPane } from './DocConversationPane';
 import { WorkstreamConversationPane } from './WorkstreamConversationPane';
+import { WorkstreamPlanBanner } from './WorkstreamPlanBanner';
+import { orderColumns } from './dagOrder';
 import { OpenQuestionsWizard } from './OpenQuestionsWizard';
 import { WorktreePane } from './WorktreePane';
 import { WorkItemRulesSection } from './WorkItemRulesSection';
@@ -217,6 +219,8 @@ export function SwarmDetailPanel({ mode, detail, artifacts, selection, tab, onTa
             <WorkstreamConversationPane
               workstreamId={selection.id}
               wsStatus={detail.workstreams.find((w) => w.id === selection.id)?.status}
+              cancelReason={detail.workstreams.find((w) => w.id === selection.id)?.cancelReason}
+              amendsWorkstreamId={detail.workstreams.find((w) => w.id === selection.id)?.amendsWorkstreamId}
             />
           ) : tab === 'conv' && (
             <Placeholder
@@ -1407,6 +1411,13 @@ function AgentOverviewPane({ detail, selection, workItemId }: AgentOverviewProps
 
   return (
     <div style={{ padding: 16, overflow: 'auto' }}>
+      {wsRowForOverview && (
+        <WorkstreamPlanBanner
+          status={wsRowForOverview.status}
+          cancelReason={wsRowForOverview.cancelReason}
+          amendsWorkstreamId={wsRowForOverview.amendsWorkstreamId}
+        />
+      )}
       <AttachmentBadges attachments={detail.spawn.attachments} />
       {/* Agent pair — centered */}
       <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: 16, marginBottom: 16 }}>
@@ -2299,30 +2310,19 @@ function layoutPhase(items: StorySpawnDetail['workstreams']): PhaseLayout {
   const implItems = items.filter((i) => !isQaE2e(i));
   const qaByImpl = qaE2eByImplId(items);
 
-  const ids = new Set(implItems.map((i) => i.id));
   const byId = new Map(implItems.map((i) => [i.id, i]));
-  const depths = new Map<string, number>();
 
-  function getDepth(id: string, visiting: Set<string>): number {
-    const cached = depths.get(id);
-    if (cached !== undefined) return cached;
-    if (visiting.has(id)) return 0; // cycle guard
-    visiting.add(id);
-    const item = byId.get(id);
-    if (!item) return 0;
-    const intra = (item.deps ?? []).filter((d) => ids.has(d));
-    if (intra.length === 0) { depths.set(id, 0); return 0; }
-    const d = 1 + Math.max(0, ...intra.map((dep) => getDepth(dep, visiting)));
-    depths.set(id, d);
-    return d;
-  }
-  for (const it of implItems) getDepth(it.id, new Set());
-
-  const maxDepth = Math.max(0, ...Array.from(depths.values()));
-  const cols: Array<typeof implItems> = [];
-  for (let d = 0; d <= maxDepth; d++) {
-    cols.push(implItems.filter((i) => (depths.get(i.id) ?? 0) === d));
-  }
+  // A dependency on a stage's E2E card counts as one on its impl card (they
+  // share a slot), and each column is ordered to cut connector crossings,
+  // with an amend right after the stage it amends (./dagOrder).
+  const implOfQa = new Map<string, string>();
+  qaByImpl.forEach((qa, implId) => implOfQa.set(qa.id, implId));
+  const orderedCols = orderColumns(
+    implItems.map((i) => ({ id: i.id, deps: i.deps ?? [], amendsId: i.amendsWorkstreamId ?? null })),
+    implOfQa,
+  );
+  const maxDepth = Math.max(0, orderedCols.length - 1);
+  const cols: Array<typeof implItems> = orderedCols.map((col) => col.map((id) => byId.get(id)!).filter(Boolean));
 
   // First pass — per depth, compute the snake grid's row count, row
   // heights (so subsequent rows clear any qa-e2e tail of the previous

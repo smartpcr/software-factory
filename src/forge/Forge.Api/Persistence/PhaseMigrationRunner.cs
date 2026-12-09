@@ -53,6 +53,11 @@ public sealed class PhaseMigrationRunner
     /// </summary>
     public static readonly IReadOnlyList<int> ExecutionOrder = new[]
     {
+        // Phase 114 — workstreams.CancelReason / AmendsWorkstreamId /
+        // PlanScopeHash. Runs FIRST: the columns are in the WorkstreamRow EF
+        // model and Phase 38 materializes WorkstreamRow. Additive nullable
+        // columns, table-existence guarded, no ordering dependency.
+        114,
         // Phase 113 — crews.GeneratorEffort / EvaluatorEffort. Runs FIRST: the
         // columns are in the CrewRow EF model and Phase 22 materializes
         // CrewRow, so they must exist before it. Additive nullable columns,

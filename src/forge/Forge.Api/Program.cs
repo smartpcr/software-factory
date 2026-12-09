@@ -696,6 +696,8 @@ builder.Services.AddSingleton<Forge.Api.Services.Stories.StorySpawnOrchestrator>
 builder.Services.AddSingleton<Forge.Api.Services.Stories.SpawnDependencyScheduler>();
 // Phase 42 — keeps WorkstreamRow/WorkItemRow in lockstep with implementation-plan.md.
 builder.Services.AddSingleton<Forge.Api.Services.Stories.PlanReconciler>();
+// Operator-reviewed revisions of implementation-plan.md on the base branch.
+builder.Services.AddScoped<Forge.Api.Services.Stories.PlanRevisionService>();
 // A park answer that waits for product work nobody owns adds that stage to the plan.
 builder.Services.AddSingleton<Forge.Api.Services.Stories.ParkStageService>();
 if (enableBackground) builder.Services.AddHostedService(sp => sp.GetRequiredService<Forge.Api.Services.Stories.SpawnDependencyScheduler>());

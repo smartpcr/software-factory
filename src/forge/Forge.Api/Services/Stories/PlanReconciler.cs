@@ -72,14 +72,33 @@ public sealed class PlanReconciler
         int MarkedHistoric,
         int SplitForDelta,
         int NoOp,
-        bool ArtifactWritten);
+        bool ArtifactWritten)
+    {
+        /// <summary>
+        /// Plan changes this pass held for the operator (see <c>holdStartedRevisions</c>):
+        /// started workstreams whose stage scope changed, and started workstreams whose
+        /// stage was removed. <see cref="PlanRevisionService"/> lists and applies them.
+        /// </summary>
+        public int PendingRevision { get; init; }
+    }
 
     /// <summary>
     /// Reconcile a single spawn. Idempotent and safe to call concurrently
     /// per-spawn (DB writes are serialised by EF's change tracker; the git
     /// commit at the end is serialised per-branch by <see cref="IStoryGitOps"/>).
     /// </summary>
-    public async Task<ReconciliationReport?> ReconcileAsync(string spawnId, CancellationToken ct = default)
+    /// <param name="spawnId">The spawn to reconcile.</param>
+    /// <param name="ct">Cancellation.</param>
+    /// <param name="holdStartedRevisions">
+    /// When the plan is read from the base branch, leave a scope change to a started
+    /// workstream (and the removal of a started workstream's stage) for the operator
+    /// to review and apply through <see cref="PlanRevisionService"/>, instead of
+    /// rewriting its brief or cancelling it silently. The scheduler's periodic pass and
+    /// Restart hold; Forge's own plan revisions and the manual reconcile apply at once.
+    /// New stages are always added, and stages not started yet always take the change.
+    /// </param>
+    public async Task<ReconciliationReport?> ReconcileAsync(
+        string spawnId, CancellationToken ct = default, bool holdStartedRevisions = false)
     {
         using var scope = this.services.CreateScope();
         var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
@@ -192,25 +211,6 @@ public sealed class PlanReconciler
 
         var planByAnchor = planStages.ToDictionary(s => s.Anchor, StringComparer.Ordinal);
 
-        var added = 0;
-        var updated = 0;
-        var droppedNotStarted = 0;
-        var cancelledInFlight = 0;
-        var markedHistoric = 0;
-        var splitForDelta = 0;
-        var noop = 0;
-
-        var maxSort = await db.Workstreams.Select(w => (int?)w.Sort).MaxAsync(ct) ?? -1;
-
-        // Pass 1 — anchors in plan: insert / update / split.
-        foreach (var stage in planStages)
-        {
-            if (active.TryGetValue(stage.Anchor, out var row))
-            {
-                if (string.Equals(row.PlanContentHash, stage.ContentHash, StringComparison.Ordinal))
-                {
-                    // Phase 46 — even on a no-op content-hash match, refresh
-                    // DepsJson + PhaseAnchor when null so the columns
         // Paused rows stay out of the diff below (never cancelled, dropped or split),
         // but they resume on the plan in force: a stage waiting for a plan revision is
         // resumed as soon as it merges, so refresh its dependencies and brief here, or
@@ -236,6 +236,28 @@ public sealed class PlanReconciler
             }
         }
 
+        var added = 0;
+        var updated = 0;
+        var droppedNotStarted = 0;
+        var cancelledInFlight = 0;
+        var markedHistoric = 0;
+        var splitForDelta = 0;
+        var noop = 0;
+        var pendingRevision = 0;
+        var hold = holdStartedRevisions && fromBase;
+        var removedReason = RemovedReason(fromBase ? spawnBase : planBranch);
+
+        var maxSort = await db.Workstreams.Select(w => (int?)w.Sort).MaxAsync(ct) ?? -1;
+
+        // Pass 1 — anchors in plan: insert / update / split.
+        foreach (var stage in planStages)
+        {
+            if (active.TryGetValue(stage.Anchor, out var row))
+            {
+                if (string.Equals(row.PlanContentHash, stage.ContentHash, StringComparison.Ordinal))
+                {
+                    // Phase 46 — even on a no-op content-hash match, refresh
+                    // DepsJson + PhaseAnchor when null so the columns
                     // backfill incrementally on legacy rows the migration
                     // didn't catch (e.g. WorkstreamRow created by the
                     // pre-Phase-46 manual API path).
@@ -246,6 +268,18 @@ public sealed class PlanReconciler
 
                 // Hash differs → scope edit. Branch on row state.
                 var rowState = await this.ClassifyAsync(control, db, row, ct);
+                if (hold && rowState == RowState.InFlight && await HasRunAsync(db, row, ct)
+                    && await ScopeChangedAsync(db, row, StageDescription(stage), ct))
+                {
+                    // A started stage whose scope was revised on the base branch: the
+                    // operator reviews and applies it (PlanRevisionService), which also
+                    // tells the stage and resumes it if it stalled. Its dependencies
+                    // still follow the plan; they only gate a start.
+                    SyncDepsAndAnchor(row, stage, resolvedDeps);
+                    pendingRevision++;
+                    continue;
+                }
+
                 if (rowState == RowState.Shipped && fromBase)
                 {
                     // On the base branch a shipped stage's text is edited by the
@@ -277,6 +311,7 @@ public sealed class PlanReconciler
                     row.Name = stage.Name;
                     row.Summary = StageSummary(stage);
                     row.PlanContentHash = stage.ContentHash;
+                    row.PlanScopeHash = PlanScope.Hash(StageDescription(stage));
                     SyncDepsAndAnchor(row, stage, resolvedDeps);
                     UpdateMatchingWorkItem(control, db, row.Id, wi =>
                     {
@@ -319,12 +354,34 @@ public sealed class PlanReconciler
                     continue;
                 }
 
+                // Held for the operator, like a started impl stage above.
+                var qaState = await this.ClassifyAsync(control, db, qaRow, ct);
+                if (hold && qaState == RowState.InFlight && await HasRunAsync(db, qaRow, ct)
+                    && await ScopeChangedAsync(db, qaRow, QaE2eStageDescription(stage), ct))
+                {
+                    SyncQaE2eDepsAndAnchor(qaRow, stage, resolvedDeps);
+                    pendingRevision++;
+                    continue;
+                }
+
+                // A finished E2E row read from the base keeps the brief it ran
+                // on: a later scope change is offered as an amend workstream
+                // (PlanRevisionService), never written into the finished row.
+                if (qaState == RowState.Shipped && fromBase)
+                {
+                    qaRow.PlanContentHash = stage.ContentHash;
+                    SyncQaE2eDepsAndAnchor(qaRow, stage, resolvedDeps);
+                    updated++;
+                    continue;
+                }
+
                 // Scope edit on the parent stage → re-sync qa-e2e brief
                 // and deps. We never split qa-e2e rows (no shipped/historic
                 // delta path); the row is regenerated content-wise on
                 // every plan change.
                 qaRow.Summary = QaE2eStageSummary(stage);
                 qaRow.PlanContentHash = stage.ContentHash;
+                qaRow.PlanScopeHash = PlanScope.Hash(QaE2eStageDescription(stage));
                 SyncQaE2eDepsAndAnchor(qaRow, stage, resolvedDeps);
                 UpdateMatchingWorkItem(control, db, qaRow.Id, wi =>
                 {
@@ -378,6 +435,13 @@ public sealed class PlanReconciler
 
         foreach (var row in orphanedAnchored.Concat(legacyUnanchored))
         {
+            // An amend workstream is not a plan stage (its anchor is
+            // `{stage}@amend-{n}`); it lives until it finishes or is cancelled.
+            if (!string.IsNullOrEmpty(row.AmendsWorkstreamId))
+            {
+                continue;
+            }
+
             var rowState = await this.ClassifyAsync(control, db, row, ct);
             switch (rowState)
             {
@@ -386,17 +450,29 @@ public sealed class PlanReconciler
                     markedHistoric++;
                     break;
 
+                case RowState.InFlight when hold:
+                    // Stopping started work is the operator's call: the plan
+                    // revision review lists it with Cancel pre-selected.
+                    pendingRevision++;
+                    break;
+
                 case RowState.InFlight:
                     await this.CancelInFlightAsync(control, db, row, ct);
+                    row.CancelReason = removedReason;
                     cancelledInFlight++;
                     break;
 
                 case RowState.NotStarted:
                     await this.DropNotStartedAsync(control, db, row, ct);
+                    row.CancelReason = removedReason;
                     droppedNotStarted++;
                     break;
             }
         }
+
+        // Amend workstreams (PlanRevisionService) take their place in the graph:
+        // after the passes above rewrote DepsJson from the plan, link them in again.
+        LinkAmendments(db.Workstreams.Local.Where(w => w.StorySpawnId == spawn.Id));
 
         // Persist DB writes before the artifact commit so a git failure
         // doesn't leave the DB in a half-state.
@@ -471,13 +547,16 @@ public sealed class PlanReconciler
             MarkedHistoric: markedHistoric,
             SplitForDelta: splitForDelta,
             NoOp: noop,
-            ArtifactWritten: artifactWritten);
+            ArtifactWritten: artifactWritten)
+        {
+            PendingRevision = pendingRevision,
+        };
 
-        if (added + updated + droppedNotStarted + cancelledInFlight + markedHistoric + splitForDelta > 0)
+        if (added + updated + droppedNotStarted + cancelledInFlight + markedHistoric + splitForDelta + pendingRevision > 0)
         {
             this.logger?.LogInformation(
-                "Reconcile {SpawnId}: +{Added} ~{Updated} -{Drop} cancel={Cancel} historic={Historic} split={Split} noop={NoOp}",
-                spawnId, added, updated, droppedNotStarted, cancelledInFlight, markedHistoric, splitForDelta, noop);
+                "Reconcile {SpawnId}: +{Added} ~{Updated} -{Drop} cancel={Cancel} historic={Historic} split={Split} noop={NoOp} pending={Pending}",
+                spawnId, added, updated, droppedNotStarted, cancelledInFlight, markedHistoric, splitForDelta, noop, pendingRevision);
 
             if (hub is not null)
             {
@@ -549,6 +628,7 @@ public sealed class PlanReconciler
             StorySpawnId = spawn.Id,
             PlanAnchor = stage.Anchor,
             PlanContentHash = stage.ContentHash,
+            PlanScopeHash = PlanScope.Hash(StageDescription(stage)),
             DepsJson = depsJson,
             PhaseAnchor = phaseAnchor,
         });
@@ -634,6 +714,7 @@ public sealed class PlanReconciler
             StorySpawnId = spawn.Id,
             PlanAnchor = qaAnchor,
             PlanContentHash = stage.ContentHash,
+            PlanScopeHash = PlanScope.Hash(QaE2eStageDescription(stage)),
             DepsJson = depsJson,
             PhaseAnchor = phaseAnchor,
             Category = WorkstreamCategories.QaE2e,
@@ -703,7 +784,7 @@ public sealed class PlanReconciler
     /// stage: <c>[impl-sibling-title, …resolver.CrossStageE2eDeps]</c>,
     /// deduped against the impl sibling and stable in plan order.
     /// </summary>
-    private static List<string> BuildQaE2eDeps(
+    internal static List<string> BuildQaE2eDeps(
         PlanParser.CanonicalStage stage,
         IReadOnlyDictionary<string, DecompositionDepsResolver.ResolvedStageDeps> resolvedDeps)
     {
@@ -726,7 +807,7 @@ public sealed class PlanReconciler
     /// docs/forge/e2e.md Stage 3.1 — short summary string for a qa-e2e
     /// WorkstreamRow.Summary. Mirrors <c>StageSummary</c>'s shape.
     /// </summary>
-    private static string QaE2eStageSummary(PlanParser.CanonicalStage stage) =>
+    internal static string QaE2eStageSummary(PlanParser.CanonicalStage stage) =>
         $"E2E for Stage {stage.PhaseNumber}.{stage.StageNumber}: Gherkin + step-defs + e2e run "
             + $"covering {stage.TestScenarios.Count} acceptance "
             + (stage.TestScenarios.Count == 1 ? "scenario." : "scenarios.");
@@ -736,7 +817,7 @@ public sealed class PlanReconciler
     /// qa-e2e WorkItem's DescriptionMd. The QA / engineer agents read this
     /// at iter-build time to know which scenarios they're implementing.
     /// </summary>
-    private static string QaE2eStageDescription(PlanParser.CanonicalStage stage)
+    internal static string QaE2eStageDescription(PlanParser.CanonicalStage stage)
     {
         var sb = new System.Text.StringBuilder();
         sb.Append("E2E tests for Stage ").Append(stage.PhaseNumber).Append('.').Append(stage.StageNumber)
@@ -788,6 +869,132 @@ public sealed class PlanReconciler
         }
     }
 
+    /// <summary>
+    /// The scope this workstream last took on: <see cref="WorkstreamRow.PlanScopeHash"/>,
+    /// or for a row created before that column, the scope of its work item's brief.
+    /// </summary>
+    internal static async Task<string> TakenScopeAsync(ProductDbContext db, WorkstreamRow row, CancellationToken ct)
+    {
+        if (!string.IsNullOrEmpty(row.PlanScopeHash))
+        {
+            return row.PlanScopeHash;
+        }
+
+        var brief = await db.WorkItems.AsNoTracking()
+            .Where(w => w.Id == row.Id)
+            .Select(w => w.DescriptionMd)
+            .FirstOrDefaultAsync(ct);
+        return PlanScope.Hash(brief);
+    }
+
+    /// <summary>Whether the workstream ran an iteration (a restarted row has not: it takes the current brief).</summary>
+    private static Task<bool> HasRunAsync(ProductDbContext db, WorkstreamRow row, CancellationToken ct) =>
+        db.Deliverables.AsNoTracking().AnyAsync(d => d.WorkItemId == row.Id, ct);
+
+    private static async Task<bool> ScopeChangedAsync(ProductDbContext db, WorkstreamRow row, string brief, CancellationToken ct) =>
+        !string.Equals(await TakenScopeAsync(db, row, ct), PlanScope.Hash(brief), StringComparison.Ordinal);
+
+    /// <summary>
+    /// Put amend workstreams (<see cref="WorkstreamRow.AmendsWorkstreamId"/>) into the
+    /// dependency graph, which is keyed by workstream title (<see cref="WorkstreamRow.DepsJson"/>):
+    /// <list type="bullet">
+    /// <item>an amend depends on what its finished original depends on, plus the amends
+    /// of those upstream stages, so amends run in the plan's order;</item>
+    /// <item>every workstream that depends on an amended stage also depends on its
+    /// amends, so a stage not started yet builds on the amended code. A started one
+    /// is not stopped: a dependency gates only a start.</item>
+    /// </list>
+    /// A cancelled amend drops out. Idempotent: rows whose deps would not change are
+    /// not written. Returns the number of rows whose DepsJson changed.
+    /// </summary>
+    internal static int LinkAmendments(IEnumerable<WorkstreamRow> rows)
+    {
+        var live = rows
+            .Where(w => w.Status != "cancelled" && w.Status != WorkstreamStatuses.Historic)
+            .GroupBy(w => w.Id, StringComparer.Ordinal)
+            .Select(g => g.First())
+            .ToList();
+        var byId = live.ToDictionary(w => w.Id, StringComparer.Ordinal);
+        var amendsByOriginalName = live
+            .Where(w => !string.IsNullOrEmpty(w.AmendsWorkstreamId) && byId.ContainsKey(w.AmendsWorkstreamId!))
+            .GroupBy(w => byId[w.AmendsWorkstreamId!].Name, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.OrderBy(a => a.Sort).Select(a => a.Name).ToList(), StringComparer.OrdinalIgnoreCase);
+        if (amendsByOriginalName.Count == 0)
+        {
+            return 0;
+        }
+
+        var changed = 0;
+        foreach (var w in live)
+        {
+            string? source;
+            if (!string.IsNullOrEmpty(w.AmendsWorkstreamId))
+            {
+                if (!byId.TryGetValue(w.AmendsWorkstreamId!, out var original))
+                {
+                    continue;
+                }
+
+                source = original.DepsJson;
+            }
+            else
+            {
+                source = w.DepsJson;
+            }
+
+            var deps = ParseDeps(source);
+            var linked = new List<string>(deps);
+            foreach (var dep in deps)
+            {
+                if (!amendsByOriginalName.TryGetValue(dep, out var amends))
+                {
+                    continue;
+                }
+
+                foreach (var amend in amends)
+                {
+                    if (!string.Equals(amend, w.Name, StringComparison.OrdinalIgnoreCase)
+                        && !linked.Contains(amend, StringComparer.OrdinalIgnoreCase))
+                    {
+                        linked.Add(amend);
+                    }
+                }
+            }
+
+            var json = linked.Count > 0 ? JsonSerializer.Serialize(linked) : null;
+            if (!string.Equals(w.DepsJson, json, StringComparison.Ordinal))
+            {
+                w.DepsJson = json;
+                changed++;
+            }
+        }
+
+        return changed;
+    }
+
+    private static List<string> ParseDeps(string? depsJson)
+    {
+        if (string.IsNullOrWhiteSpace(depsJson))
+        {
+            return new List<string>();
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<List<string>>(depsJson)?
+                .Where(d => !string.IsNullOrWhiteSpace(d))
+                .ToList() ?? new List<string>();
+        }
+        catch (JsonException)
+        {
+            return new List<string>();
+        }
+    }
+
+    /// <summary>Cancel reason for a workstream whose stage left the plan read from <paramref name="source"/>.</summary>
+    internal static string RemovedReason(string source) =>
+        $"Its stage is no longer in implementation-plan.md (as read from {source} on {DateTimeOffset.UtcNow:yyyy-MM-dd HH:mm} UTC).";
+
     private async Task<RowState> ClassifyAsync(ControlDbContext control, ProductDbContext db, WorkstreamRow row, CancellationToken ct)
     {
         // Shipped: any linked PR is in the merged column, or status is a
@@ -813,7 +1020,9 @@ public sealed class PlanReconciler
             .AnyAsync(q => q.WorkItemId == row.Id && q.State != "completed" && q.State != "cancelled", ct);
         if (hasLiveQueue) return RowState.InFlight;
 
-        if (row.Status is "active" or "review") return RowState.InFlight;
+        // A stalled row has run at least once (it stalls on a gate, a verdict or an
+        // operator step); it is started work, not a row that can be dropped quietly.
+        if (row.Status is "active" or "review" or WorkstreamStatuses.Stalled) return RowState.InFlight;
         return RowState.NotStarted;
     }
 
@@ -873,7 +1082,7 @@ public sealed class PlanReconciler
         row.Status = "cancelled";
     }
 
-    private static string StageSummary(PlanParser.CanonicalStage stage)
+    internal static string StageSummary(PlanParser.CanonicalStage stage)
     {
         var stepCount = stage.Steps.Count;
         return stepCount == 0
@@ -881,7 +1090,7 @@ public sealed class PlanReconciler
             : $"{stage.Name} ({stepCount} step{(stepCount == 1 ? string.Empty : "s")})";
     }
 
-    private static string StageDescription(PlanParser.CanonicalStage stage)
+    internal static string StageDescription(PlanParser.CanonicalStage stage)
     {
         var sb = new System.Text.StringBuilder();
         sb.Append("Implements Stage ").Append(stage.PhaseNumber).Append('.').Append(stage.StageNumber)
@@ -907,7 +1116,7 @@ public sealed class PlanReconciler
         return sb.ToString();
     }
 
-    private static string WorkstreamIdFor(string storyId, string anchor)
+    internal static string WorkstreamIdFor(string storyId, string anchor)
     {
         var safeStory = StoryPaths.Safe(storyId);
         var anchorSlug = anchor.Replace('/', '-').Replace('@', '-');
@@ -921,25 +1130,45 @@ public sealed class PlanReconciler
         IReadOnlyDictionary<string, PlanParser.CanonicalStage> planByAnchor,
         CancellationToken ct)
     {
-        // Emit one entry per ACTIVE workstream in plan order so the artifact
-        // mirrors what the implementation will execute against. Historic /
-        // cancelled rows are excluded — they're audit, not work.
         var rows = await db.Workstreams
             .AsNoTracking()
-            .Where(w => w.StorySpawnId == spawnId
-                     && w.Status != WorkstreamStatuses.Historic
-                     && w.Status != "cancelled"
-                     && w.Status != "paused")
+            .Where(w => w.StorySpawnId == spawnId)
             .ToListAsync(ct);
+        return BuildArtifactJson(rows, planByAnchor.Keys.ToList());
+    }
 
-        var orderedAnchors = planByAnchor.Keys.ToList();
-        var anchorIndex = orderedAnchors
-            .Select((a, i) => (a, i))
-            .ToDictionary(x => x.a, x => x.i, StringComparer.Ordinal);
+    /// <summary>
+    /// The decomposition artifact (<c>workstreams.yaml</c>, stored as
+    /// <see cref="StorySpawnRow.DecompositionJson"/>) built from the workstream rows.
+    /// Phase 114: workstreams are append-only, so every row is listed, cancelled and
+    /// historic ones included with their status and <c>cancelReason</c>; each entry
+    /// carries its dependency titles and phase (the view's dependency graph), and an
+    /// amend names the workstream it amends. Order follows the plan: each stage, then
+    /// its E2E workstream, then its amends, then superseded rows; rows of stages the
+    /// plan no longer has come last. <see cref="Endpoints.StoriesEndpoints"/> builds it
+    /// on every read of the spawn, so the file is current whenever a workstream is
+    /// added, cancelled or changes status, not only after a reconcile.
+    /// </summary>
+    /// <param name="rows">Every workstream of the spawn.</param>
+    /// <param name="stageOrder">Stage anchors in plan order.</param>
+    internal static string BuildArtifactJson(IReadOnlyList<WorkstreamRow> rows, IReadOnlyList<string> stageOrder)
+    {
+        var anchorIndex = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (var i = 0; i < stageOrder.Count; i++)
+        {
+            anchorIndex.TryAdd(StageAnchorOf(stageOrder[i]), i);
+        }
+
+        int Rank(WorkstreamRow r)
+        {
+            if (r.Status is "cancelled" or WorkstreamStatuses.Historic) return 4;
+            if (!string.IsNullOrEmpty(r.AmendsWorkstreamId)) return r.Category == WorkstreamCategories.QaE2e ? 3 : 2;
+            return r.Category == WorkstreamCategories.QaE2e ? 1 : 0;
+        }
 
         var ordered = rows
-            .OrderBy(r => r.PlanAnchor is null ? int.MaxValue
-                : anchorIndex.TryGetValue(r.PlanAnchor, out var idx) ? idx : int.MaxValue)
+            .OrderBy(r => r.PlanAnchor is not null && anchorIndex.TryGetValue(StageAnchorOf(r.PlanAnchor), out var idx) ? idx : int.MaxValue)
+            .ThenBy(Rank)
             .ThenBy(r => r.Sort)
             .ToList();
 
@@ -948,19 +1177,77 @@ public sealed class PlanReconciler
             title = r.Name,
             description = r.Summary,
             anchor = r.PlanAnchor,
+            phaseAnchor = r.PhaseAnchor,
             contentHash = r.PlanContentHash,
             workstreamId = r.Id,
             branch = r.Branch,
             status = r.Status,
+            deps = ParseDeps(r.DepsJson),
             // docs/forge/e2e.md Stage 1.2 — preserve qa-e2e on reconcile so
             // the regenerated workstreams.yaml still tags trailing-QA rows.
             // Impl rows serialise as null and the YAML serializer's
             // OmitNull handling drops the key so the operator's diff stays
             // quiet for the common case.
             category = r.Category == WorkstreamCategories.Impl ? null : r.Category,
+            cancelReason = r.Status == "cancelled" ? r.CancelReason : null,
+            amends = r.AmendsWorkstreamId,
         }).ToList();
 
         return JsonSerializer.Serialize(artifact, JsonOpts);
+    }
+
+    /// <summary>
+    /// Stage anchors in the order a stored artifact (<see cref="BuildArtifactJson"/>,
+    /// written by a reconcile in plan order) lists them. Empty when there is none.
+    /// </summary>
+    internal static IReadOnlyList<string> StageOrderOf(string? artifactJson)
+    {
+        var order = new List<string>();
+        if (string.IsNullOrWhiteSpace(artifactJson))
+        {
+            return order;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(artifactJson);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array)
+            {
+                return order;
+            }
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var entry in doc.RootElement.EnumerateArray())
+            {
+                if (entry.ValueKind == JsonValueKind.Object
+                    && entry.TryGetProperty("anchor", out var a)
+                    && a.ValueKind == JsonValueKind.String
+                    && a.GetString() is { Length: > 0 } anchor
+                    && seen.Add(StageAnchorOf(anchor)))
+                {
+                    order.Add(StageAnchorOf(anchor));
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // An unreadable stored copy only loses the order; rows fall back to Sort.
+        }
+
+        return order;
+    }
+
+    /// <summary>
+    /// The plan stage an anchor belongs to: drops a qa-e2e <c>/e2e</c> suffix and an
+    /// <c>@…</c> suffix (a split's content hash or an amend's <c>@amend-{n}</c>).
+    /// </summary>
+    internal static string StageAnchorOf(string anchor)
+    {
+        var a = anchor.EndsWith(CrewStoryArtifactStrategy.QaE2eAnchorSuffix, StringComparison.Ordinal)
+            ? anchor[..^CrewStoryArtifactStrategy.QaE2eAnchorSuffix.Length]
+            : anchor;
+        var at = a.IndexOf('@');
+        return at > 0 ? a[..at] : a;
     }
 
     /// <summary>

@@ -28,6 +28,7 @@ import { ToolsPane } from './ToolsPane';
 import { OperatorPane } from './OperatorPane';
 import { TrajectoryView } from '@/views/trajectory/TrajectoryView';
 import { ViewModeToggle, useConversationViewMode } from '@/views/trajectory/ViewModeToggle';
+import { WorkstreamPlanBanner } from './WorkstreamPlanBanner';
 
 interface Props {
   /** Workstream id (also the workItemId emitted on the task.{wid} channel by
@@ -37,6 +38,10 @@ interface Props {
    *  but executionStatus is still "live"/"queued", the loop has actually
    *  halted and the buttons should reflect that. */
   wsStatus?: string;
+  /** Phase 114 — why a cancelled workstream was cancelled. */
+  cancelReason?: string | null;
+  /** Phase 114 — the finished workstream an amend workstream amends. */
+  amendsWorkstreamId?: string | null;
 }
 
 /**
@@ -49,7 +54,7 @@ interface Props {
  *   - deliverables[] (one per gen↔eval iteration; drives Summary mode)
  *   - generator / evaluator agent + crew + model fields (drives the pair bar)
  */
-export function WorkstreamConversationPane({ workstreamId, wsStatus }: Props) {
+export function WorkstreamConversationPane({ workstreamId, wsStatus, cancelReason, amendsWorkstreamId }: Props) {
   const live = useTaskLive(workstreamId);
   const snapshot = live?.snapshot ?? null;
   const transcript = live?.transcript ?? [];
@@ -402,6 +407,7 @@ export function WorkstreamConversationPane({ workstreamId, wsStatus }: Props) {
 
   return (
     <div className="doc-conv">
+      <WorkstreamPlanBanner status={wsStatus} cancelReason={cancelReason} amendsWorkstreamId={amendsWorkstreamId} />
       {verdictLooksStalled && !isLive && (
         <div
           role="alert"

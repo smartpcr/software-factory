@@ -505,6 +505,68 @@ export interface StorySpawnWorkstreamSummary {
    * legacy rows that predate Phase 79Migration is `"impl"`.
    */
   category?: string | null;
+  /**
+   * Phase 114 — why a `cancelled` workstream was cancelled, in plain words
+   * (e.g. its stage left implementation-plan.md). Null on every other row.
+   * Shown as a badge on the phase card and in the detail view.
+   */
+  cancelReason?: string | null;
+  /**
+   * Phase 114 — for an amend workstream (added by a plan revision for a
+   * finished stage), the id of the finished workstream it amends.
+   */
+  amendsWorkstreamId?: string | null;
+}
+
+/** One line of a plan-revision scope diff: `-` removed, `+` added. */
+export interface PlanScopeDiffLine {
+  op: '-' | '+';
+  text: string;
+}
+
+/** A workstream an operator's plan revision affects, and what applying does to it. */
+export interface PlanRevisionImpact {
+  workstreamId: string;
+  name: string;
+  category: string;
+  status: string;
+  planAnchor?: string | null;
+  /** `notify` | `resume` | `amend` | `cancel` */
+  kind: 'notify' | 'resume' | 'amend' | 'cancel';
+  action: string;
+  defaultSelected: boolean;
+  stallReason?: string | null;
+  diff: PlanScopeDiffLine[];
+}
+
+/** A change the reconcile makes on its own, listed for information. */
+export interface PlanRevisionAutoChange {
+  workstreamId?: string | null;
+  name: string;
+  change: string;
+}
+
+/** GET /api/stories/{storyId}/spawn/plan-revision */
+export interface PlanRevisionPreview {
+  storyId: string;
+  baseBranch: string;
+  planPath: string;
+  planHash: string;
+  readAt: string;
+  impacted: PlanRevisionImpact[];
+  automatic: PlanRevisionAutoChange[];
+}
+
+/** POST /api/stories/{storyId}/spawn/plan-revision */
+export interface PlanRevisionApplyResult {
+  storyId: string;
+  notified: string[];
+  resumed: string[];
+  amended: string[];
+  amendWorkstreams: string[];
+  cancelled: string[];
+  markedReviewed: string[];
+  problems: string[];
 }
 
 export interface StorySpawnDetail {
@@ -542,6 +604,14 @@ export interface StorySpawnDecomposeWorkstream {
    * the offending card.
    */
   unresolvedDeps?: string[];
+  /** Phase 114 — the workstream's status, from the live rows (workstreams.yaml is built on read). */
+  status?: string;
+  /** Phase 114 — why a cancelled workstream was cancelled. */
+  cancelReason?: string | null;
+  /** Phase 114 — for an amend workstream, the id of the finished workstream it amends. */
+  amends?: string | null;
+  workstreamId?: string;
+  anchor?: string | null;
 }
 
 export interface StorySpawnArtifacts {
@@ -2079,6 +2149,31 @@ export const forgeApi = {
     return fetchJson(`/api/stories/${encodeURIComponent(storyId)}/spawn/artifacts/${encodeURIComponent(key)}/cancel`, {
       method: 'POST',
       headers: { 'X-Forge-User': writerHeader() },
+    });
+  },
+
+  /**
+   * GET /api/stories/{storyId}/spawn/plan-revision — read implementation-plan.md
+   * from the remote base branch and list the workstreams the operator's revision
+   * affects (running, stalled, finished, removed).
+   */
+  async getPlanRevision(storyId: string): Promise<PlanRevisionPreview> {
+    return fetchJson(`/api/stories/${encodeURIComponent(storyId)}/spawn/plan-revision`);
+  },
+
+  /**
+   * POST /api/stories/{storyId}/spawn/plan-revision — apply the reviewed revision
+   * to the picked workstreams. `planHash` is the preview's; the server refuses
+   * (409) when the plan changed since.
+   */
+  async applyPlanRevision(
+    storyId: string,
+    body: { planHash: string; selected: string[]; markOthersReviewed: boolean },
+  ): Promise<PlanRevisionApplyResult> {
+    return fetchJson(`/api/stories/${encodeURIComponent(storyId)}/spawn/plan-revision`, {
+      method: 'POST',
+      headers: { 'X-Forge-User': writerHeader() },
+      body: JSON.stringify(body),
     });
   },
 

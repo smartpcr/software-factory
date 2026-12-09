@@ -436,7 +436,10 @@ public sealed class SpawnDependencyScheduler : BackgroundService
                     PlanReconciler.ReconciliationReport? report = null;
                     await this.RunWithTimeoutAsync(
                         "PlanReconciler", spawnId, sid,
-                        async () => { report = await reconciler.ReconcileAsync(spawnId, ct); }, ct);
+                        // A revision to started work on the base branch waits for the
+                        // operator's review (PlanRevisionService); the tick only adds
+                        // new stages and updates stages not started yet.
+                        async () => { report = await reconciler.ReconcileAsync(spawnId, ct, holdStartedRevisions: true); }, ct);
                     this.reconcileBackoff.Record(spawnId, report, DateTimeOffset.UtcNow);
                 }
             }

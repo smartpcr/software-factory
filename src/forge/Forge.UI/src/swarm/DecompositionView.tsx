@@ -95,9 +95,17 @@ function groupByPhase(items: ParsedWorkstream[]): PhaseGroup[] {
  * next iteration should add either a dep or the start marker. We also
  * bubble up `unresolvedDeps` as a separate yellow banner.
  */
+/** Phase 114 — a cancelled or superseded entry stays listed (workstreams are
+ *  append-only) but never stands for a dependency: its live replacement may
+ *  share its title. */
+function isLive(w: StorySpawnDecomposeWorkstream): boolean {
+  return w.status !== 'cancelled' && w.status !== 'historic';
+}
+
 function detectFloating(ws: ParsedWorkstream, all: ParsedWorkstream[]): boolean {
+  if (!isLive(ws)) return false;
   const hasUpstream = (ws.deps ?? []).length > 0;
-  const hasDownstream = all.some((w) => (w.deps ?? []).includes(ws.title));
+  const hasDownstream = all.some((w) => isLive(w) && (w.deps ?? []).includes(ws.title));
   return !hasUpstream && !hasDownstream;
 }
 
@@ -126,6 +134,9 @@ function toYaml(items: StorySpawnDecomposeWorkstream[]): string {
     if (w.timeline) lines.push(`  timeline: ${yamlScalar(w.timeline)}`);
     if (w.estimatedEffort) lines.push(`  estimatedEffort: ${yamlScalar(w.estimatedEffort)}`);
     if (w.phaseAnchor) lines.push(`  phaseAnchor: ${yamlScalar(w.phaseAnchor)}`);
+    if (w.status) lines.push(`  status: ${yamlScalar(w.status)}`);
+    if (w.cancelReason) lines.push(`  cancelReason: ${yamlScalar(w.cancelReason)}`);
+    if (w.amends) lines.push(`  amends: ${yamlScalar(w.amends)}`);
     if (w.unresolvedDeps && w.unresolvedDeps.length > 0) {
       lines.push(`  unresolvedDeps:`);
       for (const d of w.unresolvedDeps) lines.push(`    - ${yamlScalar(d)}`);
@@ -364,11 +375,12 @@ function DecompositionCard({ ws, all }: { ws: ParsedWorkstream; all: ParsedWorks
   const upstream = useMemo(() => {
     const set = new Set(ws.deps ?? []);
     if (set.size === 0) return [] as ParsedWorkstream[];
-    return all.filter((w) => set.has(w.title));
+    return all.filter((w) => isLive(w) && set.has(w.title));
   }, [ws.deps, all]);
   const downstream = useMemo(() => {
-    return all.filter((w) => (w.deps ?? []).includes(ws.title));
-  }, [ws.title, all]);
+    if (!isLive(ws)) return [] as ParsedWorkstream[];
+    return all.filter((w) => isLive(w) && (w.deps ?? []).includes(ws.title));
+  }, [ws, all]);
   const isFloating = useMemo(() => detectFloating(ws, all), [ws, all]);
   const hasUnresolved = (ws.unresolvedDeps?.length ?? 0) > 0;
 
@@ -382,6 +394,11 @@ function DecompositionCard({ ws, all }: { ws: ParsedWorkstream; all: ParsedWorks
         )}
         {ws.timeline && <span className="decomp-card__timeline">{ws.timeline}</span>}
       </header>
+      {ws.status && (
+        <div className="decomp-card__status">
+          {ws.status}{ws.amends ? ` · amends ${ws.amends}` : ''}{ws.status === 'cancelled' && ws.cancelReason ? ` — ${ws.cancelReason}` : ''}
+        </div>
+      )}
       {(isFloating || hasUnresolved) && (
         <div className="decomp-card__warn">
           {isFloating && <span className="decomp-card__warn-banner">⚠ floating · no upstream or downstream</span>}

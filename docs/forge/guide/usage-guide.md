@@ -429,6 +429,34 @@ resumes the workstream when it merges, and a step that is still undone
 stalls it again. Plan agents never write such a step as
 settled ("the operator renews until ...") unless you said so; they ask.
 
+**Your own plan revisions.** You can also edit `implementation-plan.md`
+yourself and merge it into the base branch, for example to switch a lab or
+drop a prerequisite. Forge then adds any new stage on its own, and a stage
+that has not started takes the revised text when it starts. A stage that has
+already run is not changed behind your back: Forge holds the revision for
+you. To apply it, open the implementation plan's **Conversation** tab and
+click **Load revised plan**. Forge fetches the plan from the remote base
+branch and lists every workstream the revision affects, each with the lines
+that changed in its stage:
+
+- **Stalled**: it takes the revised stage, gets a "plan revised" notice, and
+  is retried, so it resumes at its next iteration.
+- **Running**: it takes the revised stage and gets the notice at its next
+  iteration; a turn in progress is not interrupted.
+- **Finished**: it is never reopened. Tick it to add an **amend** workstream
+  that implements only what changed, on top of the base branch. Finished
+  stages are not ticked by default.
+- **Stage removed**: the started work is cancelled, and the reason is kept.
+
+Tick the ones to act on and click **Apply**. If the plan changed again since
+you opened the list, Forge refuses and reloads it. Unticked workstreams stay
+listed for next time, unless you mark them reviewed, which clears them
+without an amend or a notice. A workstream that had not started and whose
+stage was removed is cancelled on its own. Workstreams are never deleted: a
+cancelled one shows a **stage removed** badge with the reason on the phase
+board and in its detail view, and an amend workstream shows an **amend**
+badge.
+
 ### 4.5 Release
 
 ![Story in Release mode](images/41-story-release.png)

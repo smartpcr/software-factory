@@ -292,6 +292,32 @@ public class WorkstreamRow
     public string? LastBuildGate { get; set; }
 
     public string? LastTestGate { get; set; }
+
+    /// <summary>
+    /// Phase 114 — why the workstream was cancelled, in plain words (e.g. its stage
+    /// was removed from <c>implementation-plan.md</c> by a plan revision). Set only on
+    /// <c>cancelled</c> rows by the reconciler and the plan-revision flow; the swarm
+    /// phase board and the workstream detail view show it as a badge. Null on every
+    /// other row and on rows cancelled before this column existed.
+    /// </summary>
+    public string? CancelReason { get; set; }
+
+    /// <summary>
+    /// Phase 114 — for an amend workstream, the id of the finished workstream it
+    /// amends. A plan revision never reopens a finished workstream: it appends a new
+    /// one (anchor <c>{stage}@amend-{n}</c>) that implements only what changed. Null
+    /// on every other row.
+    /// </summary>
+    public string? AmendsWorkstreamId { get; set; }
+
+    /// <summary>
+    /// Phase 114 — scope hash (<see cref="Services.Stories.PlanScope"/>) of the stage
+    /// text this workstream last took on: the stage's steps and scenarios with tick
+    /// marks and dated evidence removed. A plan revision whose scope hash differs is
+    /// one this workstream has not been given yet. Null on rows created before this
+    /// column existed; those fall back to the scope hash of their work item's brief.
+    /// </summary>
+    public string? PlanScopeHash { get; set; }
 }
 
 public class WsEventRow

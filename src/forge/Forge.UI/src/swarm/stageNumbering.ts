@@ -36,8 +36,11 @@ export function computeStageNumbers(
   const buckets = new Map<string, string[]>();
   const phaseOrder: string[] = [];
 
+  const ids = new Set(workstreams.map((w) => w.id));
   for (const w of workstreams) {
     if (isQaE2e(w)) continue; // numbered via its impl sibling below
+    // An amend is labelled from the stage it amends (`5.4a1`), below.
+    if (w.amendsWorkstreamId && ids.has(w.amendsWorkstreamId)) continue;
     const pa = w.phaseAnchor && w.phaseAnchor.length > 0 ? w.phaseAnchor : DEFAULT_PHASE;
     if (!buckets.has(pa)) {
       phaseOrder.push(pa);
@@ -51,6 +54,16 @@ export function computeStageNumbers(
       labels.set(id, `${gi + 1}.${si + 1}`);
     });
   });
+
+  // Phase 114 — an amend workstream (a plan revision's follow-up to a finished
+  // stage) is `{originalNum}a{n}`, n from its `@amend-{n}` anchor.
+  for (const w of workstreams) {
+    if (isQaE2e(w) || !w.amendsWorkstreamId) continue;
+    const orig = labels.get(w.amendsWorkstreamId);
+    if (!orig) continue;
+    const n = /@amend-(\d+)/.exec(w.planAnchor ?? '')?.[1] ?? '1';
+    labels.set(w.id, `${orig}a${n}`);
+  }
 
   qaE2eByImplId(workstreams).forEach((qa, implId) => {
     const implNum = labels.get(implId);

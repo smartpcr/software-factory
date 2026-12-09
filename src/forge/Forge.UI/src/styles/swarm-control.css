@@ -1634,6 +1634,77 @@
 .swarm-ctrl .badge.review  { color: var(--sc-magenta); background: rgba(200,155,255,0.06); }
 .swarm-ctrl .badge.blocked { color: var(--sc-muted);   background: rgba(255,255,255,0.02); }
 .swarm-ctrl .badge.stalled { color: var(--sc-red);     background: rgba(255,107,128,0.06); animation: sc-blink 1.2s infinite; }
+/* Phase 114 — cancelled, why it was cancelled, and amend workstreams.
+ * Readable text stays full strength (var(--sc-text)); the badges carry
+ * the accent only on their border. */
+.swarm-ctrl .badge.cancelled     { color: var(--sc-text); border-color: var(--sc-red-d); background: rgba(255,107,128,0.06); }
+.swarm-ctrl .badge.cancel-reason { color: var(--sc-text); border-color: var(--sc-orange); background: rgba(255,170,90,0.10); margin-left: 4px; cursor: help; }
+.swarm-ctrl .badge.amend         { color: var(--sc-text); border-color: var(--sc-magenta); background: rgba(200,155,255,0.10); margin-left: 4px; }
+.swarm-ctrl .phase-cancel-reason {
+  margin: 4px 0 0;
+  padding: 3px 6px;
+  font-family: var(--sc-font-sans);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--sc-text);
+  border-left: 2px solid var(--sc-orange);
+  background: rgba(255,170,90,0.06);
+  overflow-wrap: anywhere;
+}
+.swarm-ctrl .ws-cancel-banner {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  font-family: var(--sc-font-sans);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--sc-text);
+  border: 1px solid var(--sc-orange);
+  border-left-width: 3px;
+  border-radius: 4px;
+  background: rgba(255,170,90,0.08);
+  overflow-wrap: anywhere;
+}
+.swarm-ctrl .ws-cancel-banner .badge { margin-right: 8px; }
+
+/* Phase 114 — the plan-revision review dialog (reuses .sc-rules). */
+.sc-rules-layer .sc-rules.sc-planrev { width: min(880px, 100%); }
+.swarm-ctrl .sc-planrev__row.kind-resume { border-left-color: var(--sc-red); }
+.swarm-ctrl .sc-planrev__row.kind-notify { border-left-color: var(--sc-cyan); }
+.swarm-ctrl .sc-planrev__row.kind-amend  { border-left-color: var(--sc-magenta); }
+.swarm-ctrl .sc-planrev__row.kind-cancel { border-left-color: var(--sc-orange); }
+.swarm-ctrl .sc-planrev__status { color: var(--sc-text); font-size: 11px; }
+.swarm-ctrl .sc-planrev__stall {
+  margin-top: 6px;
+  color: var(--sc-text);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.swarm-ctrl .sc-planrev__diff { margin-top: 6px; color: var(--sc-text); font-size: 11px; }
+.swarm-ctrl .sc-planrev__diff summary { cursor: pointer; }
+.swarm-ctrl .sc-planrev__diff ul {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 6px 8px;
+  background: var(--sc-bg);
+  border: 1px solid var(--sc-border);
+  border-radius: 3px;
+  font-family: var(--sc-font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.swarm-ctrl .sc-planrev__diff li { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--sc-text); }
+.swarm-ctrl .sc-planrev__diff li.add { background: rgba(121,224,138,0.10); }
+.swarm-ctrl .sc-planrev__diff li.del { background: rgba(255,107,128,0.10); text-decoration: line-through; }
+.swarm-ctrl .sc-planrev__op { display: inline-block; width: 1.4em; font-weight: 700; }
+.swarm-ctrl .sc-planrev__auto {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--sc-text);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+.swarm-ctrl .sc-planrev__reviewed { align-items: flex-start; font-size: 11.5px; line-height: 1.45; color: var(--sc-text); }
 
 .swarm-ctrl .score-pill {
   display: inline-flex; align-items: center; gap: 5px;
@@ -2771,6 +2842,13 @@
 .swarm-ctrl .decomp-card__timeline {
   font-family: var(--sc-font-mono); font-size: 10px;
   color: var(--sc-text-dim);
+}
+/* Phase 114 — live status line (workstreams.yaml is built from the rows on read). */
+.swarm-ctrl .decomp-card__status {
+  margin: 0 0 6px;
+  font-family: var(--sc-font-mono); font-size: 11px;
+  line-height: 1.45; color: var(--sc-text);
+  overflow-wrap: anywhere;
 }
 .swarm-ctrl .decomp-card__desc {
   margin: 0;

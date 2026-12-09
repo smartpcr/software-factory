@@ -397,6 +397,12 @@ public static class PhaseMigrationCatalog
         new PhaseMigrationSpec(113, PhaseMigrationKind.Control,
             ControlTables: new[] { "crews" },
             ProductTables: Array.Empty<string>()),
+        // Phase 114 — workstreams.CancelReason / AmendsWorkstreamId / PlanScopeHash
+        // (operator-reviewed plan revisions). Product-only, three additive
+        // columns; runs first (see PhaseMigrationRunner).
+        new PhaseMigrationSpec(114, PhaseMigrationKind.Product,
+            ControlTables: Array.Empty<string>(),
+            ProductTables: new[] { "workstreams" }),
     };
 
     /// <summary>Lookup table keyed by phase number.</summary>

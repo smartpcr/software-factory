@@ -80,8 +80,11 @@ export function qaE2eByImplId(
  * last-`@` split is safe.
  */
 function baseAnchor(anchor: string): string {
-  const at = anchor.lastIndexOf('@');
-  return at > 0 ? anchor.slice(0, at) : anchor;
+  // Only the split suffix (`@{8-hex hash}` or `@shipped`) is stripped. An
+  // amend workstream's `@amend-{n}` is kept: it is its own stage card, and
+  // stripping it made the amend collide with the original and steal the
+  // original's E2E card (Phase 114, hci:HUB-E2E 2026-12-08).
+  return anchor.replace(/@(?:[0-9a-f]{6,64}|shipped)$/i, '');
 }
 
 /** docs/forge/e2e.md Stage 8.1 — predicate. Treats `null` /

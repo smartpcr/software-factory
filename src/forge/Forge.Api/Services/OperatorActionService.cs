@@ -737,7 +737,7 @@ public sealed partial class OperatorActionService : IOperatorActionService
         {
             try
             {
-                var rec = await this.reconciler.ReconcileAsync(ws.StorySpawnId, ct);
+                var rec = await this.reconciler.ReconcileAsync(ws.StorySpawnId, ct, holdStartedRevisions: true);
                 planReconciled = rec?.Updated ?? 0;
             }
             catch

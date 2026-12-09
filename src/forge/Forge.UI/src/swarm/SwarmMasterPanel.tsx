@@ -10,6 +10,7 @@ import {
 import { isQaE2e, qaE2eByImplId } from './qaE2eSelector';
 import { computeStageNumbers } from './stageNumbering';
 import { dismiss, isDismissed, loadDismissals, saveDismissals, type Dismissals } from './attentionDismissals';
+import { cancelReasonLabel } from './planRevision';
 
 export type SelectionKind = 'overview' | 'phase' | 'doc' | 'gate';
 export interface Selection {
@@ -93,6 +94,8 @@ const STATUS_TO_BADGE: Record<string, string> = {
   blocked:  'blocked',
   stalled:  'stalled',
   paused:   'blocked',
+  // Phase 114 — its own pill; the reason sits beside it (badge + line).
+  cancelled: 'cancelled',
 };
 
 const STATUS_PROGRESS: Record<string, number> = {
@@ -502,6 +505,10 @@ function PhaseCard({ ws, stageNum, stageNumOf, wsNameById, selected, onSelect, v
   const evalAgentId = ws.currentEvalAgentId ?? ws.latestEvalAgentId;
   const hasRun = iter > 0 || cost > 0 || !!genAgentId || !!evalAgentId;
   const scoreTone = verdictTone(ws.latestVerdict ?? '');
+  // Phase 114 — a cancelled row says why (e.g. its stage left the plan), and
+  // an amend row (added by a plan revision for a finished stage) says so.
+  const cancelReason = ws.status === 'cancelled' ? ws.cancelReason ?? null : null;
+  const isAmend = !!ws.amendsWorkstreamId;
 
   return (
     <div
@@ -512,6 +519,8 @@ function PhaseCard({ ws, stageNum, stageNumOf, wsNameById, selected, onSelect, v
       data-sc-tooltip={
         ws.status === 'stalled' && ws.stallReason
           ? `${ws.name}\nstalled — ${ws.stallReason}${ws.branch ? `\n${ws.branch}` : ''}`
+          : cancelReason
+            ? `${ws.name}\ncancelled — ${cancelReason}`
           : `${ws.name}\n${lifecycleLabel}${isObsolete ? ' (obsolete plan version)' : ''}${ws.branch ? ` · ${ws.branch}` : ''}`
       }
       data-sc-tooltip-pos="bottom"
@@ -543,7 +552,18 @@ function PhaseCard({ ws, stageNum, stageNumOf, wsNameById, selected, onSelect, v
             obsolete
           </span>
         )}
+        {!isObsolete && cancelReason && (
+          <span className="badge cancel-reason" title={cancelReason} aria-label={`Cancelled: ${cancelReason}`}>
+            {cancelReasonLabel(cancelReason)}
+          </span>
+        )}
+        {!isObsolete && !cancelReason && isAmend && (
+          <span className="badge amend" title={`Amends ${ws.amendsWorkstreamId}: implements only what a plan revision changed after that stage shipped.`}>
+            amend
+          </span>
+        )}
       </div>
+      {cancelReason && <div className="phase-cancel-reason">Cancelled: {cancelReason}</div>}
       {hasRun && (
         <div className="phase-metrics">
           {/* Line 1: gen↔eval avatars + run start time. */}

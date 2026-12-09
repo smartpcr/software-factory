@@ -115,6 +115,10 @@ public static class StoriesEndpoints
         // implementation-plan artifact, scheduler tick) cover automatic cases; this one is for
         // operator-driven recovery after a manual edit on the plan branch.
         grp.MapPost("/{storyId}/spawn/reconcile", Reconcile).WithName("ReconcileStorySpawn");
+        // Operator-reviewed revision of implementation-plan.md on the base branch:
+        // list the workstreams it affects, then apply the operator's picks.
+        grp.MapGet("/{storyId}/spawn/plan-revision", PlanRevisionEndpoints.PreviewAsync).WithName("PreviewStoryPlanRevision");
+        grp.MapPost("/{storyId}/spawn/plan-revision", PlanRevisionEndpoints.ApplyAsync).WithName("ApplyStoryPlanRevision");
         // Phase 63 — spawn-level pause / resume. Pausing sets phase="paused",
         // kills all in-flight agents across workstreams + plan-doc synthetic
         // tasks, and sets every active workstream to Status="paused". Resume
@@ -2016,6 +2020,11 @@ public static class StoriesEndpoints
                 // gate, no-progress, non-pass verdict) without the
                 // operator having to drill into the Conversation tab.
                 stallReason = w.StallReason,
+                // Phase 114 — why a cancelled workstream was cancelled (e.g. its stage
+                // left the plan) and, for an amend workstream, the finished one it
+                // amends. Shown as badges on the phase board and in the detail view.
+                cancelReason = w.CancelReason,
+                amendsWorkstreamId = w.AmendsWorkstreamId,
                 // Phase 50 — story-delivery strip surfaces the Engineer-crew
                 // worktree folder name (the leaf under `{cloneRoot}/.worktree/`)
                 // so the tooltip can point the operator at the exact directory
@@ -2037,6 +2046,17 @@ public static class StoriesEndpoints
         var owner = await db.Repos.Where(r => r.Id == spawn.RepoId).Select(r => r.ProductId).SingleOrDefaultAsync()
             ?? await control.Products.Where(p => p.Slug == db.ProductSlug).Select(p => p.Id).SingleAsync();
         var summaries = includeChatSummary ? await Forge.Api.Services.Chat.ChatSummaryService.ReadAsync(control, new[] { (spawn, owner) }, options: chatOptions.Value) : null;
+
+        // Phase 114 — workstreams.yaml is built from the rows on every read, so it
+        // shows a workstream as soon as it is added, cancelled or changes status
+        // (the stored copy is rewritten only by the reconciler). The stored copy
+        // keeps the plan's stage order. `spawn` is untracked; nothing is saved.
+        if (spawn.DecompositionApproved && workstreams.Count > 0)
+        {
+            spawn.DecompositionJson = Forge.Api.Services.Stories.PlanReconciler.BuildArtifactJson(
+                workstreams, Forge.Api.Services.Stories.PlanReconciler.StageOrderOf(spawn.DecompositionJson));
+        }
+
         return Results.Ok(new
         {
             spawn = ToContract(spawn, owner, summaries?.GetValueOrDefault(Forge.Api.Services.Chat.ChatConfigurationScope.Spawn(owner, spawn.Id).Key)),

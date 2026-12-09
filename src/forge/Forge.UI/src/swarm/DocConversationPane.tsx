@@ -22,6 +22,7 @@ import {
   unfinishedIteration,
 } from '@/views/conversation';
 import { WorktreePane } from './WorktreePane';
+import { PlanRevisionDialog } from './PlanRevisionDialog';
 import { BuildPane } from './BuildPane';
 import { ToolsPane } from './ToolsPane';
 import { OperatorPane } from './OperatorPane';
@@ -78,6 +79,8 @@ export function DocConversationPane({ storyId, docId }: Props) {
   // attach the live-task store for All / Generator / Evaluator / Tools /
   // Commits modes.
   const [rows, setRows] = useState<IterRow[]>([]);
+  // Phase 114 — operator-reviewed revision of implementation-plan.md on the base branch.
+  const [planRevisionOpen, setPlanRevisionOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [, setTotalCost] = useState(0);
   const [workItemId, setWorkItemId] = useState<string | null>(null);
@@ -573,7 +576,16 @@ export function DocConversationPane({ storyId, docId }: Props) {
           style={{ margin: '0 2px', padding: '4px 10px', borderColor: 'var(--sc-cyan, #5eead4)' }}>
           {pinning ? '⏳…' : '📌 PIN'}
         </button>
+        {key === 'implementation-plan' && (
+          <button type="button" className="doc-conv-resume-btn" disabled={busy}
+            title="Load implementation-plan.md from the remote base branch, review the workstreams your revision affects, and resume, notify, amend or cancel the ones you pick."
+            onClick={() => setPlanRevisionOpen(true)}
+            style={{ margin: '0 2px', padding: '4px 10px', borderColor: 'var(--sc-magenta, #e879f9)' }}>
+            ⇩ LOAD REVISED PLAN
+          </button>
+        )}
       </nav>
+      {planRevisionOpen && <PlanRevisionDialog storyId={storyId} onClose={() => setPlanRevisionOpen(false)} />}
 
       {/* Iteration pager — windowed page list with score chips. Hidden
           in Prompt sub-tab mode because PromptView renders its own

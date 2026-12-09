@@ -24,6 +24,7 @@ public static class ForgeEndpointCapabilities
         ["ResumeStorySpawn"] = new(ForgeCapabilities.SpawnResume, "spawn"),
         ["RetryStorySpawn"] = new(ForgeCapabilities.SpawnResume, "spawn"),
         ["AdvanceStoryPhase"] = new(ForgeCapabilities.SpawnResume, "spawn"),
+        ["ApplyStoryPlanRevision"] = new(ForgeCapabilities.SpawnResume, "spawn"),
         ["ResumeStoryArtifact"] = new("artifact.retry", "artifact"),
         ["RetryStoryArtifact"] = new("artifact.retry", "artifact"),
         ["AcceptStoryArtifact"] = new("artifact.accept", "artifact"),
