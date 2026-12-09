@@ -23,6 +23,7 @@ import { WorkstreamPlanBanner } from './WorkstreamPlanBanner';
 import { orderColumns } from './dagOrder';
 import { OpenQuestionsWizard } from './OpenQuestionsWizard';
 import { WorktreePane } from './WorktreePane';
+import { E2eGherkinPane } from './E2eGherkinPane';
 import { WorkItemRulesSection } from './WorkItemRulesSection';
 import { useTaskLive, type TaskTranscriptEvent } from '@/realtime/useTaskLiveStore';
 import { useToastStore } from '@/state/useToastStore';
@@ -255,7 +256,7 @@ export function SwarmDetailPanel({ mode, detail, artifacts, selection, tab, onTa
           ) : null}
         </div>
         <div className={`tab-pane${tab === 'qa' ? ' active' : ''}`}>
-          {tab === 'qa' && <QaPane detail={detail} artifacts={artifacts} />}
+          {tab === 'qa' && <QaPane detail={detail} artifacts={artifacts} selection={selection} />}
         </div>
         <div className={`tab-pane${tab === 'trace' ? ' active' : ''}`}>
           {tab === 'trace' && <TracePane detail={detail} />}
@@ -1940,7 +1941,16 @@ function buildBorderColor(state: string, result: string | null | undefined): str
 
 /* ─── QA PANE ────────────────────────────────────────────────────────── */
 
-function QaPane({ detail, artifacts }: { detail: StorySpawnDetail; artifacts: StorySpawnArtifacts | null }) {
+function QaPane({ detail, artifacts, selection }: { detail: StorySpawnDetail; artifacts: StorySpawnArtifacts | null; selection: Selection }) {
+  // A selected stage (impl or its E2E companion) shows that stage's Gherkin
+  // acceptance bound to its runs; the story-level QA PR is the legacy surface.
+  if (selection.kind === 'phase' && selection.id) {
+    return <E2eGherkinPane workstreamId={selection.id} />;
+  }
+  return <LegacyQaPane detail={detail} artifacts={artifacts} />;
+}
+
+function LegacyQaPane({ detail, artifacts }: { detail: StorySpawnDetail; artifacts: StorySpawnArtifacts | null }) {
   const qaPrId = artifacts?.qa.pr ?? detail.spawn.qaPrId ?? null;
   const qaFiles = artifacts?.qa.files ?? [];
   const [builds, setBuilds] = useState<Build[]>([]);

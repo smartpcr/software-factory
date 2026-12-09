@@ -96,8 +96,17 @@ public interface IStoryGitOps
     /// </summary>
     Task<IReadOnlyList<FileCommit>> ListFileCommitsAsync(RepoRow? repo, string branch, string filePath, int max, CancellationToken ct = default);
 
-    /// <summary>Reads a file as it was at <paramref name="commit"/>; null when it did not exist there.</summary>
+    /// <summary>
+    /// Reads a file as it was at <paramref name="commit"/> (a sha, or a ref such as
+    /// <c>origin/{branch}</c> after <see cref="ListFilesAsync"/> fetched it); null when it did not exist there.
+    /// </summary>
     Task<string?> ReadFileAtCommitAsync(RepoRow? repo, string commit, string filePath, CancellationToken ct = default);
+
+    /// <summary>
+    /// Fetches <paramref name="branch"/> and lists the paths in <c>origin/{branch}</c>'s tree;
+    /// null when the branch is not on origin. The E2E view finds a stage's <c>.feature</c> file with it.
+    /// </summary>
+    Task<IReadOnlyList<string>?> ListFilesAsync(RepoRow? repo, string branch, CancellationToken ct = default);
 
     /// <summary>Merges <paramref name="branch"/> into <paramref name="baseBranch"/>; tests just copy the tree.</summary>
     Task MergeAsync(RepoRow? repo, string branch, string baseBranch, CancellationToken ct = default);

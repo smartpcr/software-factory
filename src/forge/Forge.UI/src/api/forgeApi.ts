@@ -901,6 +901,95 @@ export interface MoveCardResponse {
   };
 }
 
+/** A Gherkin scenario or step's result in the E2E view. `not-run` = no run reported it. */
+export type E2eStatus = 'passed' | 'failed' | 'skipped' | 'pending' | 'undefined' | 'running' | 'not-run';
+
+export interface E2eStep {
+  keyword: string;
+  text: string;
+  line: number;
+  docString: string | null;
+  table: string[][] | null;
+  status: E2eStatus;
+  /** True when the runner printed no result for this step: it shows its scenario's result. */
+  inherited: boolean;
+  detail: string | null;
+}
+
+export interface E2eExamples {
+  name: string;
+  tags: string[];
+  header: string[];
+  rows: string[][];
+}
+
+export interface E2eScenario {
+  keyword: string;
+  title: string;
+  rule: string | null;
+  tags: string[];
+  description: string;
+  line: number;
+  status: E2eStatus;
+  detail: string | null;
+  testName: string | null;
+  runner: string | null;
+  runAt: string | null;
+  runRole: string | null;
+  steps: E2eStep[];
+  examples: E2eExamples[];
+  /** Every finished result the runs reported for this scenario, newest first. */
+  history: { status: E2eStatus; at: string; role: string | null; runner: string | null }[];
+}
+
+export interface E2eFeature {
+  path: string;
+  title: string;
+  tags: string[];
+  description: string;
+  background: E2eStep[];
+  scenarios: E2eScenario[];
+}
+
+export interface E2eRun {
+  eventId: number;
+  at: string;
+  role: string | null;
+  agentId: string | null;
+  runner: string;
+  command: string | null;
+  summary: string | null;
+  passed: number;
+  failed: number;
+  skipped: number;
+  other: number;
+}
+
+export interface E2eCounts {
+  passed: number;
+  failed: number;
+  skipped: number;
+  pending: number;
+  undefined: number;
+  running: number;
+  notRun: number;
+}
+
+/** GET /api/workstreams/{id}/e2e — a stage's Gherkin acceptance bound to its E2E runs. */
+export interface WorkstreamE2eView {
+  workstreamId: string;
+  e2eWorkstreamId: string | null;
+  e2eName: string | null;
+  e2eStatus: string | null;
+  stageAnchor: string | null;
+  sourceRef: string | null;
+  features: E2eFeature[];
+  scenarios: E2eCounts;
+  runs: E2eRun[];
+  otherTests: { name: string; status: E2eStatus; detail: string | null; at: string }[];
+  note: string | null;
+}
+
 export interface PrDetailsResponse {
   pr: Pr;
   description: string;
@@ -1755,6 +1844,13 @@ export const forgeApi = {
   async getWorkstreams(): Promise<Workstream[]> {
     if (useLocalSeed()) return sampleState.workstreams;
     return fetchJson<Workstream[]>('/api/workstreams');
+  },
+
+  /** GET /api/workstreams/{id}/e2e — the stage's Gherkin scenarios and steps,
+   *  each bound to the latest result the stage's E2E runs printed. An impl
+   *  workstream answers with its stage's E2E companion. */
+  async getWorkstreamE2e(id: string): Promise<WorkstreamE2eView> {
+    return fetchJson<WorkstreamE2eView>(`/api/workstreams/${encodeURIComponent(id)}/e2e`);
   },
 
   /** POST /api/workstreams. */

@@ -141,8 +141,25 @@ public sealed class InMemoryStoryGitOps : IStoryGitOps
         return Task.FromResult<IReadOnlyList<FileCommit>>(changed.Take(Math.Max(1, max)).ToList());
     }
 
-    public Task<string?> ReadFileAtCommitAsync(RepoRow? repo, string commit, string filePath, CancellationToken ct = default) =>
-        Task.FromResult(this.commitTrees.TryGetValue(commit, out var tree) && tree.TryGetValue(filePath, out var text) ? text : null);
+    public Task<string?> ReadFileAtCommitAsync(RepoRow? repo, string commit, string filePath, CancellationToken ct = default)
+    {
+        if (commit.StartsWith("origin/", StringComparison.Ordinal))
+        {
+            return this.ReadFileAsync(repo, commit["origin/".Length..], filePath, ct);
+        }
+
+        return Task.FromResult(this.commitTrees.TryGetValue(commit, out var tree) && tree.TryGetValue(filePath, out var text) ? text : null);
+    }
+
+    public Task<IReadOnlyList<string>?> ListFilesAsync(RepoRow? repo, string branch, CancellationToken ct = default)
+    {
+        foreach (var t in this.ReadCandidates(repo, branch))
+        {
+            return Task.FromResult<IReadOnlyList<string>?>(t.Keys.ToList());
+        }
+
+        return Task.FromResult<IReadOnlyList<string>?>(null);
+    }
 
     private sealed record FileCommitSnapshot(string Sha, string Subject, IReadOnlyDictionary<string, string> Tree);
 

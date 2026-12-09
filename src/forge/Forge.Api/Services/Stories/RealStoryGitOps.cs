@@ -650,6 +650,16 @@ public sealed class RealStoryGitOps : IStoryGitOps
         return commits;
     }
 
+    public async Task<IReadOnlyList<string>?> ListFilesAsync(RepoRow? repo, string branch, CancellationToken ct = default)
+    {
+        var root = ResolveCloneRoot(repo);
+        await this.RunGitCaptureAsync(root, ct, "fetch", "origin", branch);
+        var (code, stdout, _) = await this.RunGitCaptureAsync(root, ct, "ls-tree", "-r", "--name-only", $"origin/{branch}");
+        return code == 0
+            ? stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            : null;
+    }
+
     public async Task<string?> ReadFileAtCommitAsync(RepoRow? repo, string commit, string filePath, CancellationToken ct = default)
     {
         var root = ResolveCloneRoot(repo);

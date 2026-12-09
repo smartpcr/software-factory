@@ -46,6 +46,7 @@ public static class WorkstreamsEndpoints
         // the operator has independently verified the work is good.
         grp.MapPost("/{id}/accept", Accept).WithName("AcceptWorkstream");
         grp.MapGet("/{id}/memory", GetMemory).WithName("GetWorkstreamMemory");
+        grp.MapGet("/{id}/e2e", GetE2e).WithName("GetWorkstreamE2e");
         grp.MapGet("/{id}/iter-notes", GetIterNotes).WithName("GetWorkstreamIterNotes");
         grp.MapGet("/{id}/iter-kpis", GetIterKpis).WithName("GetWorkstreamIterKpis");
         // Phase 92 — human operator steering. The conversation Operator subtab
@@ -143,6 +144,19 @@ public static class WorkstreamsEndpoints
         var payload = await Forge.Api.Services.ConversationInsightQueries
             .GetIterNotesAsync(id, resolved.WorktreePath, ct);
         return Results.Ok(payload);
+    }
+
+    // GET /api/workstreams/{id}/e2e — the stage's Gherkin feature with each scenario
+    // and step bound to the latest E2E run result (WorkstreamE2eView). An impl
+    // workstream answers with its stage's E2E companion. Read-only.
+    private static async Task<IResult> GetE2e(
+        string id,
+        ProductDbContext db,
+        Forge.Api.Services.Stories.IStoryGitOps git,
+        CancellationToken ct)
+    {
+        var view = await Forge.Api.Services.Stories.E2e.WorkstreamE2eView.BuildAsync(db, git, id, ct);
+        return view is null ? Results.NotFound() : Results.Ok(view);
     }
 
     // GET /api/workstreams/{id}/memory — Phase 55 / Phase G. Delegates to
