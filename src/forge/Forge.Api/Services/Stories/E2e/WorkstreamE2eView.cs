@@ -34,19 +34,30 @@ public static class WorkstreamE2eView
     private const int MaxHistory = 12;
     private const int MinLooseWords = 3;
 
+    /// <summary>A step; <paramref name="DurationMs"/> only when the runner timed the step itself.</summary>
     public sealed record StepView(
         string Keyword, string Text, int Line, string? DocString, IReadOnlyList<IReadOnlyList<string>>? Table,
-        string Status, bool Inherited, string? Detail);
+        string Status, bool Inherited, string? Detail, long? DurationMs = null);
 
     public sealed record ExamplesView(string Name, IReadOnlyList<string> Tags, IReadOnlyList<string> Header, IReadOnlyList<IReadOnlyList<string>> Rows);
 
     public sealed record ScenarioView(
         string Keyword, string Title, string? Rule, IReadOnlyList<string> Tags, string Description, int Line,
         string Status, string? Detail, string? TestName, string? Runner, DateTimeOffset? RunAt, string? RunRole,
-        IReadOnlyList<StepView> Steps, IReadOnlyList<ExamplesView> Examples, IReadOnlyList<ResultView> History);
+        IReadOnlyList<StepView> Steps, IReadOnlyList<ExamplesView> Examples, IReadOnlyList<ResultView> History,
+        TimingView? Duration, IReadOnlyList<CheckView> Checks);
 
     /// <summary>One finished result for a scenario, from one run.</summary>
-    public sealed record ResultView(string Status, DateTimeOffset At, string? Role, string? Runner);
+    public sealed record ResultView(string Status, DateTimeOffset At, string? Role, string? Runner, long? DurationMs, bool DurationAtLeast);
+
+    /// <summary>
+    /// How long the scenario took. From the result shown (<paramref name="SameRun"/>), else
+    /// from the latest run that timed it; <paramref name="AtLeast"/> marks a lower bound.
+    /// </summary>
+    public sealed record TimingView(long Ms, bool AtLeast, DateTimeOffset At, string? Role, string? Runner, bool SameRun);
+
+    /// <summary>A check the runner timed inside the scenario (a Pester <c>It</c>).</summary>
+    public sealed record CheckView(string Name, string Status, long? DurationMs);
 
     public sealed record FeatureView(
         string Path, string Title, IReadOnlyList<string> Tags, string Description,
@@ -54,7 +65,7 @@ public static class WorkstreamE2eView
 
     public sealed record RunView(
         long EventId, DateTimeOffset At, string? Role, string? AgentId, string Runner, string? Command, string? Summary,
-        int Passed, int Failed, int Skipped, int Other);
+        int Passed, int Failed, int Skipped, int Other, long? DurationMs);
 
     public sealed record OtherTestView(string Name, string Status, string? Detail, DateTimeOffset At);
 
@@ -153,7 +164,8 @@ public static class WorkstreamE2eView
                 r.Parsed.Tests.Count(t => t.Status == TestRunOutput.Statuses.Passed),
                 r.Parsed.Tests.Count(t => t.Status == TestRunOutput.Statuses.Failed),
                 r.Parsed.Tests.Count(t => t.Status == TestRunOutput.Statuses.Skipped),
-                r.Parsed.Tests.Count(t => t.Status is not (TestRunOutput.Statuses.Passed or TestRunOutput.Statuses.Failed or TestRunOutput.Statuses.Skipped))))
+                r.Parsed.Tests.Count(t => t.Status is not (TestRunOutput.Statuses.Passed or TestRunOutput.Statuses.Failed or TestRunOutput.Statuses.Skipped)),
+                r.Parsed.DurationMs))
                 .Reverse()
                 .ToList(),
             other.Values.OrderBy(o => o.Name, StringComparer.Ordinal).ToList(),
@@ -187,6 +199,7 @@ public static class WorkstreamE2eView
             (TestRunOutput.TestResult Result, RecordedRun Run)? final = null, any = null;
             IReadOnlyList<TestRunOutput.StepResult>? steps = null;
             var history = new List<ResultView>();
+            (TestRunOutput.TestResult Result, RecordedRun Run)? timed = null;
             foreach (var run in runs)
             {
                 foreach (var t in run.Parsed.Tests.Where(t => keys.Contains(t.Key)))
@@ -195,7 +208,11 @@ public static class WorkstreamE2eView
                     if (t.Status != TestRunOutput.Statuses.Running)
                     {
                         final = (t, run);
-                        history.Add(new ResultView(t.Status, run.At, run.Role, t.Runner));
+                        history.Add(new ResultView(t.Status, run.At, run.Role, t.Runner, t.DurationMs, t.DurationAtLeast));
+                        if (t.DurationMs is not null)
+                        {
+                            timed = (t, run);
+                        }
                     }
                 }
 
@@ -228,7 +245,7 @@ public static class WorkstreamE2eView
                 if (own is { x: not null } o)
                 {
                     used.Add(o.i);
-                    stepViews.Add(new StepView(st.Keyword, st.Text, st.Line, st.DocString, st.Table, o.x.Status, false, o.x.Detail));
+                    stepViews.Add(new StepView(st.Keyword, st.Text, st.Line, st.DocString, st.Table, o.x.Status, false, o.x.Detail, o.x.DurationMs));
                     Track(stepResultsByText, st.Text, o.x.Status);
                 }
                 else
@@ -237,12 +254,24 @@ public static class WorkstreamE2eView
                 }
             }
 
+            // The time of the result shown; else of the latest run that timed this scenario.
+            var shown = hit?.Result.DurationMs is not null ? hit : timed;
+            var duration = shown is { } d
+                ? new TimingView(d.Result.DurationMs!.Value, d.Result.DurationAtLeast, d.Run.At, d.Run.Role, d.Result.Runner,
+                    hit is { } h && ReferenceEquals(h.Run, d.Run) && ReferenceEquals(h.Result, d.Result))
+                : null;
+            var checks = (hit?.Result.Checks ?? shown?.Result.Checks ?? Array.Empty<TestRunOutput.Check>())
+                .Select(c => new CheckView(c.Name, c.Status, c.DurationMs))
+                .ToList();
+
             scenarios.Add(new ScenarioView(
                 sc.Keyword, sc.Title, sc.Rule, sc.Tags, sc.Description, sc.Line,
                 status, hit?.Result.Detail, hit?.Result.Name, hit?.Result.Runner, hit?.Run.At, hit?.Run.Role,
                 stepViews,
                 sc.Examples.Select(e => new ExamplesView(e.Name, e.Tags, e.Header, e.Rows)).ToList(),
-                Enumerable.Reverse(history).Take(MaxHistory).ToList()));
+                Enumerable.Reverse(history).Take(MaxHistory).ToList(),
+                duration,
+                checks));
         }
 
         // A background runs before every scenario: its own step results when printed,

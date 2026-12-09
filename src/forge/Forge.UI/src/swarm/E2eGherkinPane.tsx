@@ -54,6 +54,22 @@ function fmtTime(iso: string | null | undefined): string {
   return Number.isNaN(d.getTime()) ? '' : d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
+/** 355 ms · 1.2 s · 2 m 03 s; "≥ " for a lower bound. */
+export function fmtDuration(ms: number, atLeast = false): string {
+  const pre = atLeast ? '≥ ' : '';
+  if (ms < 1000) return `${pre}${Math.round(ms)} ms`;
+  if (ms < 60_000) return `${pre}${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)} s`;
+  const m = Math.floor(ms / 60_000);
+  const s = Math.round((ms % 60_000) / 1000);
+  return `${pre}${m} m ${String(s).padStart(2, '0')} s`;
+}
+
+function runnerTimes(runner: string | null): string {
+  return runner?.includes('cargo')
+    ? "cargo's test runner prints no time per test (only with the unstable --report-time)"
+    : 'the runner printed no time for this test';
+}
+
 export function E2eStatusBadge({ status, inherited, title }: { status: E2eStatus; inherited?: boolean; title?: string }) {
   const help = inherited
     ? `${STATUS_HELP[status]} No per-step result was printed: this is the scenario's result.`
@@ -139,7 +155,8 @@ export function E2eGherkinPane({ workstreamId }: { workstreamId: string }) {
           <E2eStatusBadge status="passed" inherited title="Example of a step badge with a dashed border" />
           <span>
             a dashed step badge repeats its scenario's result: the runner reports the scenario as one test,
-            not step by step. A solid step badge is that step's own result.
+            not step by step. A solid step badge is that step's own result, and only a step the runner
+            timed shows a time.
           </span>
         </div>
       )}
@@ -175,6 +192,7 @@ export function E2eGherkinPane({ workstreamId }: { workstreamId: string }) {
                 {r.failed > 0 && <span className="e2e-run__n s-failed">{r.failed} failed</span>}
                 {r.skipped > 0 && <span className="e2e-run__n s-skipped">{r.skipped} skipped</span>}
                 {r.other > 0 && <span className="e2e-run__n">{r.other} other</span>}
+                {r.durationMs != null && <span className="e2e-dur" title="The runner's own total for this run">{fmtDuration(r.durationMs)}</span>}
               </summary>
               {r.command && <pre className="e2e-pre"><span className="e2e-pre__lbl">command</span>{'\n'}{r.command}</pre>}
               {r.summary && <pre className="e2e-pre"><span className="e2e-pre__lbl">summary</span>{'\n'}{r.summary}</pre>}
@@ -240,6 +258,7 @@ function ScenarioBlock({ scenario: s }: { scenario: E2eScenario }) {
         <E2eStatusBadge status={s.status} />
         <span className="e2e-kw">{s.keyword}:</span>
         <span className="e2e-scenario__title">{s.title}</span>
+        <ScenarioDuration scenario={s} />
       </div>
       {(s.testName || s.runAt) && (
         <div className="e2e-scenario__bind">
@@ -256,7 +275,7 @@ function ScenarioBlock({ scenario: s }: { scenario: E2eScenario }) {
             <span
               key={i}
               className={`e2e-history__dot s-${h.status}`}
-              title={`${STATUS_LABEL[h.status]} · ${fmtTime(h.at)}${h.role ? ` · ${h.role}` : ''}${h.runner ? ` · ${h.runner}` : ''}`}
+              title={`${STATUS_LABEL[h.status]}${h.durationMs != null ? ` in ${fmtDuration(h.durationMs, h.durationAtLeast)}` : ''} · ${fmtTime(h.at)}${h.role ? ` · ${h.role}` : ''}${h.runner ? ` · ${h.runner}` : ''}`}
             >
               {STATUS_MARK[h.status]}
             </span>
@@ -265,7 +284,24 @@ function ScenarioBlock({ scenario: s }: { scenario: E2eScenario }) {
       )}
       {s.detail && <pre className={`e2e-pre e2e-detail s-${s.status}`}>{s.detail}</pre>}
       {s.description && <div className="e2e-desc">{s.description}</div>}
-      <Steps steps={s.steps} />
+      <Steps steps={s.steps} runner={s.runner} />
+      {s.checks.length > 0 && (
+        <details className="e2e-checks">
+          <summary>
+            {s.checks.length} {s.checks.length === 1 ? 'check' : 'checks'} the runner timed
+            {s.duration && !s.duration.sameRun ? ` (${s.duration.runner ?? 'earlier'} run, ${fmtTime(s.duration.at)})` : ''}
+          </summary>
+          <ol className="e2e-steps">
+            {s.checks.map((c, i) => (
+              <li key={i} className="e2e-step__line">
+                <E2eStatusBadge status={c.status} />
+                <span className="e2e-step__text">{c.name}</span>
+                {c.durationMs != null && <span className="e2e-dur">{fmtDuration(c.durationMs)}</span>}
+              </li>
+            ))}
+          </ol>
+        </details>
+      )}
       {s.examples.map((ex, i) => (
         <div key={i} className="e2e-examples">
           <Tags tags={ex.tags} />
@@ -277,7 +313,27 @@ function ScenarioBlock({ scenario: s }: { scenario: E2eScenario }) {
   );
 }
 
-function Steps({ steps }: { steps: E2eStep[] }) {
+function ScenarioDuration({ scenario: s }: { scenario: E2eScenario }) {
+  const d = s.duration;
+  if (!d) {
+    if (s.status === 'not-run') return null;
+    return <span className="e2e-dur e2e-dur--none" title={`No time recorded: ${runnerTimes(s.runner)}.`}>time not printed</span>;
+  }
+  const text = fmtDuration(d.ms, d.atLeast);
+  const source = `${d.runner ?? 'a'} run${d.role ? ` by the ${d.role}` : ''}, ${fmtTime(d.at)}`;
+  const title = d.sameRun
+    ? d.atLeast
+      ? `At least this long: the runner reported it still running after ${text.slice(2)} and printed no final time.`
+      : `Time the runner printed for this result (${source}).`
+    : `The result shown is from a run that printed no time (${runnerTimes(s.runner)}); this is the time from the latest run that timed it: the ${source}.`;
+  return (
+    <span className={`e2e-dur${d.sameRun ? '' : ' e2e-dur--earlier'}`} title={title}>
+      {text}{d.sameRun ? '' : ` · ${d.runner ?? 'earlier'} run`}
+    </span>
+  );
+}
+
+function Steps({ steps, runner }: { steps: E2eStep[]; runner?: string | null }) {
   return (
     <ol className="e2e-steps">
       {steps.map((st, i) => (
@@ -286,6 +342,9 @@ function Steps({ steps }: { steps: E2eStep[] }) {
             <E2eStatusBadge status={st.status} inherited={st.inherited} />
             <span className="e2e-kw e2e-step__kw">{st.keyword}</span>
             <span className="e2e-step__text">{st.text}</span>
+            {st.durationMs != null
+              ? <span className="e2e-dur" title="Time the runner printed for this step">{fmtDuration(st.durationMs)}</span>
+              : <span className="e2e-dur e2e-dur--none" title={`No step time: ${runner ? `the ${runner} runner times the scenario as one test, not each step` : 'the runner printed none'}.`}>—</span>}
           </div>
           {st.docString != null && <pre className="e2e-pre e2e-step__doc">{st.docString}</pre>}
           {st.table && <Table rows={st.table} header />}

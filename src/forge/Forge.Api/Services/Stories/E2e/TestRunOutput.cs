@@ -6,6 +6,7 @@
 
 namespace Forge.Api.Services.Stories.E2e;
 
+using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -25,6 +26,13 @@ using System.Text.RegularExpressions;
 /// <c>rr0304_baseline_recorded_and_stable_as_recorded</c>, a Reqnroll method
 /// <c>Rr0304BaselineRecordedAndStableAsRecorded</c> and a Pester
 /// <c>Describe 'rr0304 baseline recorded and stable, as recorded'</c> are one key.</para>
+///
+/// <para><b>Durations</b> are read only where the runner prints them: a Pester
+/// <c>It</c> (<c>355ms (336ms|19ms)</c>; a Describe is the sum of its Its), a
+/// <c>dotnet test</c> result (<c>[12 ms]</c>), a Go result (<c>(0.01s)</c>), libtest
+/// with <c>--report-time</c> (<c>ok &lt;0.012s&gt;</c>) and a Reqnroll step
+/// (<c>-&gt; done. (0.1s)</c>). Plain libtest prints no time per test; a test it
+/// reported as "running for over 60 seconds" gets that as a lower bound.</para>
 /// </summary>
 public static class TestRunOutput
 {
@@ -40,20 +48,30 @@ public static class TestRunOutput
         public const string NotRun = "not-run";
     }
 
-    /// <summary>One test's result in one run.</summary>
-    public sealed record TestResult(string Runner, string Name, string Key, string Status, string? Detail);
+    /// <summary>One check inside a test (a Pester <c>It</c> inside its Describe).</summary>
+    public sealed record Check(string Name, string Status, long? DurationMs);
+
+    /// <summary>
+    /// One test's result in one run. <paramref name="DurationAtLeast"/> marks a lower
+    /// bound (libtest's "has been running for over N seconds").
+    /// </summary>
+    public sealed record TestResult(
+        string Runner, string Name, string Key, string Status, string? Detail,
+        long? DurationMs = null, bool DurationAtLeast = false, IReadOnlyList<Check>? Checks = null);
 
     /// <summary>One Gherkin step's result, under the scenario it was printed for.</summary>
-    public sealed record StepResult(string ScenarioKey, string Keyword, string Text, string Status, string? Detail);
+    public sealed record StepResult(string ScenarioKey, string Keyword, string Text, string Status, string? Detail, long? DurationMs = null);
 
-    /// <summary>What one block of output held.</summary>
-    public sealed record Run(string Runner, IReadOnlyList<TestResult> Tests, IReadOnlyList<StepResult> Steps, string? Summary);
+    /// <summary>What one block of output held. <paramref name="DurationMs"/> is the runners' own total.</summary>
+    public sealed record Run(string Runner, IReadOnlyList<TestResult> Tests, IReadOnlyList<StepResult> Steps, string? Summary, long? DurationMs = null);
+
+    private const string TimeToken = @"\d+(?:\.\d+)?\s*(?:ms|s|m|h)";
 
     private static readonly Regex LibTest = new(
-        @"^test (?<name>\S+) \.\.\. (?<res>ok|FAILED|ignored)(?:, (?<why>.+))?$", RegexOptions.Compiled);
+        @"^test (?<name>\S+) \.\.\. (?<res>ok|FAILED|ignored)(?: <(?<time>[\d.]+s)>)?(?:, (?<why>.+))?$", RegexOptions.Compiled);
 
     private static readonly Regex LibTestRunning = new(
-        @"^test (?<name>\S+) has been running for over \d+ seconds$", RegexOptions.Compiled);
+        @"^test (?<name>\S+) has been running for over (?<sec>\d+) seconds$", RegexOptions.Compiled);
 
     private static readonly Regex LibTestSummary = new(
         @"^test result: (?:ok|FAILED)\. \d+ passed; \d+ failed; \d+ ignored.*$", RegexOptions.Compiled);
@@ -62,16 +80,17 @@ public static class TestRunOutput
 
     private static readonly Regex PesterDescribe = new(@"^Describing (?<name>.+?)\s*$", RegexOptions.Compiled);
 
-    private static readonly Regex PesterIt = new(@"^\[(?<mark>[+\-!?])\] (?<name>.+?)(?:\s+\d+(?:\.\d+)?m?s(?: \(.*\))?)?\s*$", RegexOptions.Compiled);
+    private static readonly Regex PesterIt = new(
+        @"^\[(?<mark>[+\-!?])\] (?<name>.+?)(?:\s+(?<time>\d+(?:\.\d+)?(?:ms|s|m))(?: \(.*\))?)?\s*$", RegexOptions.Compiled);
 
     private static readonly Regex PesterSummary = new(@"^Tests (?:completed|Passed:).*", RegexOptions.Compiled);
 
     private static readonly Regex VsTest = new(
-        @"^(?<res>Passed|Failed|Skipped)\s+(?<name>[^\s!\[(]+(?:\(.*?\))?)(?:\s+\[[^\]]*\])?\s*$", RegexOptions.Compiled);
+        @"^(?<res>Passed|Failed|Skipped)\s+(?<name>[^\s!\[(]+(?:\(.*?\))?)(?:\s+\[(?<time>[^\]]*)\])?\s*$", RegexOptions.Compiled);
 
     private static readonly Regex VsTestSummary = new(@"^(?:Passed|Failed)!\s+-\s+Failed:.*$", RegexOptions.Compiled);
 
-    private static readonly Regex GoTest = new(@"^--- (?<res>PASS|FAIL|SKIP): (?<name>\S+)", RegexOptions.Compiled);
+    private static readonly Regex GoTest = new(@"^--- (?<res>PASS|FAIL|SKIP): (?<name>\S+)(?: \((?<time>[\d.]+s)\))?", RegexOptions.Compiled);
 
     private static readonly Regex CucumberScenario = new(@"^(?:[✔✘✓✗↷?-]\s*)?(?:Scenario(?: Outline)?|Example): (?<title>.+?)\s*$", RegexOptions.Compiled);
 
@@ -81,6 +100,12 @@ public static class TestRunOutput
     private static readonly Regex PlainStep = new(@"^(?<kw>Given|When|Then|And|But|\*)\s+(?<text>.+?)\s*$", RegexOptions.Compiled);
 
     private static readonly Regex ReqnrollOutcome = new(@"^->\s*(?<res>done|error|skipped|No matching step definition found|pending)(?<rest>.*)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex ParenTime = new(@"\((?<time>" + TimeToken + @")\)", RegexOptions.Compiled);
+
+    private static readonly Regex SummaryTime = new(@"(?:finished in|completed in|Duration:)\s+(?<time>(?:" + TimeToken + @"\s*)+)", RegexOptions.Compiled);
+
+    private static readonly Regex TimePart = new(@"(?<n>\d+(?:\.\d+)?)\s*(?<u>ms|s|m|h)\b", RegexOptions.Compiled);
 
     /// <summary>The binding key of a scenario title, an <c>@id-</c> tag or a test name: lower-case letters and digits.</summary>
     public static string Key(string? text)
@@ -117,6 +142,40 @@ public static class TestRunOutput
         return n[cut..];
     }
 
+    /// <summary>
+    /// A printed duration in milliseconds: <c>355ms</c>, <c>1.05s</c>, <c>2 m 3 s</c>,
+    /// <c>&lt; 1 ms</c> (read as 0); null when <paramref name="text"/> holds none.
+    /// </summary>
+    public static long? ParseDuration(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return null;
+        }
+
+        double total = 0;
+        var any = false;
+        foreach (Match m in TimePart.Matches(text))
+        {
+            any = true;
+            var n = double.Parse(m.Groups["n"].Value, CultureInfo.InvariantCulture);
+            total += m.Groups["u"].Value switch
+            {
+                "ms" => n,
+                "s" => n * 1000,
+                "m" => n * 60_000,
+                _ => n * 3_600_000,
+            };
+        }
+
+        if (!any)
+        {
+            return null;
+        }
+
+        return text.TrimStart().StartsWith('<') ? 0 : (long)Math.Round(total);
+    }
+
     /// <summary>Read the results in <paramref name="output"/>; null when it holds none.</summary>
     public static Run? Parse(string? output)
     {
@@ -130,8 +189,10 @@ public static class TestRunOutput
         var steps = new List<StepResult>();
         var runners = new HashSet<string>(StringComparer.Ordinal);
         string? summary = null;
+        long? runMs = null;
 
-        void Put(string runner, string name, string status, string? detail, bool leaf = true)
+        void Put(string runner, string name, string status, string? detail, long? ms = null, bool atLeast = false,
+            IReadOnlyList<Check>? checks = null, bool leaf = true)
         {
             // A Pester Describe is a title, not a qualified name: it keeps its dots.
             var key = Key(leaf ? LeafName(name) : name);
@@ -141,16 +202,23 @@ public static class TestRunOutput
             }
 
             runners.Add(runner);
-            // Within one run a final result replaces "running"; otherwise the first stands.
-            if (!tests.TryGetValue(name, out var had) || had.Status == Statuses.Running)
+            // Within one run a final result replaces "running" (keeping its lower bound
+            // when the final line has no time); otherwise the first stands.
+            if (!tests.TryGetValue(name, out var had))
             {
-                tests[name] = new TestResult(runner, name, key, status, detail);
+                tests[name] = new TestResult(runner, name, key, status, detail, ms, atLeast, checks);
+            }
+            else if (had.Status == Statuses.Running)
+            {
+                tests[name] = ms is null && status != Statuses.Running
+                    ? new TestResult(runner, name, key, status, detail, had.DurationMs, had.DurationMs is not null, checks)
+                    : new TestResult(runner, name, key, status, detail, ms, atLeast, checks);
             }
         }
 
-        // Pester: the Describe a result line belongs to.
+        // Pester: the Describe a result line belongs to, and each Describe's Its.
         string? describe = null;
-        var describeStatus = new Dictionary<string, (bool Pass, bool Fail, bool Skip, List<string> Failed)>(StringComparer.Ordinal);
+        var describeChecks = new Dictionary<string, List<Check>>(StringComparer.Ordinal);
 
         // Gherkin step trace: the scenario it belongs to, and a Reqnroll step awaiting its outcome.
         string? scenarioKey = null;
@@ -195,14 +263,16 @@ public static class TestRunOutput
                 var res = m.Groups["res"].Value;
                 Put("cargo", m.Groups["name"].Value,
                     res == "ok" ? Statuses.Passed : res == "FAILED" ? Statuses.Failed : Statuses.Skipped,
-                    m.Groups["why"].Success ? m.Groups["why"].Value : null);
+                    m.Groups["why"].Success ? m.Groups["why"].Value : null,
+                    ParseDuration(m.Groups["time"].Value));
                 continue;
             }
 
             m = LibTestRunning.Match(line);
             if (m.Success)
             {
-                Put("cargo", m.Groups["name"].Value, Statuses.Running, null);
+                Put("cargo", m.Groups["name"].Value, Statuses.Running, null,
+                    long.Parse(m.Groups["sec"].Value, CultureInfo.InvariantCulture) * 1000, atLeast: true);
                 continue;
             }
 
@@ -212,6 +282,10 @@ public static class TestRunOutput
                 if (!line.Contains(" 0 passed; 0 failed; 0 ignored", StringComparison.Ordinal))
                 {
                     summary = summary is null ? line : summary + "\n" + line;
+                    if (SummaryTime.Match(line) is { Success: true } st && ParseDuration(st.Groups["time"].Value) is { } ms)
+                    {
+                        runMs = (runMs ?? 0) + ms;
+                    }
                 }
 
                 continue;
@@ -221,22 +295,17 @@ public static class TestRunOutput
             if (m.Success)
             {
                 describe = m.Groups["name"].Value;
-                describeStatus.TryAdd(describe, (false, false, false, new List<string>()));
+                describeChecks.TryAdd(describe, new List<Check>());
                 continue;
             }
 
             m = PesterIt.Match(line);
             if (m.Success && describe is not null)
             {
-                var s = describeStatus[describe];
-                switch (m.Groups["mark"].Value)
-                {
-                    case "+": s.Pass = true; break;
-                    case "-": s.Fail = true; s.Failed.Add(m.Groups["name"].Value); break;
-                    default: s.Skip = true; break;
-                }
-
-                describeStatus[describe] = s;
+                describeChecks[describe].Add(new Check(
+                    m.Groups["name"].Value,
+                    m.Groups["mark"].Value switch { "+" => Statuses.Passed, "-" => Statuses.Failed, _ => Statuses.Skipped },
+                    ParseDuration(m.Groups["time"].Value)));
                 continue;
             }
 
@@ -244,7 +313,8 @@ public static class TestRunOutput
             if (m.Success)
             {
                 var res = m.Groups["res"].Value;
-                Put("go", m.Groups["name"].Value, res == "PASS" ? Statuses.Passed : res == "FAIL" ? Statuses.Failed : Statuses.Skipped, null);
+                Put("go", m.Groups["name"].Value, res == "PASS" ? Statuses.Passed : res == "FAIL" ? Statuses.Failed : Statuses.Skipped, null,
+                    ParseDuration(m.Groups["time"].Value));
                 continue;
             }
 
@@ -271,13 +341,17 @@ public static class TestRunOutput
             if (m.Success && awaiting is { } step && scenarioKey is not null)
             {
                 var res = m.Groups["res"].Value.ToLowerInvariant();
+                var rest = m.Groups["rest"].Value;
+                var time = ParenTime.Match(rest);
+                var detail = (m.Groups["res"].Value + (time.Success ? rest.Remove(time.Index, time.Length) : rest)).Trim().TrimEnd('.').Trim();
                 steps.Add(new StepResult(scenarioKey, step.Kw, step.Text,
                     res == "done" ? Statuses.Passed
                         : res == "error" ? Statuses.Failed
                         : res == "skipped" ? Statuses.Skipped
                         : res == "pending" ? Statuses.Pending
                         : Statuses.Undefined,
-                    res == "done" ? null : (m.Groups["res"].Value + m.Groups["rest"].Value).Trim()));
+                    res == "done" ? null : detail,
+                    time.Success ? ParseDuration(time.Groups["time"].Value) : null));
                 runners.Add("reqnroll");
                 awaiting = null;
                 continue;
@@ -288,7 +362,8 @@ public static class TestRunOutput
             {
                 var res = m.Groups["res"].Value;
                 var name = m.Groups["name"].Value.Trim();
-                Put("dotnet", name, res == "Passed" ? Statuses.Passed : res == "Failed" ? Statuses.Failed : Statuses.Skipped, null);
+                Put("dotnet", name, res == "Passed" ? Statuses.Passed : res == "Failed" ? Statuses.Failed : Statuses.Skipped, null,
+                    ParseDuration(m.Groups["time"].Value));
                 // Reqnroll prints a test's step trace after its result line.
                 scenarioKey = Key(LeafName(name));
                 awaiting = null;
@@ -302,16 +377,20 @@ public static class TestRunOutput
             }
         }
 
-        foreach (var (name, s) in describeStatus)
+        foreach (var (name, checks) in describeChecks)
         {
-            if (!s.Pass && !s.Fail && !s.Skip)
+            if (checks.Count == 0)
             {
                 continue;
             }
 
+            var failed = checks.Where(c => c.Status == Statuses.Failed).Select(c => c.Name).Distinct(StringComparer.Ordinal).ToList();
+            var timed = checks.Where(c => c.DurationMs is not null).ToList();
             Put("pester", name,
-                s.Fail ? Statuses.Failed : s.Pass ? Statuses.Passed : Statuses.Skipped,
-                s.Fail ? "failed: " + string.Join("; ", s.Failed.Distinct(StringComparer.Ordinal)) : null,
+                failed.Count > 0 ? Statuses.Failed : checks.Any(c => c.Status == Statuses.Passed) ? Statuses.Passed : Statuses.Skipped,
+                failed.Count > 0 ? "failed: " + string.Join("; ", failed) : null,
+                timed.Count > 0 ? timed.Sum(c => c.DurationMs!.Value) : null,
+                checks: checks,
                 leaf: false);
         }
 
@@ -330,6 +409,6 @@ public static class TestRunOutput
         }
 
         var runner = runners.Count == 0 ? "unknown" : string.Join("+", runners.OrderBy(r => r, StringComparer.Ordinal));
-        return new Run(runner, tests.Values.ToList(), steps, summary);
+        return new Run(runner, tests.Values.ToList(), steps, summary, runMs);
     }
 }

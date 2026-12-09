@@ -4612,3 +4612,13 @@
 .swarm-ctrl .e2e-about { margin: 2px 0 6px; }
 .swarm-ctrl .e2e-about > summary { cursor: pointer; font-size: 11px; color: var(--sc-text); }
 .swarm-ctrl .e2e-legend { display: flex; align-items: center; gap: 8px; font-size: 11px; margin: -4px 0 10px; color: var(--sc-text); }
+.swarm-ctrl .e2e-dur {
+  margin-left: auto; flex: none; font-family: var(--sc-font-mono); font-size: 11px; color: var(--sc-text);
+  padding: 0 6px; border: 1px solid var(--sc-border-2); border-radius: 3px; background: var(--sc-surface); cursor: help;
+  font-variant-numeric: tabular-nums;
+}
+.swarm-ctrl .e2e-dur--earlier { border-style: dashed; }
+.swarm-ctrl .e2e-dur--none { border-color: transparent; background: transparent; }
+.swarm-ctrl .e2e-run > summary .e2e-dur { margin-left: 0; }
+.swarm-ctrl .e2e-checks { margin: 6px 0 0 0; }
+.swarm-ctrl .e2e-checks > summary { cursor: pointer; font-size: 11px; color: var(--sc-text); }

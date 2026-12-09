@@ -914,6 +914,8 @@ export interface E2eStep {
   /** True when the runner printed no result for this step: it shows its scenario's result. */
   inherited: boolean;
   detail: string | null;
+  /** Only when the runner timed the step itself (Reqnroll). */
+  durationMs: number | null;
 }
 
 export interface E2eExamples {
@@ -939,7 +941,11 @@ export interface E2eScenario {
   steps: E2eStep[];
   examples: E2eExamples[];
   /** Every finished result the runs reported for this scenario, newest first. */
-  history: { status: E2eStatus; at: string; role: string | null; runner: string | null }[];
+  history: { status: E2eStatus; at: string; role: string | null; runner: string | null; durationMs: number | null; durationAtLeast: boolean }[];
+  /** How long the scenario took: from the result shown (`sameRun`), else from the latest run that timed it. */
+  duration: { ms: number; atLeast: boolean; at: string; role: string | null; runner: string | null; sameRun: boolean } | null;
+  /** Checks the runner timed inside the scenario (Pester `It`s). */
+  checks: { name: string; status: E2eStatus; durationMs: number | null }[];
 }
 
 export interface E2eFeature {
@@ -963,6 +969,8 @@ export interface E2eRun {
   failed: number;
   skipped: number;
   other: number;
+  /** The runners' own total ("finished in 76.80s", "Tests completed in 2.1s"). */
+  durationMs: number | null;
 }
 
 export interface E2eCounts {

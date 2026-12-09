@@ -334,6 +334,97 @@ public class WorkstreamE2eViewTests
         Assert.Equal(new[] { "evaluator", "evaluator", "generator" }, counter.History.Select(h => h.Role));
     }
 
+    // ── Durations ───────────────────────────────────────────────────────
+
+    [Theory]
+    [InlineData("355ms", 355L)]
+    [InlineData("1.05s", 1050L)]
+    [InlineData("2 m 3 s", 123_000L)]
+    [InlineData("12 ms", 12L)]
+    [InlineData("< 1 ms", 0L)]
+    [InlineData("0.012s", 12L)]
+    [InlineData("", null)]
+    [InlineData("soon", null)]
+    public void ParseDuration_reads_the_runners_formats(string text, long? ms) =>
+        Assert.Equal(ms, ParseDuration(text));
+
+    [Fact]
+    public void Each_runner_s_printed_times_are_kept()
+    {
+        var pester = Parse("""
+            Describing leftover counter is read-only
+              [+] never calls Remove-* 355ms (336ms|19ms)
+              [-] never calls Invoke-RestMethod 1.05s (1.04s|10ms)
+            Tests completed in 2.1s
+            """)!;
+        var describe = Assert.Single(pester.Tests);
+        Assert.Equal(1405L, describe.DurationMs);
+        Assert.Equal(new long?[] { 355, 1050 }, describe.Checks!.Select(c => c.DurationMs));
+        Assert.Equal(new[] { Statuses.Passed, Statuses.Failed }, describe.Checks!.Select(c => c.Status));
+        Assert.Equal(2100L, pester.DurationMs);
+
+        var dotnet = Parse("""
+              Passed LeftoverCounterIsReadOnly [12 ms]
+             Given Get-HubLeftoverCounts with the list calls mocked
+             -> done. (0.1s)
+             Then no Remove-* cmdlet is called
+             -> error: a Remove call was made (0.25s)
+            """)!;
+        Assert.Equal(12L, Assert.Single(dotnet.Tests).DurationMs);
+        Assert.Equal(new long?[] { 100, 250 }, dotnet.Steps.Select(s => s.DurationMs));
+        Assert.Equal("error: a Remove call was made", dotnet.Steps[1].Detail);
+
+        Assert.Equal(20L, Assert.Single(Parse("--- PASS: TestServiceRoutes (0.02s)")!.Tests).DurationMs);
+        Assert.Equal(12L, Assert.Single(Parse("test e2e::x_y_z ... ok <0.012s>")!.Tests).DurationMs);
+
+        // Plain libtest: no time per test, only the lower bound of a slow one and the binary's total.
+        var cargo = Parse("""
+            test e2e::slow_one has been running for over 60 seconds
+            test e2e::fast_one ... ok
+            test e2e::slow_one ... ok
+            test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 76.80s
+            """)!;
+        var slow = cargo.Tests.Single(t => t.Key == "slowone");
+        Assert.Equal((Statuses.Passed, 60_000L, true), (slow.Status, slow.DurationMs, slow.DurationAtLeast));
+        Assert.Null(cargo.Tests.Single(t => t.Key == "fastone").DurationMs);
+        Assert.Equal(76_800L, cargo.DurationMs);
+    }
+
+    [Fact]
+    public void Bind_times_a_scenario_from_its_result_else_from_the_latest_timed_run()
+    {
+        var at = DateTimeOffset.Parse("2026-12-09T12:00:00Z");
+        var runs = new List<WorkstreamE2eView.RecordedRun>
+        {
+            Recorded(1, at, "generator", """
+                Describing leftover counter is read-only
+                  [+] never calls Remove-* 300ms (290ms|10ms)
+                  [+] lists only 200ms (190ms|10ms)
+                """),
+            // The latest result is cargo's, which prints no time per test.
+            Recorded(2, at.AddMinutes(30), "evaluator", """
+                test e2e::leftover_counter_is_read_only ... ok
+                test e2e::rr0304_baseline_recorded_and_stable has been running for over 60 seconds
+                test e2e::rr0304_baseline_recorded_and_stable ... FAILED
+                """),
+        };
+
+        var view = WorkstreamE2eView.Bind("f.feature", GherkinDocument.Parse(Feature), runs, new HashSet<string>());
+
+        var counter = view.Scenarios[0];
+        Assert.Equal("cargo", counter.Runner);
+        Assert.Equal(500L, counter.Duration!.Ms);
+        Assert.False(counter.Duration.SameRun);
+        Assert.Equal(("pester", "generator", at), (counter.Duration.Runner, counter.Duration.Role, counter.Duration.At));
+        Assert.Equal(new[] { "never calls Remove-*", "lists only" }, counter.Checks.Select(c => c.Name));
+        Assert.Equal(new long?[] { null, 500 }, counter.History.Select(h => h.DurationMs));
+
+        var baseline = view.Scenarios[1];
+        Assert.Equal((60_000L, true, true), (baseline.Duration!.Ms, baseline.Duration.AtLeast, baseline.Duration.SameRun));
+        Assert.Null(view.Scenarios[2].Duration);
+        Assert.All(counter.Steps, s => Assert.Null(s.DurationMs));
+    }
+
     // ── Endpoint ────────────────────────────────────────────────────────
 
     [Fact]
