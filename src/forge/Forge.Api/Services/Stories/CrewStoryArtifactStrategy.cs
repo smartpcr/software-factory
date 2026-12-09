@@ -6249,7 +6249,9 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // Reqnroll `dotnet test` for .NET). The matching generator prompt
         // (BuildQaE2eGeneratorTask) instructs the agent to make the suite
         // runnable under exactly this command, so gate + prompt stay in sync.
-        var e2eTestCommand = E2eTestCommandForEcosystem(inputs.Ecosystem);
+        // Only this stage's scenarios: the whole e2e tree holds sibling stages'
+        // suites, red until their own implementation lands.
+        var e2eTestCommand = StageE2eGateCommand(inputs);
 
         // INVARIANT (forge_context.md "Agents NEVER write outside their worktree"):
         // the qa-e2e producer runs IN the workstream's real git worktree — NOT a
@@ -6335,6 +6337,9 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             qualityCommands: null,
             testCommand: e2eTestCommand,
             onIterationCommit: null,
+            // A go.work repo runs the gate only in the modules the diff touched.
+            testBaseRef: repo is null ? null : baseBranch,
+            testImpactedOnly: false,
             // 2026-05-21 — honour the repo's Edit-Repo gate timeouts here
             // too. The qa-e2e post-pass test gate is the sole gate on this
             // path; without forwarding the operator's TestTimeoutSec a long
@@ -6395,6 +6400,28 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             if (!File.Exists(diskPath)) continue; // staged-but-deleted edge case
             files[rel] = await File.ReadAllTextAsync(diskPath, ct);
         }
+        // An amend's suite is already on the base branch: a pass that needed no edit
+        // verified it there (the post-pass gate ran the scenarios), and there is no
+        // PR to open. The orchestrator completes the row. Only after a pass: a loop
+        // parked on questions also returns here. The pass ran the stage's scenarios
+        // green, so the items the stage it amends deferred to its implementation close.
+        var amendPassed = !string.IsNullOrEmpty(workstream.AmendsWorkstreamId)
+            && await this.LatestVerdictIsPassAsync(workstream.Id, ct);
+        if (amendPassed)
+        {
+            using var closeScope = this.scopeFactory.CreateScope();
+            var closeDb = closeScope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            if (await DeferredGaps.CloseForVerifiedStageAsync(closeDb, workstream.AmendsWorkstreamId!, workstream.Id, ct) > 0)
+            {
+                await closeDb.SaveChangesAsync(ct);
+            }
+        }
+
+        if (files.Count == 0 && amendPassed)
+        {
+            return files;
+        }
+
         if (files.Count == 0)
         {
             throw new InvalidOperationException(
@@ -6789,6 +6816,21 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     }
 
     /// <summary>
+    /// The post-pass gate command of a qa-e2e loop: this stage's scenarios only,
+    /// runnable as is. <see cref="StageE2eRunCommand"/> names the module
+    /// directory for the agent; the Go gate runs the command in each module the
+    /// diff touched and narrows <c>./...</c> to the changed packages, keeping
+    /// the <c>-run</c> filter.
+    /// </summary>
+    internal static string StageE2eGateCommand(QaE2ePromptInputs inputs)
+    {
+        if (!string.Equals(inputs.Ecosystem, "go", StringComparison.OrdinalIgnoreCase)) return StageE2eRunCommand(inputs);
+        var phase = inputs.PhaseSlug.Replace('-', '_');
+        var stage = inputs.StageSlug.Replace('-', '_');
+        return $"go test -count=1 -tags e2e -run '^TestE2E_{phase}_{stage}$' ./...";
+    }
+
+    /// <summary>
     /// How the qa-e2e agents run tests and wait on them: only this stage's
     /// suite, only the rows that changed, and blocking on the run instead of
     /// sleeping. harness:DSH-M4 stage 10.3-e2e iteration 6 (2026-12-07) spent
@@ -6867,6 +6909,17 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
 
                 Pass requires score >= 90 AND every acceptance scenario
                 {{coverageClause}}
+                AND every scenario PASSES when you run it. A failing scenario
+                is unmet, whatever the cause. The implementation this stage
+                verifies is never "outside this stage": this stage exists to
+                prove that implementation, so a scenario that fails because it
+                is missing or wrong goes under `Still needs improvement`, and
+                you do not pass and do not list it under `Deferred (outside
+                this stage):`. This overrides the deferral rule in your brief
+                for scenario results. Only an operator answer or decision pin
+                that names the scenario lets it stay red. Forge also runs this
+                stage's scenarios when you pass, and turns a red run back into
+                an iteration.
                 A required scenario that SKIPS or no-ops because a backing
                 service was unavailable is NOT covered — for `inline` /
                 `compose` setups the suite must self-provision its dependency
@@ -7672,6 +7725,20 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// against the test scenarios + setup alone).</item>
     /// </list>
     /// </summary>
+    private async Task<bool> LatestVerdictIsPassAsync(string workItemId, CancellationToken ct)
+    {
+        using var scope = this.scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+
+        // SQLite cannot order by DateTimeOffset in SQL; a stage has few iterations.
+        var latest = (await db.Deliverables.AsNoTracking()
+                .Where(d => d.WorkItemId == workItemId)
+                .ToListAsync(ct))
+            .OrderByDescending(d => d.CreatedAt)
+            .FirstOrDefault();
+        return string.Equals(latest?.Verdict, "pass", StringComparison.OrdinalIgnoreCase);
+    }
+
     private async Task<string> ReadImplWorkstreamDiffAsync(
         StorySpawnRow spawn, WorkstreamRow qaWorkstream, CancellationToken ct)
     {
@@ -10787,8 +10854,13 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             // failing stage, falling back into iter N+1 with the
             // failure carried forward through the deliverable Notes →
             // priorChain → next-iter evaluator prompt path.
+            //
+            // A qa-e2e loop runs it too, with its stage's scenarios as the test
+            // command: its pass otherwise rested on the evaluator alone, and
+            // harness:DSH-M5 stage 1.3-e2e (2026-12-08) passed at 100 with four
+            // of its five scenarios failing.
             Func<int, CancellationToken, Task<string?>>? onPassValidate = null;
-            if (isImplPhase &&
+            if ((isImplPhase || phaseTag.StartsWith("qa-e2e:", StringComparison.Ordinal)) &&
                 (!string.IsNullOrWhiteSpace(buildCommand)
                  || (qualityCommands is { Count: > 0 })
                  || !string.IsNullOrWhiteSpace(testCommand)))

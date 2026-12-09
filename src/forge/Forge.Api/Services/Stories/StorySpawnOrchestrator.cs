@@ -4745,6 +4745,30 @@ public sealed class StorySpawnOrchestrator
             // Producer succeeded but emitted nothing — treat the same as
             // a stall so the operator sees the row needs attention.
             var emptyRow = await db2.Workstreams.FirstOrDefaultAsync(ws => ws.Id == w.Id, ct);
+
+            // Except an E2E amend whose scenarios passed on the base branch as they
+            // are: verified, nothing to merge (the producer returns no files for an
+            // amend only after a pass).
+            if (emptyRow is not null && !string.IsNullOrEmpty(emptyRow.AmendsWorkstreamId)
+                && emptyRow.Status is not "cancelled" and not "complete" and not "paused")
+            {
+                emptyRow.Status = "complete";
+                emptyRow.StallReason = null;
+                emptyRow.Summary = $"Verified: this stage's scenarios pass on {baseBranch} unchanged, so there was no PR to open.";
+                emptyRow.LastActive = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                await db2.SaveChangesAsync(ct);
+                await TryCloseWorkItemAsync(control2, db2, w.Id, ct);
+                await db2.SaveChangesAsync(ct);
+                await EmitChange(hub, "ws-complete", spawn, ct);
+                if (repo is not null && !string.IsNullOrEmpty(emptyRow.Branch))
+                {
+                    await this.git.RemoveWorktreeAsync(repo, emptyRow.Branch, ct);
+                    await this.git.DeleteBranchAsync(repo, emptyRow.Branch, deleteRemote: true, ct);
+                }
+
+                return;
+            }
+
             if (emptyRow is not null && emptyRow.Status is not "cancelled" and not "complete" and not "paused")
             {
                 emptyRow.Status = WorkstreamStatuses.Stalled;

@@ -37,6 +37,7 @@ public static class WorkstreamsEndpoints
         grp.MapDelete("/{id}", Delete).WithName("DeleteWorkstream");
         grp.MapPost("/{id}/pr", OpenPr).WithName("OpenWorkstreamPr");
         grp.MapPost("/{id}/restart", Restart).WithName("RestartWorkstream");
+        grp.MapPost("/{id}/rerun-e2e", RerunE2e).WithName("RerunWorkstreamE2e");
         grp.MapPost("/{id}/retry", Retry).WithName("RetryWorkstream");
         grp.MapPost("/{id}/cancel", Cancel).WithName("CancelWorkstream");
         // Phase 70 — operator-override ACCEPT mirrors plan-doc Phase 43:
@@ -984,6 +985,56 @@ public static class WorkstreamsEndpoints
         return outcome.Ok
             ? Results.Ok(outcome.Payload)
             : Results.Problem(type: outcome.ProblemType, title: outcome.Title, detail: outcome.Detail, statusCode: outcome.StatusCode);
+    }
+
+    /// <summary>
+    /// POST /api/workstreams/{id}/rerun-e2e — run a finished E2E stage again after its
+    /// implementation (<see cref="Forge.Api.Services.Stories.E2eRerun"/>). Optional body
+    /// <c>{ "reason": "…" }</c>. Returns the re-run workstream; an open one is returned
+    /// as is.
+    /// </summary>
+    private static async Task<IResult> RerunE2e(
+        HttpContext ctx,
+        string id,
+        ProductDbContext db,
+        CancellationToken ct)
+    {
+        var auth = ForgeUser.RequireWriter(ctx);
+        if (auth is not null) return auth;
+
+        string? reason = null;
+        if (ctx.Request.ContentLength is > 0)
+        {
+            try
+            {
+                var body = await System.Text.Json.JsonSerializer.DeserializeAsync<System.Text.Json.JsonElement>(ctx.Request.Body, cancellationToken: ct);
+                if (body.ValueKind == System.Text.Json.JsonValueKind.Object && body.TryGetProperty("reason", out var r) && r.ValueKind == System.Text.Json.JsonValueKind.String)
+                {
+                    reason = r.GetString();
+                }
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                return Results.Problem(title: "Body must be JSON: { \"reason\": \"...\" }", statusCode: 400);
+            }
+        }
+
+        var result = await Forge.Api.Services.Stories.E2eRerun.AddAsync(db, id, reason, ct);
+        if (result.Rerun is null)
+        {
+            return Results.Problem(title: "Cannot re-run this E2E stage", detail: result.Problem, statusCode: 409);
+        }
+
+        return Results.Ok(new
+        {
+            id = result.Rerun.Id,
+            name = result.Rerun.Name,
+            branch = result.Rerun.Branch,
+            status = result.Rerun.Status,
+            deps = result.Rerun.DepsJson,
+            created = result.Created,
+            rerunOf = id,
+        });
     }
 
     /// <summary>

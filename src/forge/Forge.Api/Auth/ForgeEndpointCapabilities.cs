@@ -20,6 +20,7 @@ public static class ForgeEndpointCapabilities
         ["AcceptWorkstream"] = new("workstream.accept", "workstream"),
         ["CancelWorkstream"] = new("workstream.cancel", "workstream"),
         ["RestartWorkstream"] = new("workstream.restart", "workstream"),
+        ["RerunWorkstreamE2e"] = new("workstream.restart", "workstream"),
         ["PauseStorySpawn"] = new(ForgeCapabilities.SpawnPause, "spawn"),
         ["ResumeStorySpawn"] = new(ForgeCapabilities.SpawnResume, "spawn"),
         ["RetryStorySpawn"] = new(ForgeCapabilities.SpawnResume, "spawn"),

@@ -188,6 +188,29 @@ public static class DeferredGaps
     /// <param name="db">The product database.</param>
     /// <param name="storyId">The story work item id.</param>
     /// <param name="ct">Cancels the query.</param>
+    /// <summary>
+    /// Closes the open deferred items of <paramref name="stageWorkstreamId"/> once
+    /// <paramref name="verifiedBy"/>, an E2E re-run of that stage, passed with its
+    /// scenarios green: they waited for exactly that. Saves nothing; returns the count.
+    /// </summary>
+    public static async Task<int> CloseForVerifiedStageAsync(
+        ProductDbContext db, string stageWorkstreamId, string verifiedBy, CancellationToken ct)
+    {
+        var prefix = $"{stageWorkstreamId}--deferred-";
+        var open = await db.WorkItems
+            .Where(w => w.Type == ItemType && w.Id.StartsWith(prefix) && !ClosedStates.Contains(w.State))
+            .ToListAsync(ct);
+        var now = DateTimeOffset.UtcNow;
+        foreach (var item in open)
+        {
+            item.State = "resolved";
+            item.DescriptionMd += $"\n\nResolved {now:yyyy-MM-dd}: the E2E re-run `{verifiedBy}` passed with this stage's scenarios green.";
+            item.UpdatedAt = now;
+        }
+
+        return open.Count;
+    }
+
     public static Task<List<WorkItemRow>> OpenAsync(ProductDbContext db, string storyId, CancellationToken ct) =>
         db.WorkItems.AsNoTracking()
             .Where(w => w.ParentId == storyId && w.Type == ItemType && !ClosedStates.Contains(w.State))
