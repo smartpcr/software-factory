@@ -465,6 +465,39 @@ public class PlanRevisionServiceTests
         Assert.Equal(new[] { "phase-p/stage-alpha", "phase-p/stage-beta", "phase-p/stage-gamma" }, PlanReconciler.StageOrderOf(json));
     }
 
+    /// <summary>
+    /// Stages are gated on the previous stage's E2E workstream, so a stage that names
+    /// "X — E2E" must also wait for X's amend (hci:HUB-E2E, 2026-12-08: the rr0304
+    /// rollout named only "Deploy config writer … — E2E" and never waited for its amend).
+    /// </summary>
+    [Fact]
+    public void A_Stage_Gated_On_An_E2E_Workstream_Waits_For_The_Amend_Of_Its_Impl()
+    {
+        static WorkstreamRow Ws(string id, string name, string anchor, string status, string? deps = null, string category = "impl", string? amends = null) => new()
+        {
+            Id = id, Name = name, PlanAnchor = anchor, Status = status, DepsJson = deps, Category = category, AmendsWorkstreamId = amends,
+        };
+
+        var writer = Ws("w", "Writer", "phase-p/stage-writer", "complete", deps: "[\"Setup — E2E\"]");
+        var writerE2e = Ws("w-e2e", "Writer — E2E", "phase-p/stage-writer/e2e", "complete", deps: "[\"Writer\"]", category: "qa-e2e");
+        var setup = Ws("s", "Setup", "phase-p/stage-setup", "complete");
+        var setupE2e = Ws("s-e2e", "Setup — E2E", "phase-p/stage-setup/e2e", "complete", deps: "[\"Setup\"]", category: "qa-e2e");
+        var rollout = Ws("r", "Rollout", "phase-p/stage-rollout", "planning", deps: "[\"Writer — E2E\"]");
+        var writerAmend = Ws("w-am", "Writer — amend 1", "phase-p/stage-writer@amend-1", "active", amends: "w");
+        var setupAmend = Ws("s-am", "Setup — amend 1", "phase-p/stage-setup@amend-1", "active", amends: "s");
+
+        var rows = new[] { setup, setupE2e, writer, writerE2e, rollout, writerAmend, setupAmend };
+        Assert.True(PlanReconciler.LinkAmendments(rows) > 0);
+
+        static List<string> Deps(string? json) => System.Text.Json.JsonSerializer.Deserialize<List<string>>(json ?? "[]") ?? new();
+        Assert.Equal(new[] { "Writer — E2E", "Writer — amend 1" }, Deps(rollout.DepsJson));
+        // The writer's amend follows the writer's deps, gated on Setup's E2E, so it waits for Setup's amend.
+        Assert.Equal(new[] { "Setup — E2E", "Setup — amend 1" }, Deps(writerAmend.DepsJson));
+
+        // Idempotent.
+        Assert.Equal(0, PlanReconciler.LinkAmendments(rows));
+    }
+
     private static async Task<PlanReconciler.ReconciliationReport?> Reconcile(ForgeWebApplicationFactory f, string spawnId, bool hold)
     {
         using var scope = f.Services.CreateScope();

@@ -924,6 +924,27 @@ public sealed class PlanReconciler
             return 0;
         }
 
+        // Most stages depend on the previous stage's E2E workstream (the prior-stage
+        // E2E gate), not on its impl workstream, so a dependency on "X — E2E" also
+        // waits for the amends of X itself (hci:HUB-E2E, 2026-12-08: "Bvthost rollout
+        // batch on rr0304" named only "Deploy config writer … — E2E" and did not wait
+        // for "Deploy config writer … — amend 1").
+        var implByAnchor = live
+            .Where(w => w.Category != WorkstreamCategories.QaE2e && string.IsNullOrEmpty(w.AmendsWorkstreamId) && !string.IsNullOrEmpty(w.PlanAnchor))
+            .GroupBy(w => w.PlanAnchor!, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.First().Name, StringComparer.Ordinal);
+        var implNameOfQa = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var qa in live.Where(w => w.Category == WorkstreamCategories.QaE2e
+            && string.IsNullOrEmpty(w.AmendsWorkstreamId)
+            && w.PlanAnchor is not null
+            && w.PlanAnchor.EndsWith(CrewStoryArtifactStrategy.QaE2eAnchorSuffix, StringComparison.Ordinal)))
+        {
+            if (implByAnchor.TryGetValue(qa.PlanAnchor![..^CrewStoryArtifactStrategy.QaE2eAnchorSuffix.Length], out var implName))
+            {
+                implNameOfQa.TryAdd(qa.Name, implName);
+            }
+        }
+
         var changed = 0;
         foreach (var w in live)
         {
@@ -944,7 +965,16 @@ public sealed class PlanReconciler
 
             var deps = ParseDeps(source);
             var linked = new List<string>(deps);
+            var originals = new List<string>(deps);
             foreach (var dep in deps)
+            {
+                if (implNameOfQa.TryGetValue(dep, out var implName) && !originals.Contains(implName, StringComparer.OrdinalIgnoreCase))
+                {
+                    originals.Add(implName);
+                }
+            }
+
+            foreach (var dep in originals)
             {
                 if (!amendsByOriginalName.TryGetValue(dep, out var amends))
                 {
