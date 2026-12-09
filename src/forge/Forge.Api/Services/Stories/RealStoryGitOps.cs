@@ -53,6 +53,14 @@ public sealed class RealStoryGitOps : IStoryGitOps
     /// </summary>
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> branchLocks = new();
 
+    /// <summary>
+    /// Files read at a full commit sha (<see cref="ReadFileAtCommitAsync"/>), which never
+    /// change. A plan-revision review reads the plan at each commit that edited it.
+    /// </summary>
+    private static readonly ConcurrentDictionary<string, string?> fileAtCommitCache = new(StringComparer.Ordinal);
+
+    private const int FileAtCommitCacheLimit = 2000;
+
     public RealStoryGitOps(
         ILogger<RealStoryGitOps>? logger = null,
         IEnumerable<Forge.Api.Auth.IAuthService>? authServices = null)
@@ -620,6 +628,53 @@ public sealed class RealStoryGitOps : IStoryGitOps
         await this.RunGitCaptureAsync(root, ct, "fetch", "origin", branch);
         var (code, stdout, _) = await this.RunGitCaptureAsync(root, ct, "show", $"origin/{branch}:{filePath}");
         return code == 0 ? stdout : null;
+    }
+
+    public async Task<IReadOnlyList<FileCommit>> ListFileCommitsAsync(RepoRow? repo, string branch, string filePath, int max, CancellationToken ct = default)
+    {
+        var root = ResolveCloneRoot(repo);
+        var (code, stdout, _) = await this.RunGitCaptureAsync(
+            root, ct, "log", "--first-parent", $"-n{Math.Max(1, max)}", "--format=%H%x09%s", $"origin/{branch}", "--", filePath);
+        if (code != 0)
+        {
+            return Array.Empty<FileCommit>();
+        }
+
+        var commits = new List<FileCommit>();
+        foreach (var line in stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var tab = line.IndexOf('\t');
+            commits.Add(tab > 0 ? new FileCommit(line[..tab], line[(tab + 1)..]) : new FileCommit(line, string.Empty));
+        }
+
+        return commits;
+    }
+
+    public async Task<string?> ReadFileAtCommitAsync(RepoRow? repo, string commit, string filePath, CancellationToken ct = default)
+    {
+        var root = ResolveCloneRoot(repo);
+
+        // A file at a full commit sha never changes, so it is read once per process.
+        var immutable = commit.Length == 40 && commit.All(Uri.IsHexDigit);
+        var key = $"{root}|{commit}|{filePath}";
+        if (immutable && fileAtCommitCache.TryGetValue(key, out var cached))
+        {
+            return cached;
+        }
+
+        var (code, stdout, _) = await this.RunGitCaptureAsync(root, ct, "show", $"{commit}:{filePath}");
+        var text = code == 0 ? stdout : null;
+        if (immutable)
+        {
+            if (fileAtCommitCache.Count >= FileAtCommitCacheLimit)
+            {
+                fileAtCommitCache.Clear();
+            }
+
+            fileAtCommitCache[key] = text;
+        }
+
+        return text;
     }
 
     public async Task MergeAsync(RepoRow? repo, string branch, string baseBranch, CancellationToken ct = default)

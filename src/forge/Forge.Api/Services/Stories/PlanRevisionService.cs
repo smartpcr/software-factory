@@ -44,6 +44,12 @@ public sealed class PlanRevisionService
     /// <summary><see cref="OperatorPromptRow.CreatedBy"/> of the notice to a stage the operator's revision changed.</summary>
     public const string RevisedAuthor = PlanGaps.RevisedAuthor;
 
+    /// <summary>Marks an amend's anchor: <c>{stage}@amend-{n}</c> (and <c>…/e2e</c> for an E2E amend).</summary>
+    internal const string AmendAnchorMarker = "@amend-";
+
+    /// <summary>The heading in an amend's brief above the stage as it read when the amend took it.</summary>
+    internal const string AmendStageHeading = "## The stage as it reads now";
+
     private readonly ProductDbContext db;
     private readonly IStoryGitOps git;
     private readonly PlanReconciler reconciler;
@@ -200,7 +206,19 @@ public sealed class PlanRevisionService
                 {
                     // Reviewed, no action: a finished row keeps its work and gets no
                     // amend; a started row takes the brief at the next reconcile, silently.
-                    row.PlanScopeHash = PlanScope.Hash(BriefFor(row, stage));
+                    var reviewedScope = PlanScope.Hash(BriefFor(row, stage));
+                    row.PlanScopeHash = reviewedScope;
+                    if (impact.Kind == Kinds.Amend)
+                    {
+                        // The review compares with what shipped last, the latest amend.
+                        foreach (var a in await this.db.Workstreams
+                            .Where(w => w.AmendsWorkstreamId == row.Id && w.Status != "cancelled")
+                            .ToListAsync(ct))
+                        {
+                            a.PlanScopeHash = reviewedScope;
+                        }
+                    }
+
                     reviewed.Add(row.Id);
                 }
 
@@ -217,7 +235,15 @@ public sealed class PlanRevisionService
                         break;
                     }
 
-                    await this.TakeBriefAsync(row, stage, now, ct);
+                    if (string.IsNullOrEmpty(row.AmendsWorkstreamId))
+                    {
+                        await this.TakeBriefAsync(row, stage, now, ct);
+                    }
+                    else
+                    {
+                        await this.TakeAmendBriefAsync(row, stage, impact, now, ct);
+                    }
+
                     this.db.OperatorPrompts.Add(new OperatorPromptRow
                     {
                         WorkstreamId = row.Id,
@@ -334,6 +360,18 @@ public sealed class PlanRevisionService
             .GroupBy(r => r.AmendsWorkstreamId!, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
 
+        // Who changed a stage since a workstream took it: Forge's own PRs (evidence,
+        // retargets, the plan agent's gap revisions) are not the operator's revision.
+        PlanAuthorship? authorship = null;
+        async Task<bool> OnlyForgeChangedAsync(WorkstreamRow scopeRow, string? taken, PlanParser.CanonicalStage stage)
+        {
+            authorship ??= await PlanAuthorship.ForSpawnAsync(this.db, this.git, plan.Spawn, plan.Repo, plan.BaseBranch, plan.PlanPath, ct);
+            return await authorship.OnlyForgeChangedAsync(stage.Anchor, taken, s => ScopeBrief(scopeRow, s), ct);
+        }
+
+        bool Started(WorkstreamRow r) =>
+            !IsFinished(r) && (ran.Contains(r.Id) || r.Status is "active" or "review" or "paused" or WorkstreamStatuses.Stalled);
+
         var impacted = new List<Impact>();
         var automatic = new List<AutoChange>();
         foreach (var row in rows)
@@ -343,16 +381,28 @@ public sealed class PlanRevisionService
                 continue;
             }
 
-            var finished = row.Status is "complete" or "merging";
-            var started = !finished && (ran.Contains(row.Id) || row.Status is "active" or "review" or "paused" or WorkstreamStatuses.Stalled);
+            var finished = IsFinished(row);
+            var started = Started(row);
             var stage = plan.StageFor(row);
             briefs.TryGetValue(row.Id, out var oldBrief);
+
+            // A finished stage's amends, oldest first. While one is still to finish, it
+            // carries the stage: a further revision goes to it, never to a second amend.
+            amendsOf.TryGetValue(row.Id, out var amends);
+            var openAmend = finished ? amends?.LastOrDefault(a => !IsFinished(a)) : null;
 
             if (stage is null)
             {
                 if (finished)
                 {
                     automatic.Add(new AutoChange(row.Id, row.Name, "Finished; its stage was removed. It stays as shipped (historic)."));
+                    if (openAmend is not null)
+                    {
+                        briefs.TryGetValue(openAmend.Id, out var openBrief);
+                        impacted.Add(new Impact(openAmend.Id, openAmend.Name, openAmend.Category, openAmend.Status, openAmend.PlanAnchor, Kinds.Cancel,
+                            "Cancel this amend: its stage was removed from the plan. Its branch, PR and history are kept.",
+                            DefaultSelected: true, openAmend.StallReason, PlanScope.Diff(AmendStageText(openBrief), null)));
+                    }
                 }
                 else if (started)
                 {
@@ -369,20 +419,46 @@ public sealed class PlanRevisionService
             }
 
             var brief = BriefFor(row, stage);
-            var taken = !string.IsNullOrEmpty(row.PlanScopeHash) ? row.PlanScopeHash : PlanScope.Hash(oldBrief);
             var current = PlanScope.Hash(brief);
+
+            if (openAmend is not null)
+            {
+                if (string.Equals(openAmend.PlanScopeHash, current, StringComparison.Ordinal)
+                    || await OnlyForgeChangedAsync(openAmend, openAmend.PlanScopeHash, stage))
+                {
+                    continue;
+                }
+
+                briefs.TryGetValue(openAmend.Id, out var amendBrief);
+                var amendStalled = openAmend.Status == WorkstreamStatuses.Stalled || IsWaitingForPlan(openAmend);
+                impacted.Add(new Impact(openAmend.Id, openAmend.Name, openAmend.Category, openAmend.Status, openAmend.PlanAnchor,
+                    amendStalled ? Kinds.Resume : Kinds.Notify,
+                    amendStalled
+                        ? "Stalled amend: give it the revised stage and a notice, then Retry so it resumes at its next iteration."
+                        : "Amend not finished yet: give it the revised stage and a notice; it takes both at its next iteration.",
+                    DefaultSelected: true, openAmend.StallReason, PlanScope.Diff(AmendStageText(amendBrief), brief)));
+                continue;
+            }
+
+            // What shipped last: the latest amend of a finished stage, or the stage itself.
+            var head = finished && amends is { Count: > 0 } ? amends[^1] : row;
+            briefs.TryGetValue(head.Id, out var headBrief);
+            var shippedBrief = ReferenceEquals(head, row) ? oldBrief : AmendStageText(headBrief);
+            var taken = !string.IsNullOrEmpty(head.PlanScopeHash) ? head.PlanScopeHash : PlanScope.Hash(shippedBrief);
             if (string.Equals(taken, current, StringComparison.Ordinal))
             {
                 continue;
             }
 
-            if (finished && amendsOf.TryGetValue(row.Id, out var amends)
-                && amends.Any(a => string.Equals(a.PlanScopeHash, current, StringComparison.Ordinal)))
+            if ((finished || started) && await OnlyForgeChangedAsync(row, taken, stage))
             {
+                // Edited only by Forge's own PRs since it was taken: its own evidence, a
+                // sibling's retarget, the plan agent's gap revision. A started stage takes
+                // that at the next reconcile, as it always did.
                 continue;
             }
 
-            var diff = PlanScope.Diff(oldBrief, brief);
+            var diff = PlanScope.Diff(shippedBrief, brief);
             if (finished)
             {
                 impacted.Add(new Impact(row.Id, row.Name, row.Category, row.Status, row.PlanAnchor, Kinds.Amend,
@@ -433,10 +509,52 @@ public sealed class PlanRevisionService
         && row.StallReason is not null
         && row.StallReason.StartsWith(PlanGaps.WaitingReasonPrefix, StringComparison.Ordinal);
 
+    private static bool IsFinished(WorkstreamRow row) => row.Status is "complete" or "merging";
+
     private static string BriefFor(WorkstreamRow row, PlanParser.CanonicalStage stage) =>
         row.Category == WorkstreamCategories.QaE2e
             ? PlanReconciler.QaE2eStageDescription(stage)
             : PlanReconciler.StageDescription(stage);
+
+    /// <summary>The brief a workstream would take from <paramref name="stage"/>; null for E2E when the stage has no scenarios.</summary>
+    internal static string? ScopeBrief(WorkstreamRow row, PlanParser.CanonicalStage stage) =>
+        row.Category == WorkstreamCategories.QaE2e && stage.TestScenarios.Count == 0 ? null : BriefFor(row, stage);
+
+    /// <summary>The stage an amend's brief carries (the part under <see cref="AmendStageHeading"/>).</summary>
+    internal static string? AmendStageText(string? amendBrief)
+    {
+        if (string.IsNullOrEmpty(amendBrief))
+        {
+            return amendBrief;
+        }
+
+        var at = amendBrief.IndexOf(AmendStageHeading, StringComparison.Ordinal);
+        return at < 0 ? amendBrief : amendBrief[(at + AmendStageHeading.Length)..].TrimStart('\r', '\n');
+    }
+
+    /// <summary>
+    /// An amend's brief after a further revision of its stage: the original request stays,
+    /// what changed again is listed under its own heading, and the stage is replaced.
+    /// </summary>
+    internal static string ReviseAmendBrief(string? amendBrief, IReadOnlyList<PlanScope.DiffLine> diff, string brief, DateTimeOffset now)
+    {
+        var text = amendBrief ?? string.Empty;
+        var at = text.IndexOf(AmendStageHeading, StringComparison.Ordinal);
+        var sb = new StringBuilder((at < 0 ? text : text[..at]).TrimEnd());
+        sb.AppendLine().AppendLine();
+        sb.Append("## Revised again on ").AppendLine(now.ToString("yyyy-MM-dd"));
+        sb.AppendLine("The operator revised the stage while this amend was under way. Implement these changes too:");
+        foreach (var line in diff)
+        {
+            sb.Append(line.Op == '+' ? "* added: " : "* removed: ").AppendLine(line.Text);
+        }
+
+        sb.AppendLine();
+        sb.AppendLine(AmendStageHeading);
+        sb.AppendLine();
+        sb.Append(brief);
+        return sb.ToString();
+    }
 
     // ── actions ───────────────────────────────────────────────────────────
 
@@ -458,6 +576,32 @@ public sealed class PlanRevisionService
             wi.UpdatedAt = now;
         }
 
+        await this.DismissEarlierNoticesAsync(row, now, ct);
+    }
+
+    /// <summary>
+    /// An amend still under way takes a further revision of its stage: it keeps its name and
+    /// what it was asked to amend, adds what changed again, and carries the revised stage.
+    /// </summary>
+    private async Task TakeAmendBriefAsync(WorkstreamRow row, PlanParser.CanonicalStage stage, Impact impact, DateTimeOffset now, CancellationToken ct)
+    {
+        var brief = BriefFor(row, stage);
+        row.PlanContentHash = stage.ContentHash;
+        row.PlanScopeHash = PlanScope.Hash(brief);
+
+        var wi = await this.db.WorkItems.FirstOrDefaultAsync(w => w.Id == row.Id, ct);
+        if (wi is not null)
+        {
+            wi.DescriptionMd = ReviseAmendBrief(wi.DescriptionMd, impact.Diff, brief, now);
+            wi.PlanContentHash = stage.ContentHash;
+            wi.UpdatedAt = now;
+        }
+
+        await this.DismissEarlierNoticesAsync(row, now, ct);
+    }
+
+    private async Task DismissEarlierNoticesAsync(WorkstreamRow row, DateTimeOffset now, CancellationToken ct)
+    {
         // Earlier unread "plan revised" notices are superseded by this one.
         var earlier = await this.db.OperatorPrompts
             .Where(p => p.WorkstreamId == row.Id && p.CreatedBy == RevisedAuthor && p.DismissedAt == null)
@@ -587,7 +731,7 @@ public sealed class PlanRevisionService
         }
 
         sb.AppendLine();
-        sb.AppendLine("## The stage as it reads now");
+        sb.AppendLine(AmendStageHeading);
         sb.AppendLine();
         sb.Append(brief);
         return sb.ToString();
@@ -678,11 +822,12 @@ public sealed class PlanRevisionService
         }
 
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(planMd.Replace("\r\n", "\n"))))[..16].ToLowerInvariant();
-        return new PlanRead(spawn, baseBranch, planPath, hash, stages);
+        return new PlanRead(spawn, repo, baseBranch, planPath, hash, stages);
     }
 
     private sealed record PlanRead(
         StorySpawnRow Spawn,
+        RepoRow? Repo,
         string BaseBranch,
         string PlanPath,
         string PlanHash,
@@ -691,7 +836,10 @@ public sealed class PlanRevisionService
         private readonly Dictionary<string, PlanParser.CanonicalStage> byAnchor =
             Stages.GroupBy(s => s.Anchor, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
 
-        /// <summary>The stage a workstream belongs to; null when the plan no longer has it (or, for E2E, no scenarios).</summary>
+        /// <summary>
+        /// The stage a workstream belongs to (an amend, <c>{stage}@amend-{n}</c>, belongs to
+        /// its original's stage); null when the plan no longer has it (or, for E2E, no scenarios).
+        /// </summary>
         public PlanParser.CanonicalStage? StageFor(WorkstreamRow row)
         {
             var anchor = row.PlanAnchor;
@@ -704,6 +852,12 @@ public sealed class PlanRevisionService
             if (qa && anchor.EndsWith(CrewStoryArtifactStrategy.QaE2eAnchorSuffix, StringComparison.Ordinal))
             {
                 anchor = anchor[..^CrewStoryArtifactStrategy.QaE2eAnchorSuffix.Length];
+            }
+
+            var amend = anchor.IndexOf(AmendAnchorMarker, StringComparison.Ordinal);
+            if (amend > 0)
+            {
+                anchor = anchor[..amend];
             }
 
             if (!this.byAnchor.TryGetValue(anchor, out var stage))

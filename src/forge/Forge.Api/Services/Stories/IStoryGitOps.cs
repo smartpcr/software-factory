@@ -88,6 +88,17 @@ public interface IStoryGitOps
     /// <summary>Reads a file from the branch tip; null when missing.</summary>
     Task<string?> ReadFileAsync(RepoRow? repo, string branch, string filePath, CancellationToken ct = default);
 
+    /// <summary>
+    /// The commits on <c>origin/{branch}</c>'s first-parent line that changed
+    /// <paramref name="filePath"/>, newest first, at most <paramref name="max"/>. Reads what
+    /// the last fetch brought (<see cref="ReadFileAsync"/> fetches); empty on any git error.
+    /// <see cref="PlanAuthorship"/> uses it to tell who changed a plan stage.
+    /// </summary>
+    Task<IReadOnlyList<FileCommit>> ListFileCommitsAsync(RepoRow? repo, string branch, string filePath, int max, CancellationToken ct = default);
+
+    /// <summary>Reads a file as it was at <paramref name="commit"/>; null when it did not exist there.</summary>
+    Task<string?> ReadFileAtCommitAsync(RepoRow? repo, string commit, string filePath, CancellationToken ct = default);
+
     /// <summary>Merges <paramref name="branch"/> into <paramref name="baseBranch"/>; tests just copy the tree.</summary>
     Task MergeAsync(RepoRow? repo, string branch, string baseBranch, CancellationToken ct = default);
 
@@ -547,6 +558,9 @@ public interface IStoryGitOps
     /// </summary>
     Task AbortMergeAsync(RepoRow? repo, string branch, CancellationToken ct = default);
 }
+
+/// <summary>A commit that changed a file: its sha and subject line (<see cref="IStoryGitOps.ListFileCommitsAsync"/>).</summary>
+public sealed record FileCommit(string Sha, string Subject);
 
 /// <summary>
 /// Phase 79c — outcome of <see cref="IStoryGitOps.MergeBaseIntoBranchAndDetectConflictsAsync"/>

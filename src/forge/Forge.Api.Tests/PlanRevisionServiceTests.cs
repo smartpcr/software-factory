@@ -498,6 +498,156 @@ public class PlanRevisionServiceTests
         Assert.Equal(0, PlanReconciler.LinkAmendments(rows));
     }
 
+    /// <summary>
+    /// Forge's own PRs edit a finished stage's text: its PR records what it built, and the
+    /// plan agent's gap revision settles a gap there. Neither is the operator's revision,
+    /// so the review does not offer an amend; an operator's commit still is (hci:HUB-E2E,
+    /// 2026-12-09: 19 finished stages relisted, all edited only by Forge's PRs but two).
+    /// </summary>
+    [Fact]
+    public async Task A_Finished_Stage_Edited_Only_By_Forge_PRs_Is_Not_Relisted()
+    {
+        using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot + apply migrations */ }
+        var s = await Seed(f, "WI-rev-own");
+        await s.Commit(f, "main", PlanV1);
+        await Reconcile(f, s.SpawnId, hold: true);
+        var shippedId = PlanReconciler.WorkstreamIdFor(s.StoryId, Shipped);
+        await Start(f, s, Shipped, "complete");
+        await s.Ship(f, shippedId, "PR org/repo#12");
+
+        // Its own PR records what it built, in words the scope does not ignore.
+        var own = PlanV1.Replace("- [ ] write the guard", "- [x] write the guard; built as `src/guard.ps1`, which reads the lease file");
+        await s.Commit(f, "main", own, "[impl] Shipped (#12)");
+
+        // The plan agent's revision settles a gap in it.
+        await s.RecordPr(f, "PR org/repo#13", PlanGaps.DocWorkItemId(s.SpawnId));
+        var gap = own.Replace("which reads the lease file", "which reads the lease file and the lab name");
+        await s.Commit(f, "main", gap, "[plan-implementation-plan] story (#13)");
+
+        using (var scope = f.Services.CreateScope())
+        {
+            var preview = await scope.ServiceProvider.GetRequiredService<PlanRevisionService>().PreviewAsync(s.StoryId, default);
+            Assert.DoesNotContain(preview.Impacted, i => i.WorkstreamId == shippedId);
+        }
+
+        // The operator's revision (a PR Forge did not open) is listed for an amend.
+        var revised = gap.Replace("and the lab name", "and the lab name\n- [ ] drop the reservation check from the guard");
+        await s.Commit(f, "main", revised, "Merge pull request #14 from operator/revise-guard");
+        using (var scope = f.Services.CreateScope())
+        {
+            var preview = await scope.ServiceProvider.GetRequiredService<PlanRevisionService>().PreviewAsync(s.StoryId, default);
+            var amend = Assert.Single(preview.Impacted, i => i.WorkstreamId == shippedId);
+            Assert.Equal(PlanRevisionService.Kinds.Amend, amend.Kind);
+            Assert.Contains(amend.Diff, d => d.Op == '+' && d.Text.Contains("drop the reservation check"));
+        }
+    }
+
+    /// <summary>
+    /// While a finished stage's amend is still under way, a further revision of the stage
+    /// goes to that amend (its brief and a notice), not to a second amend of the original.
+    /// Once the amend ships, its own PR's evidence is not a revision either.
+    /// </summary>
+    [Fact]
+    public async Task A_Revision_Of_A_Stage_Whose_Amend_Is_Under_Way_Goes_To_The_Amend()
+    {
+        using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot + apply migrations */ }
+        var s = await Seed(f, "WI-rev-open-amend");
+        await s.Commit(f, "main", PlanV1);
+        await Reconcile(f, s.SpawnId, hold: true);
+        var shippedId = PlanReconciler.WorkstreamIdFor(s.StoryId, Shipped);
+        await Start(f, s, Shipped, "complete");
+        await s.Commit(f, "main", PlanV2, "docs: revise the guard");
+
+        string amendId;
+        using (var scope = f.Services.CreateScope())
+        {
+            var svc = scope.ServiceProvider.GetRequiredService<PlanRevisionService>();
+            var preview = await svc.PreviewAsync(s.StoryId, default);
+            var result = await svc.ApplyAsync(s.StoryId, new PlanRevisionService.ApplyRequest(preview.PlanHash, new[] { shippedId }), "op", default);
+            amendId = Assert.Single(result.AmendWorkstreams);
+        }
+
+        var v3 = PlanV2.Replace("- [ ] drop the reservation check from the guard", "- [ ] drop the reservation check from the guard\n- [ ] log the lease holder");
+        await s.Commit(f, "main", v3, "docs: revise the guard again");
+        using (var scope = f.Services.CreateScope())
+        {
+            var svc = scope.ServiceProvider.GetRequiredService<PlanRevisionService>();
+            var preview = await svc.PreviewAsync(s.StoryId, default);
+            Assert.DoesNotContain(preview.Impacted, i => i.WorkstreamId == shippedId);
+            var toAmend = Assert.Single(preview.Impacted, i => i.WorkstreamId == amendId);
+            Assert.Equal(PlanRevisionService.Kinds.Notify, toAmend.Kind);
+            Assert.Contains(toAmend.Diff, d => d.Op == '+' && d.Text.Contains("log the lease holder"));
+            Assert.DoesNotContain(toAmend.Diff, d => d.Text.Contains("drop the reservation check"));
+
+            var result = await svc.ApplyAsync(s.StoryId, new PlanRevisionService.ApplyRequest(preview.PlanHash, new[] { amendId }), "op", default);
+            Assert.Contains(amendId, result.Notified);
+            Assert.Empty(result.AmendWorkstreams);
+        }
+
+        using (var check = f.Services.CreateScope())
+        {
+            var db = check.ServiceProvider.GetRequiredService<ProductDbContext>();
+            Assert.Equal(1, await db.Workstreams.CountAsync(w => w.AmendsWorkstreamId == shippedId));
+            var amendRow = await db.Workstreams.AsNoTracking().SingleAsync(w => w.Id == amendId);
+            Assert.Equal("Shipped — amend 1", amendRow.Name);
+            var brief = (await db.WorkItems.AsNoTracking().SingleAsync(w => w.Id == amendId)).DescriptionMd;
+            Assert.Contains("Amends finished workstream", brief);
+            Assert.Contains("added: - drop the reservation check from the guard", brief);
+            Assert.Contains("## Revised again on", brief);
+            Assert.Contains("added: - log the lease holder", brief);
+            Assert.Contains("log the lease holder", PlanRevisionService.AmendStageText(brief));
+            Assert.True(await db.OperatorPrompts.AnyAsync(p => p.WorkstreamId == amendId
+                && p.CreatedBy == PlanRevisionService.RevisedAuthor && p.DismissedAt == null));
+        }
+
+        // The amend ships; its PR records its evidence in the stage.
+        await s.Ship(f, amendId, "PR org/repo#21");
+        var shipped = v3.Replace("- [ ] log the lease holder", "- [x] log the lease holder; written to `lease.log` by the guard");
+        await s.Commit(f, "main", shipped, "[impl] Shipped — amend 1 (#21)");
+        using (var scope = f.Services.CreateScope())
+        {
+            var preview = await scope.ServiceProvider.GetRequiredService<PlanRevisionService>().PreviewAsync(s.StoryId, default);
+            Assert.DoesNotContain(preview.Impacted, i => i.WorkstreamId == shippedId || i.WorkstreamId == amendId);
+        }
+    }
+
+    /// <summary>
+    /// The scheduler holds only the operator's revision of a running stage. The plan
+    /// agent's gap revision applies at once, as it did before revisions were held, and
+    /// PlanGaps tells the stage when it merges.
+    /// </summary>
+    [Fact]
+    public async Task The_Scheduler_Applies_Forge_Revisions_To_Running_Stages_And_Holds_The_Operators()
+    {
+        using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot + apply migrations */ }
+        var s = await Seed(f, "WI-rev-forge-hold");
+        await s.Commit(f, "main", PlanV1);
+        await Reconcile(f, s.SpawnId, hold: true);
+        await Start(f, s, Running, "active");
+
+        await s.RecordPr(f, "PR org/repo#30", PlanGaps.DocWorkItemId(s.SpawnId));
+        var gap = PlanV1.Replace("- [ ] add the route", "- [ ] add the route\n- [ ] answer 404 for an unknown id");
+        await s.Commit(f, "main", gap, "[plan-implementation-plan] story (#30)");
+        var report = await Reconcile(f, s.SpawnId, hold: true);
+        Assert.Equal(0, report!.PendingRevision);
+        using (var scope = f.Services.CreateScope())
+        {
+            Assert.Contains("answer 404", await Brief(scope.ServiceProvider.GetRequiredService<ProductDbContext>(), s, Running));
+        }
+
+        var revised = gap.Replace("for an unknown id", "for an unknown id\n- [ ] log each call");
+        await s.Commit(f, "main", revised, "docs: operator revision");
+        report = await Reconcile(f, s.SpawnId, hold: true);
+        Assert.True(report!.PendingRevision >= 1);
+        using (var scope = f.Services.CreateScope())
+        {
+            Assert.DoesNotContain("log each call", await Brief(scope.ServiceProvider.GetRequiredService<ProductDbContext>(), s, Running));
+        }
+    }
+
     private static async Task<PlanReconciler.ReconciliationReport?> Reconcile(ForgeWebApplicationFactory f, string spawnId, bool hold)
     {
         using var scope = f.Services.CreateScope();
@@ -594,7 +744,7 @@ public class PlanRevisionServiceTests
 
         public string PlanDir => $"docs/stories/{StoryPaths.Safe(this.StoryId)}";
 
-        public async Task Commit(ForgeWebApplicationFactory f, string branch, string planMd)
+        public async Task Commit(ForgeWebApplicationFactory f, string branch, string planMd, string message = "seed plan")
         {
             using var scope = f.Services.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
@@ -604,7 +754,28 @@ public class PlanRevisionServiceTests
             await git.CommitFilesAsync(
                 repo, branch, "test-plan",
                 new Dictionary<string, string> { [$"{this.PlanDir}/implementation-plan.md"] = planMd },
-                "seed plan", default);
+                message, default);
+        }
+
+        /// <summary>Record <paramref name="prId"/> as a PR Forge opened for <paramref name="workItemId"/>.</summary>
+        public async Task RecordPr(ForgeWebApplicationFactory f, string prId, string workItemId)
+        {
+            using var scope = f.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            db.Prs.Add(new PrRow { Id = prId, RepoId = this.RepoId, Col = "merged", WorkItemId = workItemId, Title = prId });
+            await db.SaveChangesAsync();
+        }
+
+        /// <summary>Set a workstream's status and the PRs it shipped through.</summary>
+        public async Task Ship(ForgeWebApplicationFactory f, string workstreamId, params string[] prIds)
+        {
+            using var scope = f.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            var row = await db.Workstreams.SingleAsync(w => w.Id == workstreamId);
+            row.Status = "complete";
+            row.StallReason = null;
+            row.PrsJson = System.Text.Json.JsonSerializer.Serialize(prIds);
+            await db.SaveChangesAsync();
         }
     }
 }

@@ -449,8 +449,17 @@ that changed in its stage:
   iteration; a turn in progress is not interrupted.
 - **Finished**: it is never reopened. Tick it to add an **amend** workstream
   that implements only what changed, on top of the base branch. Finished
-  stages are not ticked by default.
+  stages are not ticked by default. While a stage's amend is still under way,
+  a further revision goes to that amend, as for a running stage, rather than
+  to a second amend.
 - **Stage removed**: the started work is cancelled, and the reason is kept.
+
+Only your own edits are listed. Forge's PRs for the story change the plan
+too: a stage's PR records what it built, and the plan agent's revision
+settles reported plan gaps. Those edits are not listed, and a running stage
+takes them as before. Forge tells them apart by the PR number in each plan
+commit's subject. An edit from any commit or PR that Forge did not open
+counts as yours.
 
 Tick the ones to act on and click **Apply**. If the plan changed again since
 you opened the list, Forge refuses and reloads it. Unticked workstreams stay

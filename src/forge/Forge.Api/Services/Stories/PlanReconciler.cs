@@ -95,7 +95,9 @@ public sealed class PlanReconciler
     /// to review and apply through <see cref="PlanRevisionService"/>, instead of
     /// rewriting its brief or cancelling it silently. The scheduler's periodic pass and
     /// Restart hold; Forge's own plan revisions and the manual reconcile apply at once.
-    /// New stages are always added, and stages not started yet always take the change.
+    /// Only an operator's change is held: one made by a PR Forge opened for the story
+    /// (<see cref="PlanAuthorship"/>) applies at once even here. New stages are always
+    /// added, and stages not started yet always take the change.
     /// </param>
     public async Task<ReconciliationReport?> ReconcileAsync(
         string spawnId, CancellationToken ct = default, bool holdStartedRevisions = false)
@@ -247,6 +249,18 @@ public sealed class PlanReconciler
         var hold = holdStartedRevisions && fromBase;
         var removedReason = RemovedReason(fromBase ? spawnBase : planBranch);
 
+        // Only an operator's revision is held. Forge's own PRs edit the plan too (a
+        // stage's evidence, a retarget across stages, the plan agent's gap revision,
+        // which PlanGaps announces when it merges); those apply as they always did.
+        PlanAuthorship? authorship = null;
+        async Task<bool> OperatorRevisedAsync(WorkstreamRow row, string stageAnchor, bool qa)
+        {
+            authorship ??= await PlanAuthorship.ForSpawnAsync(db, this.git, spawn, repo, spawnBase, planPath, ct);
+            var taken = await TakenScopeAsync(db, row, ct);
+            return !await authorship.OnlyForgeChangedAsync(
+                stageAnchor, taken, s => qa ? (s.TestScenarios.Count == 0 ? null : QaE2eStageDescription(s)) : StageDescription(s), ct);
+        }
+
         var maxSort = await db.Workstreams.Select(w => (int?)w.Sort).MaxAsync(ct) ?? -1;
 
         // Pass 1 — anchors in plan: insert / update / split.
@@ -269,7 +283,8 @@ public sealed class PlanReconciler
                 // Hash differs → scope edit. Branch on row state.
                 var rowState = await this.ClassifyAsync(control, db, row, ct);
                 if (hold && rowState == RowState.InFlight && await HasRunAsync(db, row, ct)
-                    && await ScopeChangedAsync(db, row, StageDescription(stage), ct))
+                    && await ScopeChangedAsync(db, row, StageDescription(stage), ct)
+                    && await OperatorRevisedAsync(row, stage.Anchor, qa: false))
                 {
                     // A started stage whose scope was revised on the base branch: the
                     // operator reviews and applies it (PlanRevisionService), which also
@@ -357,7 +372,8 @@ public sealed class PlanReconciler
                 // Held for the operator, like a started impl stage above.
                 var qaState = await this.ClassifyAsync(control, db, qaRow, ct);
                 if (hold && qaState == RowState.InFlight && await HasRunAsync(db, qaRow, ct)
-                    && await ScopeChangedAsync(db, qaRow, QaE2eStageDescription(stage), ct))
+                    && await ScopeChangedAsync(db, qaRow, QaE2eStageDescription(stage), ct)
+                    && await OperatorRevisedAsync(qaRow, stage.Anchor, qa: true))
                 {
                     SyncQaE2eDepsAndAnchor(qaRow, stage, resolvedDeps);
                     pendingRevision++;
@@ -443,6 +459,8 @@ public sealed class PlanReconciler
             }
 
             var rowState = await this.ClassifyAsync(control, db, row, ct);
+            var operatorRemoved = hold && rowState == RowState.InFlight && !string.IsNullOrEmpty(row.PlanAnchor)
+                && await OperatorRevisedAsync(row, StageAnchorOf(row.PlanAnchor!), row.Category == WorkstreamCategories.QaE2e);
             switch (rowState)
             {
                 case RowState.Shipped:
@@ -450,7 +468,7 @@ public sealed class PlanReconciler
                     markedHistoric++;
                     break;
 
-                case RowState.InFlight when hold:
+                case RowState.InFlight when operatorRemoved:
                     // Stopping started work is the operator's call: the plan
                     // revision review lists it with Cancel pre-selected.
                     pendingRevision++;

@@ -38,6 +38,10 @@ public sealed class InMemoryStoryGitOps : IStoryGitOps
     // external merge (operator hit "Merge" on GitHub before our review
     // crew got to ApproveAndMergeAsync).
     private readonly ConcurrentDictionary<string, bool> branchMergedIntoBase = new();
+    // Commits recorded by CommitFilesAsync, per branch key in order, and each
+    // commit's tree, for ListFileCommitsAsync / ReadFileAtCommitAsync.
+    private readonly ConcurrentDictionary<string, List<FileCommitSnapshot>> history = new();
+    private readonly ConcurrentDictionary<string, IReadOnlyDictionary<string, string>> commitTrees = new();
 
     public Task EnsureBranchAsync(RepoRow? repo, string branch, string baseBranch, CancellationToken ct = default)
     {
@@ -100,8 +104,47 @@ public sealed class InMemoryStoryGitOps : IStoryGitOps
         foreach (var (path, body) in files) tree[path] = body;
         var sha = ShaOf(tree, message);
         this.tips[key] = sha;
+        var snapshot = new Dictionary<string, string>(tree, StringComparer.Ordinal);
+        this.commitTrees[sha] = snapshot;
+        var subject = message.Split('\n')[0];
+        this.history.AddOrUpdate(
+            key,
+            _ => new List<FileCommitSnapshot> { new(sha, subject, snapshot) },
+            (_, list) => { lock (list) { list.Add(new(sha, subject, snapshot)); } return list; });
         return Task.FromResult(sha);
     }
+
+    /// <summary>First-parent history as recorded by <see cref="CommitFilesAsync"/> on the branch.</summary>
+    public Task<IReadOnlyList<FileCommit>> ListFileCommitsAsync(RepoRow? repo, string branch, string filePath, int max, CancellationToken ct = default)
+    {
+        if (!this.history.TryGetValue(Key(repo, branch), out var list) && !this.history.TryGetValue(Key(null, branch), out list))
+        {
+            return Task.FromResult<IReadOnlyList<FileCommit>>(Array.Empty<FileCommit>());
+        }
+
+        List<FileCommitSnapshot> commits;
+        lock (list) { commits = list.ToList(); }
+        var changed = new List<FileCommit>();
+        string? previous = null;
+        foreach (var c in commits)
+        {
+            c.Tree.TryGetValue(filePath, out var text);
+            if (!string.Equals(text, previous, StringComparison.Ordinal))
+            {
+                changed.Add(new FileCommit(c.Sha, c.Subject));
+            }
+
+            previous = text;
+        }
+
+        changed.Reverse();
+        return Task.FromResult<IReadOnlyList<FileCommit>>(changed.Take(Math.Max(1, max)).ToList());
+    }
+
+    public Task<string?> ReadFileAtCommitAsync(RepoRow? repo, string commit, string filePath, CancellationToken ct = default) =>
+        Task.FromResult(this.commitTrees.TryGetValue(commit, out var tree) && tree.TryGetValue(filePath, out var text) ? text : null);
+
+    private sealed record FileCommitSnapshot(string Sha, string Subject, IReadOnlyDictionary<string, string> Tree);
 
     /// <summary>
     /// 2026-05-27 — Records the per-iter commit invocations so tests can
