@@ -1,0 +1,189 @@
+// -----------------------------------------------------------------------
+// <copyright file="MachineLaneSlotTests.cs" company="Microsoft Corp.">
+//     Copyright (c) Microsoft Corp. All rights reserved.
+// </copyright>
+// -----------------------------------------------------------------------
+
+namespace Forge.Api.Tests;
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Forge.Api.Services.Stories;
+using Xunit;
+
+/// <summary>
+/// <see cref="MachineLaneSlot"/>: a stage running its declared lanes holds the
+/// machine, and other stages' gates wait behind it (harness:DSH-M5 stage 1.4,
+/// 2026-12-09/10: its Windows lane failed on load from 5 to 10 other stages'
+/// gates, four times).
+/// </summary>
+public sealed class MachineLaneSlotTests
+{
+    private static readonly DateTimeOffset T0 = new(2026, 12, 10, 10, 0, 0, TimeSpan.Zero);
+
+    [Fact]
+    public void A_Stage_Whose_Declared_Lanes_Run_Holds_The_Slot_And_Others_See_It()
+    {
+        var slot = new MachineLaneSlot();
+        var ws = NewWorkspace("""{"reason":"lanes on 08a65b8f","maxMinutes":180,"jobs":[{"name":"runner","pid":4242}]}""");
+        try
+        {
+            var running = new HashSet<string> { "runner" };
+            bool IsDone(BackgroundJob j) => !running.Contains(j.Name);
+
+            Assert.True(slot.ClaimFromWorkspace("ws-1.4", ws, IsDone, DateTimeOffset.UtcNow));
+
+            var others = slot.OtherHolders("ws-other", IsDone, DateTimeOffset.UtcNow);
+            var holder = Assert.Single(others);
+            Assert.Equal("ws-1.4", holder.WorkItemId);
+            Assert.Equal("lanes on 08a65b8f", holder.Reason);
+            Assert.Equal(new[] { "runner" }, holder.Running);
+
+            // The holder does not wait for itself.
+            Assert.Empty(slot.OtherHolders("ws-1.4", IsDone, DateTimeOffset.UtcNow));
+
+            // Once its job ends the slot is free again.
+            running.Clear();
+            Assert.Empty(slot.OtherHolders("ws-other", IsDone, DateTimeOffset.UtcNow));
+        }
+        finally
+        {
+            Directory.Delete(ws, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("not json")]
+    [InlineData("""{"jobs":[{"name":"runner","pid":4242}]}""")]
+    public void A_Stage_Without_Running_Declared_Lanes_Does_Not_Hold_And_Drops_An_Earlier_Hold(string? declaration)
+    {
+        var slot = new MachineLaneSlot();
+        var ws = NewWorkspace(declaration);
+        try
+        {
+            var earlier = BackgroundWait.Parse("""{"jobs":[{"name":"old","pid":1}]}""", ws, DateTimeOffset.UtcNow, out _)!;
+            slot.Claim("ws-1.4", earlier);
+
+            // The declared job (if any) has ended.
+            Assert.False(slot.ClaimFromWorkspace("ws-1.4", ws, _ => true, DateTimeOffset.UtcNow));
+            Assert.Empty(slot.OtherHolders("ws-other", _ => false, DateTimeOffset.UtcNow));
+        }
+        finally
+        {
+            Directory.Delete(ws, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void A_Declaration_Past_Its_Limit_Does_Not_Hold_The_Slot()
+    {
+        var slot = new MachineLaneSlot();
+        var wait = BackgroundWait.Parse("""{"maxMinutes":30,"jobs":[{"name":"runner","pid":4242}]}""", "C:\\ws", T0, out _)!;
+        slot.Claim("ws-1.4", wait);
+
+        Assert.Single(slot.OtherHolders("ws-other", _ => false, T0.AddMinutes(29)));
+        Assert.Empty(slot.OtherHolders("ws-other", _ => false, T0.AddMinutes(30)));
+
+        // Released, not merely hidden: it stays gone.
+        Assert.Empty(slot.OtherHolders("ws-other", _ => false, T0));
+    }
+
+    [Fact]
+    public async Task A_Gate_Does_Not_Wait_When_No_Other_Stage_Holds_The_Slot()
+    {
+        var slot = new MachineLaneSlot();
+        var told = 0;
+        var outcome = await slot.WaitForOthersAsync(
+            "ws-other", _ => false, () => T0, (_, _) => throw new InvalidOperationException("no delay expected"),
+            TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(45),
+            _ => { told++; return Task.CompletedTask; }, CancellationToken.None);
+
+        Assert.False(outcome.Waited);
+        Assert.Equal(0, told);
+    }
+
+    [Fact]
+    public async Task A_Gate_Waits_Until_The_Holders_Lanes_End()
+    {
+        var slot = new MachineLaneSlot();
+        slot.Claim("ws-1.4", Wait("runner"));
+        var clock = T0;
+        var polls = 0;
+        IReadOnlyList<LaneHolder>? told = null;
+
+        var outcome = await slot.WaitForOthersAsync(
+            "ws-other",
+            _ => polls >= 3,
+            () => clock,
+            (d, _) => { clock += d; polls++; return Task.CompletedTask; },
+            TimeSpan.FromSeconds(30),
+            TimeSpan.FromMinutes(45),
+            h => { told = h; return Task.CompletedTask; },
+            CancellationToken.None);
+
+        Assert.True(outcome.Waited);
+        Assert.False(outcome.TimedOut);
+        Assert.Empty(outcome.StillHolding);
+        Assert.Equal(TimeSpan.FromSeconds(90), outcome.Duration);
+        Assert.Equal("ws-1.4", Assert.Single(told!).WorkItemId);
+    }
+
+    [Fact]
+    public async Task A_Gate_Stops_Waiting_At_Its_Limit_So_A_Long_Run_Cannot_Starve_Other_Stages()
+    {
+        var slot = new MachineLaneSlot();
+        slot.Claim("ws-1.4", Wait("runner"));
+        var clock = T0;
+        var delays = new List<TimeSpan>();
+
+        var outcome = await slot.WaitForOthersAsync(
+            "ws-other",
+            _ => false,
+            () => clock,
+            (d, _) => { clock += d; delays.Add(d); return Task.CompletedTask; },
+            TimeSpan.FromMinutes(20),
+            TimeSpan.FromMinutes(45),
+            _ => Task.CompletedTask,
+            CancellationToken.None);
+
+        Assert.True(outcome.Waited);
+        Assert.True(outcome.TimedOut);
+        Assert.Equal(TimeSpan.FromMinutes(45), outcome.Duration);
+        Assert.Equal(new[] { 20.0, 20.0, 5.0 }, delays.Select(d => d.TotalMinutes));
+        Assert.Equal("ws-1.4", Assert.Single(outcome.StillHolding).WorkItemId);
+    }
+
+    [Fact]
+    public async Task A_Paused_Stage_Stops_Waiting()
+    {
+        var slot = new MachineLaneSlot();
+        slot.Claim("ws-1.4", Wait("runner"));
+        using var cts = new CancellationTokenSource();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => slot.WaitForOthersAsync(
+            "ws-other",
+            _ => false,
+            () => T0,
+            (_, token) => { cts.Cancel(); token.ThrowIfCancellationRequested(); return Task.CompletedTask; },
+            TimeSpan.FromSeconds(30),
+            TimeSpan.FromMinutes(45),
+            _ => Task.CompletedTask,
+            cts.Token));
+    }
+
+    private static BackgroundWait Wait(string job) =>
+        BackgroundWait.Parse($$"""{"reason":"lanes","maxMinutes":180,"jobs":[{"name":"{{job}}","pid":4242}]}""", "C:\\ws", T0, out _)!;
+
+    private static string NewWorkspace(string? declaration)
+    {
+        var ws = Path.Combine(Path.GetTempPath(), "laneslot-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(ws, ".forge"));
+        if (declaration is not null) File.WriteAllText(Path.Combine(ws, BackgroundWait.RelativePath), declaration);
+        return ws;
+    }
+}

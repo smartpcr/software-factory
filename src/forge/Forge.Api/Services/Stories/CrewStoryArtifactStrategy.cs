@@ -1312,6 +1312,10 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // ElevatedBrokerUnavailableException → the workstream stalls.
         bool runTestsElevated = false)
     {
+        // A stage running its declared lanes holds the machine; this stage's
+        // gates wait behind it (MachineLaneSlot).
+        await this.WaitForOtherStagesLanesAsync(workItemId, workspace, iter, stagePrefix, agentId, crewId, ct);
+
         // init → restore prologue, prepended to each gate stage's command
         // so they share one cmd.exe session (empty = direct exec).
         var sessionSetup = BuildSessionSetup(initCommand, restoreCommand);
@@ -12247,6 +12251,55 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     }
 
     /// <summary>
+    /// The lane slot this host's gates share; settable so a test can give a strategy its own.
+    /// </summary>
+    internal MachineLaneSlot LaneSlot { get; set; } = MachineLaneSlot.Shared;
+
+    /// <summary>
+    /// Before a gate chain: when this stage declared lanes that still run, it takes
+    /// the machine-wide lane slot and its own gates go ahead. Otherwise, while
+    /// another stage holds the slot, wait for its lanes to end, for at most
+    /// <c>Forge:LaneSlot:MaxGateWaitMinutes</c> (default 45), then run anyway.
+    /// <c>Forge:LaneSlot:Enabled=false</c> turns the wait off.
+    /// </summary>
+    private async Task WaitForOtherStagesLanesAsync(
+        string workItemId, string workspace, int iter, string stagePrefix, string? agentId, string? crewId, CancellationToken ct)
+    {
+        if (!(this.config.GetValue<bool?>("Forge:LaneSlot:Enabled") ?? true)) return;
+
+        static bool IsDone(BackgroundJob j) => BackgroundWait.IsDone(j, BackgroundWait.ProcessAlive, BackgroundWait.ReadLogTail);
+        if (this.LaneSlot.ClaimFromWorkspace(workItemId, workspace, IsDone, DateTimeOffset.UtcNow)) return;
+
+        var maxWait = TimeSpan.FromMinutes(Math.Max(0, this.config.GetValue<double?>("Forge:LaneSlot:MaxGateWaitMinutes") ?? 45));
+        var outcome = await this.LaneSlot.WaitForOthersAsync(
+            workItemId,
+            IsDone,
+            () => DateTimeOffset.UtcNow,
+            (d, token) => Task.Delay(d, token),
+            poll: TimeSpan.FromSeconds(30),
+            maxWait,
+            onWait: holders => this.taskChannel.EmitAsync(workItemId, "task.gate.waiting-for-lanes", new
+            {
+                stage = stagePrefix,
+                iter,
+                holders = holders.Select(h => new { workItemId = h.WorkItemId, reason = h.Reason, running = h.Running }),
+                maxWaitMinutes = maxWait.TotalMinutes,
+                note = "Another stage is running its declared lanes, so this stage's gates wait for them instead of sharing the machine.",
+            }, agentId: agentId, crewId: crewId, ct: ct),
+            ct);
+        if (!outcome.Waited) return;
+
+        await this.taskChannel.EmitAsync(workItemId, "task.gate.lanes-wait-finished", new
+        {
+            stage = stagePrefix,
+            iter,
+            timedOut = outcome.TimedOut,
+            stillHolding = outcome.StillHolding.Select(h => h.WorkItemId),
+            waitedSeconds = (long)outcome.Duration.TotalSeconds,
+        }, agentId: agentId, crewId: crewId, ct: ct);
+    }
+
+    /// <summary>
     /// For a turn that changed no file: when the generator declared background
     /// work in <c>.forge/waiting.json</c> that is still running, hold here (no
     /// agent runs) until it ends, and return true so the turn does not count
@@ -12280,6 +12333,9 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             // Stale: the agent ended a turn with nothing running and nothing changed.
             return false;
         }
+
+        // The held lanes also hold the machine: other stages' gates wait for them.
+        this.LaneSlot.Claim(workItemId, wait);
 
         await this.taskChannel.EmitAsync(workItemId, "task.waiting.background", new
         {
