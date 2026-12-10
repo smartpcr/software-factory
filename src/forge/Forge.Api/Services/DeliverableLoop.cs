@@ -467,8 +467,11 @@ public static class GeneratorFailureKinds
         // marks it transient and burns the full iter cap (every crew with a
         // phantom model variant did exactly this). Fail fast so the operator
         // fixes the crew's model.
-        if (error.Contains("is not available", StringComparison.OrdinalIgnoreCase)
-            && error.Contains("Model", StringComparison.OrdinalIgnoreCase))
+        // The turn-time form of the same refusal: "Execution failed: 400 The requested
+        // model is not supported." (harness, 2026-12-10, claude-opus-5.5).
+        if ((error.Contains("is not available", StringComparison.OrdinalIgnoreCase)
+                && error.Contains("Model", StringComparison.OrdinalIgnoreCase))
+            || error.Contains("requested model is not supported", StringComparison.OrdinalIgnoreCase))
         {
             return ModelUnavailable;
         }
@@ -1192,9 +1195,13 @@ public sealed class DeliverableLoop : IDeliverableLoop
             // would have built up in-memory.
             // A reopened run's chain starts after the pass it reopened; the rows before
             // it belong to an earlier revision of the doc.
+            // A row a failed turn wrote (generator failure, no evaluator) holds no review,
+            // and the in-memory loop never adds one to the chain either; seeding it put a
+            // failure in the LATEST slot above the real review.
             var seedFloor = reopenedFrom?.Iter ?? 0;
             var seedRows = existingDeliverables
                 .Where(d => d.Iter > seedFloor)
+                .Where(d => string.IsNullOrEmpty(d.FailureKind))
                 .Where(d => d.Verdict is "iterate" or "stalled" or "stalled-budget" or "sloppy" or "stalled-questions")
                 .OrderBy(d => d.Iter)
                 .ThenBy(d => d.CreatedAt);
@@ -1371,10 +1378,13 @@ public sealed class DeliverableLoop : IDeliverableLoop
                                 + "(e.g., bump WorkItem.Points or TaskQueue.MaxIterOverride for "
                                 + $"`{GeneratorFailureKinds.MaxTurns}`).",
                         });
-                if (!string.IsNullOrEmpty(notesForNext))
-                {
-                    failNote += "\n\n---\n\n" + notesForNext;
-                }
+
+                // The note holds this turn's failure only, never the prior chain: a
+                // resumed run reads the chain back from the rows, so a note that carried
+                // it nested every earlier chain inside itself. Each failed turn's prompt
+                // then grew by the two before it (harness:IMPLEMENT-E2E-USING-'s plan
+                // revision, 2026-12-10: 40 KB to 200 MB in 20 turns, until the prompt
+                // event could not be serialized).
                 var failRow = new DeliverableRow
                 {
                     WorkItemId = request.WorkItemId,
@@ -1473,10 +1483,6 @@ public sealed class DeliverableLoop : IDeliverableLoop
                     + $"'{refusalText}' with 0 tool calls. Likely a wrong-crew "
                     + "routing or model self-veto against the task. "
                     + "Reassigning to a fresh pair on the next reconciler tick.";
-                if (!string.IsNullOrEmpty(notesForNext))
-                {
-                    refusalNote += "\n\n---\n\n" + notesForNext;
-                }
                 var refusalRow = new DeliverableRow
                 {
                     WorkItemId = request.WorkItemId,
@@ -3503,6 +3509,26 @@ public sealed class DeliverableLoop : IDeliverableLoop
         return sanitized;
     }
 
+    /// <summary>
+    /// The most of one iteration's notes the prior chain quotes. An evaluator review
+    /// runs to about 10 KB; a longer note is a row that copied other text into itself,
+    /// and quoting it whole can push the prompt past the model's budget.
+    /// </summary>
+    internal const int PriorNoteMaxChars = 24_000;
+
+    /// <summary>
+    /// <paramref name="notes"/> sanitized for the prior chain, cut to
+    /// <see cref="PriorNoteMaxChars"/> with a line saying how much was left out.
+    /// </summary>
+    internal static string PriorNoteText(string? notes)
+    {
+        if (string.IsNullOrWhiteSpace(notes)) return "(no notes)";
+        var text = SanitizePriorIterMarkers(notes);
+        return text.Length <= PriorNoteMaxChars
+            ? text
+            : text[..PriorNoteMaxChars] + $"\n…(cut: {text.Length - PriorNoteMaxChars:N0} more characters of this iteration's notes are left out)";
+    }
+
     internal static string FormatPriorChain(IReadOnlyList<(int Iter, int Score, string Verdict, string Notes)> chain)
     {
         if (chain.Count == 0) return string.Empty;
@@ -3512,7 +3538,7 @@ public sealed class DeliverableLoop : IDeliverableLoop
         var latest = chain[chain.Count - 1];
         sb.AppendLine($"## LATEST evaluator feedback (iteration {latest.Iter}, score {latest.Score}, verdict: {latest.Verdict})");
         sb.AppendLine();
-        sb.AppendLine(string.IsNullOrWhiteSpace(latest.Notes) ? "(no notes)" : SanitizePriorIterMarkers(latest.Notes));
+        sb.AppendLine(PriorNoteText(latest.Notes));
         sb.AppendLine();
 
         // Items the evaluator keeps listing review after review: the
@@ -3564,7 +3590,7 @@ public sealed class DeliverableLoop : IDeliverableLoop
                 if (idx == chain.Count - 2)
                 {
                     sb.AppendLine($"**Iteration {i}** — score {s} ({v})");
-                    sb.AppendLine(string.IsNullOrWhiteSpace(n) ? "(no notes)" : SanitizePriorIterMarkers(n));
+                    sb.AppendLine(PriorNoteText(n));
                 }
                 else
                 {
