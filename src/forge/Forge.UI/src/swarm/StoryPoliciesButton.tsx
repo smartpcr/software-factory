@@ -135,20 +135,43 @@ interface Props {
   variant: 'row' | 'header';
 }
 
+/** How long a fetched catalog serves other buttons' first draw. */
+const SHARED_CATALOG_MS = 10_000;
+const sharedCatalogs = new Map<string, { at: number; catalog: Promise<RuleCatalog> }>();
+
+/**
+ * The product's rule catalog for a button's first draw. Every story row on
+ * the index mounts this button, and each one fetching the same catalog at
+ * once queued a dozen identical requests behind the browser's six
+ * connections per host, delaying the story details the page waits for.
+ * `fresh` (opening the panel, or reloading after an edit) always fetches,
+ * and its result serves the next first draws.
+ */
+function ruleCatalogFor(productId: string, fresh: boolean): Promise<RuleCatalog> {
+  const hit = sharedCatalogs.get(productId);
+  if (!fresh && hit && Date.now() - hit.at < SHARED_CATALOG_MS) return hit.catalog;
+  const catalog = forgeApi.getRuleCatalog(productId);
+  sharedCatalogs.set(productId, { at: Date.now(), catalog });
+  catalog.catch(() => {
+    if (sharedCatalogs.get(productId)?.catalog === catalog) sharedCatalogs.delete(productId);
+  });
+  return catalog;
+}
+
 export function StoryPoliciesButton({ productId, spawnId, storyId, title, variant }: Props) {
   const [catalog, setCatalog] = useState<RuleCatalog | null>(null);
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (fresh = true) => {
     try {
-      setCatalog(await forgeApi.getRuleCatalog(productId));
+      setCatalog(await ruleCatalogFor(productId, fresh));
     } catch {
       setCatalog(null);
     }
   }, [productId]);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void load(false); }, [load]);
 
   const count = catalog
     ? catalog.policies.filter((p) => (catalog.policyScopes[p.id] ?? []).some((s) => s.kind === 'story' && s.scopeId === spawnId)).length

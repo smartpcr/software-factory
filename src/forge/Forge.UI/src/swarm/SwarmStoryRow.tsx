@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ForgeApiError, forgeApi, type StorySpawn, type StorySpawnDetail } from '@/api/forgeApi';
 import { useSpawnStore } from '@/state/useSpawnStore';
@@ -16,6 +16,12 @@ import { useProductsStore } from '@/state/useProductsStore';
 interface Props {
   spawn: StorySpawn;
   index: number;
+  /**
+   * The story's detail, fetched once by SwarmIndexView for every row. The
+   * row used to fetch the same detail itself, which doubled the slowest
+   * request on the page; null until it lands.
+   */
+  detail: StorySpawnDetail | null;
   /**
    * Called when this row's spawn has been deleted server-side. The parent
    * (SwarmIndexView) is expected to refresh its spawn list immediately so
@@ -75,22 +81,12 @@ export function storyRowCounts(ws: ReadonlyArray<{ status: string; waitingOn?: R
   };
 }
 
-export function SwarmStoryRow({ spawn, index, onDeleted, onDeleteFailed }: Props) {
+export function SwarmStoryRow({ spawn, index, detail, onDeleted, onDeleteFailed }: Props) {
   const navigate = useNavigate();
-  const tick = useSpawnStore((s) => s.ticks[spawn.storyId] ?? 0);
-  const [detail, setDetail] = useState<StorySpawnDetail | null>(null);
   const [deleting, setDeleting] = useState(false);
   // The all-products list names each spawn's product; otherwise it is the active one.
   const activeProductId = useProductsStore((s) => s.activeProductId);
   const policyProductId = spawn.productId || activeProductId;
-
-  useEffect(() => {
-    let cancelled = false;
-    void forgeApi.getStorySpawn(spawn.storyId, false)
-      .then((d) => { if (!cancelled) setDetail(d); })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [spawn.storyId, tick]);
 
   const phaseIdx = PHASES.indexOf(spawn.phase);
   const ws = detail?.workstreams ?? [];

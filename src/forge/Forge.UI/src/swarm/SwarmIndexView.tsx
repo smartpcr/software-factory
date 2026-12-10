@@ -137,26 +137,26 @@ export function SwarmIndexView() {
         const rows = await forgeApi.listStorySpawns();
         if (cancelled) return;
         setSpawns(rows);
-        // Refetch per-spawn detail in parallel. `allSettled` so one slow
-        // / failing spawn detail endpoint doesn't blank the chip counts
-        // for every other story.
-        const fetched = await Promise.allSettled(
-          rows.map((r) => forgeApi.getStorySpawn(r.storyId)),
-        );
-        if (cancelled) return;
+        // Drop entries for stories no longer in the list so a deleted
+        // spawn doesn't keep contributing to chip counts forever.
+        const liveIds = new Set(rows.map((r) => r.storyId));
         setDetails((prev) => {
-          const next: Record<string, StorySpawnDetail> = { ...prev };
-          // Drop entries for stories no longer in the list so a deleted
-          // spawn doesn't keep contributing to chip counts forever.
-          const liveIds = new Set(rows.map((r) => r.storyId));
-          for (const k of Object.keys(next)) {
-            if (!liveIds.has(k)) delete next[k];
-          }
-          fetched.forEach((r, i) => {
-            if (r.status === 'fulfilled') next[rows[i].storyId] = r.value;
-          });
+          const stale = Object.keys(prev).filter((k) => !liveIds.has(k));
+          if (stale.length === 0) return prev;
+          const next = { ...prev };
+          for (const k of stale) delete next[k];
           return next;
         });
+        // Refetch per-spawn detail in parallel, and show each one as it
+        // lands: one slow story (a large one takes ~0.8 s on the server)
+        // must not hold back every other row's counts and stage graph,
+        // and one failing story must not blank the rest. The rows draw
+        // from this map instead of fetching the same detail again.
+        await Promise.allSettled(rows.map(async (r) => {
+          const d = await forgeApi.getStorySpawn(r.storyId);
+          if (cancelled) return;
+          setDetails((prev) => ({ ...prev, [r.storyId]: d }));
+        }));
       } catch {
         if (!cancelled) setSpawns([]);
       }
@@ -328,6 +328,7 @@ export function SwarmIndexView() {
                   key={`${s.productId ?? ''}:${s.id}`}
                   spawn={s}
                   index={i}
+                  detail={details[s.storyId] ?? null}
                   onDeleted={handleSpawnDeleted}
                   onDeleteFailed={handleSpawnDeleteFailed}
                 />
