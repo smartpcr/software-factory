@@ -6871,6 +6871,64 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             sb.AppendLine().AppendLine(BackgroundWaitSection);
         }
 
+        if (inputs.UseBddPattern)
+        {
+            sb.AppendLine().AppendLine(BuildQaE2eStepTraceRules(inputs, evaluator));
+        }
+
+        return sb.ToString().TrimEnd();
+    }
+
+    /// <summary>
+    /// The Gherkin step trace every step definition prints, so the QA / E2E tab
+    /// shows each step's own result and time (<see cref="E2e.TestRunOutput"/> reads
+    /// it). Without it a step only inherits its scenario's result, and a failure
+    /// cannot be placed on the step that failed. The form is Reqnroll's, so a
+    /// Reqnroll suite already prints it.
+    /// </summary>
+    internal static string BuildQaE2eStepTraceRules(QaE2ePromptInputs inputs, bool evaluator)
+    {
+        var ecosystem = (inputs.Ecosystem ?? string.Empty).ToLowerInvariant();
+        var how = ecosystem switch
+        {
+            "rust" => "In Rust, wrap each step in a helper that prints the step, runs the closure under "
+                + "`std::panic::catch_unwind`, prints the outcome with `Instant::elapsed()` and re-raises the panic "
+                + "(`resume_unwind`). libtest hides a passing test's output, so run with "
+                + "`" + StageE2eRunCommand(inputs) + " -- --show-output`.",
+            "go" => "In Go, wrap each step in a helper that prints the step with `fmt.Printf`, runs it, and in a "
+                + "`defer` prints `-> error` when `t.Failed()` or a panic is recovered (re-panic it), else `-> done.`. "
+                + "Run with `-v`.",
+            "python" or "node" or "maven" => "Wrap each step binding in a helper (a decorator, hook or `try`/`finally`) "
+                + "that prints the step, runs it and prints its outcome and time, re-raising a failure.",
+            _ => "Reqnroll prints this trace itself: keep its console output on (`--logger \"console;verbosity=detailed\"`).",
+        };
+        var sb = new StringBuilder()
+            .AppendLine("## Step trace")
+            .AppendLine("Every step definition prints its step and outcome, in the feature's order, as it runs:")
+            .AppendLine("```")
+            .AppendLine("Scenario: <scenario title>")
+            .AppendLine("  Given <exact step text from the .feature>")
+            .AppendLine("  -> done. (0.012s)")
+            .AppendLine("  When <exact step text>")
+            .AppendLine("  -> error: <first line of the failure> (0.250s)")
+            .AppendLine("```")
+            .AppendLine("- One line `<Keyword> <step text>` before the step runs, then `-> done. (<seconds>s)`, "
+                + "`-> error: <message> (<seconds>s)` or `-> skipped: <reason>`. The time has three decimals and an `s`, "
+                + "in the invariant culture. A failing step still fails its test; the steps after it print nothing.")
+            .AppendLine("- Print `Scenario: <title>` first when the test's name is not the scenario's title. Forge's "
+                + "QA / E2E tab reads these lines to show each step's result and time; a step that prints nothing only "
+                + "inherits its scenario's result.")
+            .AppendLine("- " + how)
+            .AppendLine("- A step-table driver (a test fn per scenario looking up a binding per step) wraps the binding "
+                + "call. A Pester step file runs one `It` per scenario whose body is one `Step <Keyword> '<text>' { ... }` "
+                + "block per step; a Go test wraps each step's code; each in a helper shared by the stage's tests.")
+            .AppendLine("- Check in the driver that the trace names every feature step in order, each `-> done.`, so a "
+                + "scenario with an unbound or skipped step cannot pass.");
+        if (evaluator)
+        {
+            sb.AppendLine("- A scenario whose steps print no trace is incomplete: list it under `Still needs improvement`.");
+        }
+
         return sb.ToString().TrimEnd();
     }
 

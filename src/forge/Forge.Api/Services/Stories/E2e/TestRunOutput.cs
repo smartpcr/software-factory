@@ -19,7 +19,12 @@ using System.Text.RegularExpressions;
 /// <c>dotnet test</c> (<c>Passed|Failed|Skipped Name</c>) and Go
 /// (<c>--- PASS|FAIL|SKIP: TestName</c>). Step lines are read where a Gherkin runner
 /// prints them: cucumber's <c>✔ Given …</c> / <c>✘ When …</c>, and Reqnroll's step
-/// trace (<c>Given …</c> followed by <c>-&gt; done.</c> / <c>-&gt; error</c>).</para>
+/// trace (<c>Given …</c> followed by <c>-&gt; done.</c> / <c>-&gt; error</c>). The HUB-E2E
+/// step helpers print that same trace from Rust, Pester and Go step definitions, so
+/// it is also read inside a libtest <c>---- name stdout ----</c> block (failing tests,
+/// or every test with <c>-- --show-output</c>), where it belongs to that test unless a
+/// <c>Scenario:</c> line names another, and under a Pester <c>Describing</c> line.
+/// Colour escapes are ignored.</para>
 ///
 /// <para>A scenario binds to a test by <see cref="Key"/>: lower-case letters and
 /// digits only, so "rr0304 baseline recorded and stable, as recorded", the Rust test
@@ -107,6 +112,8 @@ public static class TestRunOutput
 
     private static readonly Regex TimePart = new(@"(?<n>\d+(?:\.\d+)?)\s*(?<u>ms|s|m|h)\b", RegexOptions.Compiled);
 
+    private static readonly Regex AnsiEscape = new(@"\x1B\[[0-?]*[ -/]*[@-~]", RegexOptions.Compiled);
+
     /// <summary>The binding key of a scenario title, an <c>@id-</c> tag or a test name: lower-case letters and digits.</summary>
     public static string Key(string? text)
     {
@@ -184,7 +191,7 @@ public static class TestRunOutput
             return null;
         }
 
-        var lines = output.Replace("\r\n", "\n").Split('\n');
+        var lines = AnsiEscape.Replace(output, string.Empty).Replace("\r\n", "\n").Split('\n');
         var tests = new Dictionary<string, TestResult>(StringComparer.Ordinal);
         var steps = new List<StepResult>();
         var runners = new HashSet<string>(StringComparer.Ordinal);
@@ -224,7 +231,9 @@ public static class TestRunOutput
         string? scenarioKey = null;
         (string Kw, string Text)? awaiting = null;
 
-        // libtest failure output: name -> its captured stdout.
+        // libtest captured output (a failing test's, or every test's with --show-output):
+        // name -> its text. Only step-trace lines are read inside it; the rest is the
+        // test's own output (a Pester run it started, say), not results of this run.
         string? failureBlock = null;
         var failureText = new Dictionary<string, StringBuilder>(StringComparer.Ordinal);
 
@@ -241,18 +250,27 @@ public static class TestRunOutput
             {
                 failureBlock = fh.Groups["name"].Value;
                 failureText[failureBlock] = new StringBuilder();
+                scenarioKey = Key(LeafName(failureBlock));
+                awaiting = null;
                 continue;
             }
 
             if (failureBlock is not null)
             {
-                if (line == "failures:" || line.StartsWith("test result:", StringComparison.Ordinal) || line.StartsWith("---- ", StringComparison.Ordinal))
+                if (line is "failures:" or "successes:" || line.StartsWith("test result:", StringComparison.Ordinal) || line.StartsWith("---- ", StringComparison.Ordinal))
                 {
                     failureBlock = null;
+                    scenarioKey = null;
+                    awaiting = null;
                 }
-                else if (failureText[failureBlock].Length < 4000)
+                else
                 {
-                    failureText[failureBlock].AppendLine(raw.TrimEnd());
+                    if (failureText[failureBlock].Length < 4000)
+                    {
+                        failureText[failureBlock].AppendLine(raw.TrimEnd());
+                    }
+
+                    ReadStepTrace(line);
                     continue;
                 }
             }
@@ -296,6 +314,9 @@ public static class TestRunOutput
             {
                 describe = m.Groups["name"].Value;
                 describeChecks.TryAdd(describe, new List<Check>());
+                // A step trace printed inside the Describe's It belongs to its scenario.
+                scenarioKey = Key(describe);
+                awaiting = null;
                 continue;
             }
 
@@ -318,12 +339,36 @@ public static class TestRunOutput
                 continue;
             }
 
-            m = CucumberScenario.Match(line);
+            if (ReadScenarioOrOutcome(line))
+            {
+                continue;
+            }
+
+            m = VsTest.Match(line);
+            if (m.Success)
+            {
+                var res = m.Groups["res"].Value;
+                var name = m.Groups["name"].Value.Trim();
+                Put("dotnet", name, res == "Passed" ? Statuses.Passed : res == "Failed" ? Statuses.Failed : Statuses.Skipped, null,
+                    ParseDuration(m.Groups["time"].Value));
+                // Reqnroll prints a test's step trace after its result line.
+                scenarioKey = Key(LeafName(name));
+                awaiting = null;
+                continue;
+            }
+
+            ReadStepTrace(line);
+        }
+
+        // A Gherkin scenario header, a cucumber step or a Reqnroll-style step outcome.
+        bool ReadScenarioOrOutcome(string line)
+        {
+            var m = CucumberScenario.Match(line);
             if (m.Success)
             {
                 scenarioKey = Key(m.Groups["title"].Value);
                 awaiting = null;
-                continue;
+                return true;
             }
 
             m = CucumberStep.Match(line);
@@ -334,7 +379,7 @@ public static class TestRunOutput
                     mark is "✔" or "✓" ? Statuses.Passed : mark is "✘" or "✗" ? Statuses.Failed : mark == "↷" ? Statuses.Skipped : Statuses.Undefined,
                     null));
                 runners.Add("cucumber");
-                continue;
+                return true;
             }
 
             m = ReqnrollOutcome.Match(line);
@@ -354,24 +399,16 @@ public static class TestRunOutput
                     time.Success ? ParseDuration(time.Groups["time"].Value) : null));
                 runners.Add("reqnroll");
                 awaiting = null;
-                continue;
+                return true;
             }
 
-            m = VsTest.Match(line);
-            if (m.Success)
-            {
-                var res = m.Groups["res"].Value;
-                var name = m.Groups["name"].Value.Trim();
-                Put("dotnet", name, res == "Passed" ? Statuses.Passed : res == "Failed" ? Statuses.Failed : Statuses.Skipped, null,
-                    ParseDuration(m.Groups["time"].Value));
-                // Reqnroll prints a test's step trace after its result line.
-                scenarioKey = Key(LeafName(name));
-                awaiting = null;
-                continue;
-            }
+            return false;
+        }
 
-            m = PlainStep.Match(line);
-            if (m.Success && scenarioKey is not null)
+        // Any step-trace line: a header, an outcome, or a step awaiting its outcome.
+        void ReadStepTrace(string line)
+        {
+            if (!ReadScenarioOrOutcome(line) && scenarioKey is not null && PlainStep.Match(line) is { Success: true } m)
             {
                 awaiting = (m.Groups["kw"].Value, m.Groups["text"].Value);
             }

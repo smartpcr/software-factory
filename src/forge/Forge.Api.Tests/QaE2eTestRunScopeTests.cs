@@ -77,6 +77,29 @@ public class QaE2eTestRunScopeTests
     }
 
     [Fact]
+    public void Gherkin_Prompts_Require_The_Step_Trace_The_E2e_Tab_Reads()
+    {
+        var rust = Inputs("rust");
+        var gen = CrewStoryArtifactStrategy.BuildQaE2ePrompt(rust, evaluator: false);
+        var eval = CrewStoryArtifactStrategy.BuildQaE2ePrompt(rust, evaluator: true);
+
+        foreach (var prompt in new[] { gen, eval })
+        {
+            Assert.Contains("## Step trace", prompt);
+            Assert.Contains("  -> done. (0.012s)", prompt);
+            Assert.Contains("cargo test --features e2e ui_and_release_candidate_acceptance_m4_closure_and_enabling_table -- --show-output", prompt);
+        }
+
+        Assert.Contains("steps print no trace is incomplete", eval);
+        Assert.DoesNotContain("steps print no trace is incomplete", gen);
+        Assert.Contains("`t.Failed()`", CrewStoryArtifactStrategy.BuildQaE2ePrompt(Inputs("go"), evaluator: false));
+
+        // Plain-test mode has no Gherkin steps to trace.
+        var plain = Inputs("rust") with { UseBddPattern = false };
+        Assert.DoesNotContain("## Step trace", CrewStoryArtifactStrategy.BuildQaE2ePrompt(plain, evaluator: false));
+    }
+
+    [Fact]
     public void Evaluator_Header_Covers_First_Changed_Unchanged_And_Unknown()
     {
         Assert.Contains("first verdict in this run", WorktreeContentTree.EvaluatorHeader(null, firstVerdict: true));

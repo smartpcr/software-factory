@@ -237,6 +237,9 @@ public static class WorkstreamE2eView
 
             var stepViews = new List<StepView>();
             var used = new HashSet<int>();
+            // Once a printed step failed or skipped, the steps after it that printed
+            // nothing never ran: the trace stops there.
+            var stopped = false;
             foreach (var st in sc.Steps)
             {
                 var own = steps?
@@ -247,6 +250,12 @@ public static class WorkstreamE2eView
                     used.Add(o.i);
                     stepViews.Add(new StepView(st.Keyword, st.Text, st.Line, st.DocString, st.Table, o.x.Status, false, o.x.Detail, o.x.DurationMs));
                     Track(stepResultsByText, st.Text, o.x.Status);
+                    stopped |= o.x.Status != TestRunOutput.Statuses.Passed;
+                }
+                else if (stopped)
+                {
+                    stepViews.Add(new StepView(st.Keyword, st.Text, st.Line, st.DocString, st.Table, TestRunOutput.Statuses.NotRun, false,
+                        "not reached: an earlier step did not pass"));
                 }
                 else
                 {

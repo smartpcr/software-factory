@@ -280,6 +280,112 @@ public class WorkstreamE2eViewTests
     }
 
     [Fact]
+    public void Cargo_show_output_blocks_give_each_step_its_own_result_and_time()
+    {
+        // `cargo test -- --show-output`: a passing test's captured trace is under
+        // "successes:", a failing one's under "failures:". A Pester run inside a block
+        // is the test's own output, not results of this run.
+        var run = Parse("""
+            running 2 tests
+            test suite::leftover_counter_is_read_only ... ok
+            test suite::rr0304_baseline_recorded_and_stable ... FAILED
+
+            successes:
+
+            ---- suite::leftover_counter_is_read_only stdout ----
+            Describing leftover counter is read-only
+              Given Get-HubLeftoverCounts with the list calls mocked
+              -> done. (0.012s)
+              When it runs against the admin side
+              -> done. (1.250s)
+            TRACKER: not a step
+              Then no Remove-* cmdlet is called
+              -> done. (0.004s)
+              [+] leftover counter is read-only 1.3s (1.2s|100ms)
+
+            successes:
+                suite::leftover_counter_is_read_only
+
+            failures:
+
+            ---- suite::rr0304_baseline_recorded_and_stable stdout ----
+            Scenario: rr0304 baseline recorded and stable
+              Given the held probe lease on rr0304
+              -> done. (0.100s)
+              When HE-0.12 runs twice
+              -> error: Expected 2, but got 3. (2.500s)
+            thread 'x' panicked at driver.rs:1:1:
+            Expected 2, but got 3.
+
+            failures:
+                suite::rr0304_baseline_recorded_and_stable
+
+            test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.90s
+            """)!;
+
+        Assert.Equal(new[] { "cargo", "reqnroll" }, run.Runner.Split('+'));
+        Assert.Equal(2, run.Tests.Count);
+        Assert.DoesNotContain(run.Tests, t => t.Runner == "pester");
+        var counter = run.Steps.Where(s => s.ScenarioKey == Key("leftover_counter_is_read_only")).ToList();
+        Assert.Equal(new[] { "Given", "When", "Then" }, counter.Select(s => s.Keyword));
+        Assert.All(counter, s => Assert.Equal(Statuses.Passed, s.Status));
+        Assert.Equal(new long?[] { 12, 1250, 4 }, counter.Select(s => s.DurationMs));
+        var baseline = run.Steps.Where(s => s.ScenarioKey == Key("rr0304 baseline recorded and stable")).ToList();
+        Assert.Equal(new[] { Statuses.Passed, Statuses.Failed }, baseline.Select(s => s.Status));
+        Assert.Equal("error: Expected 2, but got 3", baseline[1].Detail);
+        Assert.Equal(2500, baseline[1].DurationMs);
+        // The failing test still carries its captured output, trace included.
+        var failed = run.Tests.Single(t => t.Status == Statuses.Failed);
+        Assert.Contains("-> error: Expected 2, but got 3. (2.500s)", failed.Detail);
+        Assert.Contains("panicked at driver.rs", failed.Detail);
+    }
+
+    [Fact]
+    public void Pester_step_trace_under_a_describe_belongs_to_its_scenario_and_colour_is_ignored()
+    {
+        var run = Parse(
+            "\u001b[32mDescribing leftover counter is read-only\u001b[0m\n"
+            + "  Given Get-HubLeftoverCounts with the list calls mocked\n"
+            + "  -> done. (0.012s)\n"
+            + "  When it runs against the admin side\n"
+            + "  -> skipped: lab-only: HUB_E2E_ENV_FILE unset\n"
+            + "\u001b[33m  [!] leftover counter is read-only 15ms (10ms|5ms)\u001b[0m\n")!;
+
+        var steps = run.Steps.Where(s => s.ScenarioKey == Key("leftover counter is read-only")).ToList();
+        Assert.Equal(new[] { Statuses.Passed, Statuses.Skipped }, steps.Select(s => s.Status));
+        Assert.Equal("skipped: lab-only: HUB_E2E_ENV_FILE unset", steps[1].Detail);
+        Assert.Equal(Statuses.Skipped, run.Tests.Single(t => t.Runner == "pester").Status);
+    }
+
+    [Fact]
+    public void Bind_marks_steps_after_a_failed_step_not_reached()
+    {
+        var runs = new List<WorkstreamE2eView.RecordedRun>
+        {
+            Recorded(1, DateTimeOffset.UtcNow, "evaluator", """
+                test suite::leftover_counter_is_read_only ... FAILED
+
+                failures:
+
+                ---- suite::leftover_counter_is_read_only stdout ----
+                  Given Get-HubLeftoverCounts with the list calls mocked
+                  -> error: the mock did not load (0.020s)
+
+                failures:
+                    suite::leftover_counter_is_read_only
+                """),
+        };
+
+        var view = WorkstreamE2eView.Bind("f.feature", GherkinDocument.Parse(Feature), runs, new HashSet<string>());
+
+        var counter = view.Scenarios[0];
+        Assert.Equal(Statuses.Failed, counter.Status);
+        Assert.Equal(new[] { Statuses.Failed, Statuses.NotRun, Statuses.NotRun }, counter.Steps.Select(s => s.Status));
+        Assert.Equal(20, counter.Steps[0].DurationMs);
+        Assert.All(counter.Steps.Skip(1), s => Assert.StartsWith("not reached", s.Detail));
+    }
+
+    [Fact]
     public void Bind_loosely_matches_a_test_whose_words_appear_in_order_in_the_title()
     {
         var doc = GherkinDocument.Parse("""
