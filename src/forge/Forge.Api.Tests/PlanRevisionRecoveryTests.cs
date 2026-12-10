@@ -100,6 +100,45 @@ public sealed class PlanRevisionRecoveryTests
         Assert.Null((await db.StorySpawns.AsNoTracking().SingleAsync(s => s.Id == SpawnId)).LastError);
     }
 
+    /// <summary>
+    /// harness:DSH-M5 stage 1.4, 2026-12-09 23:37: the stage raised a gap from a brief built
+    /// before the revision that settled it merged. The next revision passed with no change,
+    /// GitHub refused its PR ("No commits between"), and the stage stayed paused. A revision
+    /// with no change settles the gaps it read and tells no other stage the plan changed.
+    /// </summary>
+    [Fact]
+    public async Task An_Unchanged_Revision_Settles_Its_Gaps_Without_Telling_Other_Stages_The_Plan_Changed()
+    {
+        using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot + apply migrations */ }
+        using var scope = f.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        const string SpawnId = "spawn-WI-later-gap";
+        db.StorySpawns.Add(new StorySpawnRow
+        {
+            Id = SpawnId,
+            StoryId = "WI-later-gap",
+            StoryTitle = "stale gap",
+            Phase = StorySpawnPhases.Implement,
+            DecompositionApproved = true,
+            PlanDocPrsJson = """[{"key":"implementation-plan","branch":"story/WI-later-gap/plan-implementation-plan","prId":null}]""",
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow,
+        });
+        db.Workstreams.AddRange(Ws(SpawnId, "ws-stale", "active"), Ws(SpawnId, "ws-running", "active"));
+        await db.SaveChangesAsync();
+        await PlanGaps.RecordAsync(db, SpawnId, "ws-stale", new[] { "The question still has no answer." }, default);
+
+        db.ChangeTracker.Clear();
+        var finish = await PlanGaps.FinishAsync(db, SpawnId, revisionPrId: null, default, settledThrough: DateTimeOffset.UtcNow.AddMinutes(1), notify: false);
+
+        Assert.Equal(new[] { "ws-stale" }, finish.Resumed);
+        Assert.Empty(finish.Notified);
+        Assert.Equal("active", (await db.Workstreams.AsNoTracking().SingleAsync(w => w.Id == "ws-stale")).Status);
+        Assert.False(await PlanGaps.HasOpenAsync(db, SpawnId, default));
+        Assert.False(await db.OperatorPrompts.AnyAsync(p => p.CreatedBy == PlanGaps.RevisedAuthor));
+    }
+
     [Fact]
     public async Task A_Passing_Iteration_Read_The_Gaps_Recorded_Before_It_Started()
     {

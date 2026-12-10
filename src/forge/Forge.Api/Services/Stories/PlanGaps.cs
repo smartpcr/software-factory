@@ -303,9 +303,13 @@ public static class PlanGaps
     /// new gaps keep every passed revision from merging (harness:DSH-M5, 2026-12-09: a
     /// revision passed at 10:21:32, a gap arrived at 10:21:59, and nine stages stayed
     /// paused).</para>
+    ///
+    /// <para>With <paramref name="notify"/> false the revision changed nothing (the plan
+    /// already settled every gap it read), so no stage is told the plan changed.</para>
     /// </summary>
     public static async Task<FinishResult> FinishAsync(
-        ProductDbContext db, string spawnId, string? revisionPrId, CancellationToken ct, DateTimeOffset? settledThrough = null)
+        ProductDbContext db, string spawnId, string? revisionPrId, CancellationToken ct, DateTimeOffset? settledThrough = null,
+        bool notify = true)
     {
         var docId = DocWorkItemId(spawnId);
         var allOpen = await db.OperatorPrompts
@@ -362,9 +366,11 @@ public static class PlanGaps
         // Active = has work under way that was planned against the old text. A stage not
         // started yet reads the revised plan when it starts. A stage that waited for the
         // operator is told too: what it waited for may be settled in the revised plan.
-        var notifiedRows = workstreams
-            .Where(w => !waitedForPlan.Contains(w.Id) && w.Status is "active" or "review" or "blocked" or WorkstreamStatuses.Stalled)
-            .ToList();
+        var notifiedRows = notify
+            ? workstreams
+                .Where(w => !waitedForPlan.Contains(w.Id) && w.Status is "active" or "review" or "blocked" or WorkstreamStatuses.Stalled)
+                .ToList()
+            : new List<WorkstreamRow>();
         var notifiedIds = notifiedRows.Select(w => w.Id).ToList();
         var earlier = await db.OperatorPrompts
             .Where(p => notifiedIds.Contains(p.WorkstreamId) && p.CreatedBy == RevisedAuthor && p.DismissedAt == null)
@@ -447,4 +453,28 @@ public static class PlanGaps
 
     private static string Shorten(string text, int max) =>
         text.Length <= max ? text : text[..max].TrimEnd() + "…";
+}
+
+/// <summary>
+/// A plan doc passed with nothing to merge: its branch holds no commit over the base
+/// branch, so there is no PR to open (GitHub refuses one). A plan revision whose gaps the
+/// plan already settles ends this way (harness:DSH-M5, 2026-12-09: a gap raised from a
+/// stale brief, a pass with no change, then "No commits between" on every tick while the
+/// stage that raised it stayed paused).
+/// </summary>
+public sealed class PlanDocUnchangedException : Exception
+{
+    /// <summary>Initializes a new instance of the <see cref="PlanDocUnchangedException"/> class.</summary>
+    public PlanDocUnchangedException(string docKey, string docBranch, string baseBranch)
+        : base($"plan-{docKey} passed with no change: {docBranch} has no commit over {baseBranch}.")
+    {
+        this.DocKey = docKey;
+        this.DocBranch = docBranch;
+    }
+
+    /// <summary>The plan doc's key, e.g. <c>implementation-plan</c>.</summary>
+    public string DocKey { get; }
+
+    /// <summary>The doc's branch.</summary>
+    public string DocBranch { get; }
 }

@@ -941,6 +941,13 @@ public sealed class StorySpawnOrchestrator
         }
         else
         {
+            // Nothing to merge: GitHub refuses the PR ("No commits between ..."). The
+            // caller decides what a pass with no change means.
+            if (!await this.git.BranchHasChangesVsBaseAsync(repo, docBranch, baseBranch, ct))
+            {
+                throw new PlanDocUnchangedException(docKey, docBranch, baseBranch);
+            }
+
             prId = await this.provider.OpenPrAsync(new StoryPrRequest(
                 Branch: docBranch,
                 BaseBranch: baseBranch,
@@ -2012,6 +2019,10 @@ public sealed class StorySpawnOrchestrator
         {
             // Another drive owns the doc; a later tick looks again.
         }
+        catch (PlanDocUnchangedException unchanged)
+        {
+            await this.SettleUnchangedRevisionAsync(db, hub, spawn, repo, unchanged, CancellationToken.None);
+        }
         catch (SloppyVerdictException sve)
         {
             // The revision went sloppy (its iteration cap, a score plateau): hand it to a
@@ -2033,6 +2044,41 @@ public sealed class StorySpawnOrchestrator
             await PersistLastErrorAsync(control, db, spawnId,
                 $"{PlanGaps.SpawnNotePrefix}: revising implementation-plan.md failed: {FlattenMessage(ex)}", hub, CancellationToken.None);
         }
+    }
+
+    /// <summary>
+    /// The revision passed with no change: the plan on the base branch already settles the
+    /// gaps it read (a stage raised one from a brief built before the revision that settled
+    /// it merged). Close those gaps and resume the stages waiting for them, as a merged
+    /// revision does, without a PR and without telling other stages the plan changed.
+    /// </summary>
+    private async Task SettleUnchangedRevisionAsync(
+        ProductDbContext db, IHubContext<ForgeHub>? hub, StorySpawnRow spawn, RepoRow? repo,
+        PlanDocUnchangedException unchanged, CancellationToken ct)
+    {
+        var docId = PlanGaps.DocWorkItemId(spawn.Id);
+        var latest = (await db.Deliverables.AsNoTracking().Where(d => d.WorkItemId == docId).ToListAsync(ct))
+            .OrderByDescending(d => d.CreatedAt)
+            .FirstOrDefault();
+        if (latest is null || !string.Equals(latest.Verdict, "pass", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        var readThrough = await PlanGaps.ReadThroughAsync(db, docId, latest, ct);
+        if (repo is not null)
+        {
+            await this.git.RemoveWorktreeAsync(repo, unchanged.DocBranch, ct);
+            await this.git.DeleteBranchAsync(repo, unchanged.DocBranch, deleteRemote: true, ct);
+        }
+
+        var finish = await PlanGaps.FinishAsync(db, spawn.Id, revisionPrId: null, ct, settledThrough: readThrough, notify: false);
+        this.logger?.LogInformation(
+            "Spawn {SpawnId} ({StoryId}): implementation-plan.md revision passed with no change (iter {Iter}); "
+            + "its gaps are settled on {Base} already. Resumed {Resumed}.",
+            spawn.Id, spawn.StoryId, latest.Iter, BaseBranchOf(spawn), string.Join(", ", finish.Resumed));
+        var row = await db.StorySpawns.AsNoTracking().FirstAsync(s => s.Id == spawn.Id, ct);
+        await EmitChange(hub, "plan-revised", row, ct);
     }
 
     private async Task<bool> DriveDecomposeAsync(
