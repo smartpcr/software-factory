@@ -11,8 +11,11 @@
 
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { forgeApi, type StoryImplRuns } from '@/api/forgeApi';
+import { forgeApi, type StorySpawn, type StoryImplRuns } from '@/api/forgeApi';
 import { useToastStore } from '@/state/useToastStore';
+import { readThroughFinished, storeFinished } from './finishedSpawnCache';
+
+const RUNS_PART = 'impl-runs';
 
 /** The button's text: running of cap, or the cap alone before live counts exist. Pure for tests. */
 export function storyRunsLabel(runs: StoryImplRuns | null): string {
@@ -40,25 +43,49 @@ export function storyRunsStatus(runs: StoryImplRuns): string {
   return `${cap} Now ${runs.running} running, ${queue}.`;
 }
 
-/** `header` is the labelled button in the story view; `row` the compact one on the story index row. */
-export function StoryRunsButton({ storyId, variant = 'header' }: { storyId: string; variant?: 'header' | 'row' }) {
+/**
+ * `header` is the labelled button in the story view; `row` the compact one on the story
+ * index row. With `spawn`, a finished story's runs come from the finished-story cache
+ * instead of a request every 15 s; opening the dialog still reads them fresh.
+ */
+export function StoryRunsButton({ storyId, variant = 'header', spawn }: {
+  storyId: string;
+  variant?: 'header' | 'row';
+  spawn?: Pick<StorySpawn, 'storyId' | 'phase' | 'updatedAt'>;
+}) {
   const [runs, setRuns] = useState<StoryImplRuns | null>(null);
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
+  const stampPhase = spawn?.phase;
+  const stampUpdatedAt = spawn?.updatedAt;
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (fresh: boolean) => {
+    const stamp = stampPhase && stampUpdatedAt ? { storyId, phase: stampPhase, updatedAt: stampUpdatedAt } : null;
     try {
-      setRuns(await forgeApi.getStoryImplRuns(storyId));
+      if (stamp && !fresh) {
+        setRuns(await readThroughFinished(stamp, RUNS_PART, () => forgeApi.getStoryImplRuns(storyId)));
+        return;
+      }
+      const read = await forgeApi.getStoryImplRuns(storyId);
+      if (stamp) storeFinished(stamp, RUNS_PART, read);
+      setRuns(read);
     } catch {
       setRuns(null);
     }
-  }, [storyId]);
+  }, [storyId, stampPhase, stampUpdatedAt]);
 
   useEffect(() => {
-    void load();
-    const timer = window.setInterval(() => { void load(); }, 15000);
+    void load(false);
+    const timer = window.setInterval(() => { void load(false); }, 15000);
     return () => window.clearInterval(timer);
   }, [load]);
+
+  const onSaved = useCallback((saved: StoryImplRuns) => {
+    if (stampPhase && stampUpdatedAt) {
+      storeFinished({ storyId, phase: stampPhase, updatedAt: stampUpdatedAt }, RUNS_PART, saved);
+    }
+    setRuns(saved);
+  }, [storyId, stampPhase, stampUpdatedAt]);
 
   const title = runs ? storyRunsStatus(runs) : 'How many implementation stages of this story run at once';
   return (
@@ -73,7 +100,7 @@ export function StoryRunsButton({ storyId, variant = 'header' }: { storyId: stri
           // The story row navigates on click; this button must not.
           e.stopPropagation();
           setOpen(true);
-          void load();
+          void load(true);
         }}
       >
         {variant === 'row' ? storyRunsRowLabel(runs) : storyRunsLabel(runs)}
@@ -82,7 +109,7 @@ export function StoryRunsButton({ storyId, variant = 'header' }: { storyId: stri
         <StoryRunsPanel
           storyId={storyId}
           runs={runs}
-          onSaved={setRuns}
+          onSaved={onSaved}
           onClose={() => { setOpen(false); trigger.current?.focus(); }}
         />
       )}

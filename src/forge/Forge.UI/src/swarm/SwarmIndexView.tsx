@@ -7,6 +7,10 @@ import { SwarmNavBar } from './SwarmNavBar';
 import { SwarmStoryRow } from './SwarmStoryRow';
 import { SpawnStoryModal } from '@/workstreams/SpawnStoryModal';
 import { Toaster } from '@/board/Toaster';
+import { peekFinished, readThroughFinished } from './finishedSpawnCache';
+
+/** Cache part name of the index's per-story detail (lean: no decomposition, no chat summary). */
+const DETAIL_PART = 'index-detail';
 
 type PhaseFilter = 'all' | StorySpawnPhase;
 
@@ -138,13 +142,18 @@ export function SwarmIndexView() {
         if (cancelled) return;
         setSpawns(rows);
         // Drop entries for stories no longer in the list so a deleted
-        // spawn doesn't keep contributing to chip counts forever.
+        // spawn doesn't keep contributing to chip counts forever. A finished
+        // story's detail already in the cache draws in this same render.
         const liveIds = new Set(rows.map((r) => r.storyId));
         setDetails((prev) => {
           const stale = Object.keys(prev).filter((k) => !liveIds.has(k));
-          if (stale.length === 0) return prev;
+          const cached = rows
+            .map((r) => [r.storyId, peekFinished<StorySpawnDetail>(r, DETAIL_PART)] as const)
+            .filter(([id, d]) => d !== undefined && prev[id] !== d);
+          if (stale.length === 0 && cached.length === 0) return prev;
           const next = { ...prev };
           for (const k of stale) delete next[k];
+          for (const [id, d] of cached) next[id] = d!;
           return next;
         });
         // Refetch per-spawn detail in parallel, and show each one as it
@@ -152,11 +161,15 @@ export function SwarmIndexView() {
         // must not hold back every other row's counts and stage graph,
         // and one failing story must not blank the rest. The rows draw
         // from this map instead of fetching the same detail again.
+        // A finished story's detail comes from the finished-story cache:
+        // no request while it stays finished and unchanged.
         await Promise.allSettled(rows.map(async (r) => {
-          // Without the decomposition JSON: the index only asks whether it exists.
-          const d = await forgeApi.getStorySpawn(r.storyId, true, false);
+          // Without the decomposition JSON: the index only asks whether it
+          // exists. Without the chat summary: the rows read it from the list.
+          const d = await readThroughFinished(r, DETAIL_PART,
+            () => forgeApi.getStorySpawn(r.storyId, false, false));
           if (cancelled) return;
-          setDetails((prev) => ({ ...prev, [r.storyId]: d }));
+          setDetails((prev) => (prev[r.storyId] === d ? prev : { ...prev, [r.storyId]: d }));
         }));
       } catch {
         if (!cancelled) setSpawns([]);

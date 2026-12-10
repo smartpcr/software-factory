@@ -347,7 +347,7 @@ export function SwarmStoryRow({ spawn, index, detail, onDeleted, onDeleteFailed 
         )}
       </button>
       {spawn.productId && <ChatRowControl key={`${spawn.productId}:${spawn.id}`} productId={spawn.productId} spawnId={spawn.id} title={spawn.storyTitle} summary={spawn.chatSummary} compact />}
-      <StoryRunsButton storyId={spawn.storyId} variant="row" />
+      <StoryRunsButton storyId={spawn.storyId} variant="row" spawn={spawn} />
       {policyProductId && (
         <StoryPoliciesButton productId={policyProductId} spawnId={spawn.id} storyId={spawn.storyId} title={spawn.storyTitle} variant="row" />
       )}

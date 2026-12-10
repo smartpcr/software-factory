@@ -15,6 +15,7 @@ import {
 } from '@/api/forgeApi';
 import { agentInfo } from '@/agentAvatar';
 import { ScFloatingTooltip, type ScTip } from './ScFloatingTooltip';
+import { peekFinished, readThroughFinished } from './finishedSpawnCache';
 import { layoutStrip, STRIP_GEOMETRY } from './deliveryStripLayout';
 
 interface Props {
@@ -58,44 +59,64 @@ interface DocStats {
   evaluator: DocAgent | null;
 }
 
-function useDocStats(storyId: string): Record<PlanDocKey, DocStats | null> {
-  const [stats, setStats] = useState<Record<PlanDocKey, DocStats | null>>({
-    'architecture': null,
-    'tech-spec': null,
-    'implementation-plan': null,
-    'e2e-scenarios': null,
-  });
+type DocIterations = Awaited<ReturnType<typeof forgeApi.getStoryArtifactIterations>>;
+
+function docStatsOf(r: DocIterations): DocStats {
+  const last = r.iterations[r.iterations.length - 1];
+  return {
+    status: r.status,
+    iter: r.iterations.length,
+    score: last?.score ?? null,
+    verdict: last?.verdict ?? '',
+    unansweredQuestions: r.unansweredQuestions ?? 0,
+    generator: r.generator,
+    evaluator: r.evaluator,
+  };
+}
+
+/** Cache part name of one plan doc's stats in {@link readThroughFinished}. */
+const docStatsPart = (k: PlanDocKey) => `doc-stats:${k}`;
+
+/**
+ * The plan docs' stats, read every 15 s. A finished story's come from the
+ * finished-story cache (its docs no longer change), so its strip draws at once
+ * and costs no request.
+ */
+function useDocStats(spawn: Pick<StorySpawn, 'storyId' | 'phase' | 'updatedAt'>): Record<PlanDocKey, DocStats | null> {
+  const { storyId, phase, updatedAt } = spawn;
+  const [stats, setStats] = useState<Record<PlanDocKey, DocStats | null>>(() => ({
+    'architecture': peekFinished<DocStats>(spawn, docStatsPart('architecture')) ?? null,
+    'tech-spec': peekFinished<DocStats>(spawn, docStatsPart('tech-spec')) ?? null,
+    'implementation-plan': peekFinished<DocStats>(spawn, docStatsPart('implementation-plan')) ?? null,
+    'e2e-scenarios': peekFinished<DocStats>(spawn, docStatsPart('e2e-scenarios')) ?? null,
+  }));
   useEffect(() => {
     let cancelled = false;
+    const stamp = { storyId, phase, updatedAt };
     async function load() {
       // allSettled so one slow / failing doc endpoint doesn't blank the
       // entire strip — fall back to the previous value per-key on reject.
+      // Only the stats are cached, not the iteration lists they come from.
       const results = await Promise.allSettled(
-        PLAN_DOC_KEYS.map((k) => forgeApi.getStoryArtifactIterations(storyId, k)),
+        PLAN_DOC_KEYS.map((k) => readThroughFinished(stamp, docStatsPart(k),
+          async () => docStatsOf(await forgeApi.getStoryArtifactIterations(storyId, k)))),
       );
       if (cancelled) return;
       setStats((prev) => {
+        let changed = false;
         const next = { ...prev };
         results.forEach((r, i) => {
-          if (r.status !== 'fulfilled') return;
-          const last = r.value.iterations[r.value.iterations.length - 1];
-          next[PLAN_DOC_KEYS[i]] = {
-            status: r.value.status,
-            iter: r.value.iterations.length,
-            score: last?.score ?? null,
-            verdict: last?.verdict ?? '',
-            unansweredQuestions: r.value.unansweredQuestions ?? 0,
-            generator: r.value.generator,
-            evaluator: r.value.evaluator,
-          };
+          if (r.status !== 'fulfilled' || prev[PLAN_DOC_KEYS[i]] === r.value) return;
+          next[PLAN_DOC_KEYS[i]] = r.value;
+          changed = true;
         });
-        return next;
+        return changed ? next : prev;
       });
     }
     void load();
     const id = setInterval(() => { void load(); }, 15_000);
     return () => { cancelled = true; clearInterval(id); };
-  }, [storyId]);
+  }, [storyId, phase, updatedAt]);
   return stats;
 }
 
@@ -363,7 +384,7 @@ function rectTarget(rect: Rect): { mode: 'design' | 'impl' | 'release'; selKind:
 }
 
 export function StoryDeliveryStrip({ detail }: Props) {
-  const docStats = useDocStats(detail.spawn.storyId);
+  const docStats = useDocStats(detail.spawn);
   const navigate = useNavigate();
   const [tip, setTip] = useState<ScTip | null>(null);
   // The task under the pointer or focus: its own lines are drawn bright and
