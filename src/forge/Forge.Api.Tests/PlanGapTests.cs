@@ -61,9 +61,27 @@ public sealed class PlanGapTests
     [InlineData("## Plan Gaps\nNo plan gaps found.\n")]
     [InlineData("## Change Summary\n- edited the runner\n")]
     [InlineData("")]
+    [InlineData("## Plan Gaps\n- None new. A `self`-gate timeout on Windows would become one.\n\nDONE")]
+    [InlineData("## Plan Gaps\n- No new gaps; the plan covers the rerun.\n")]
+    [InlineData("## Plan Gaps\n- None \u2014 P-33 (2) covers the Windows rerun.\n")]
+    [InlineData("## Plan Gaps\n- None (the plan settles it).\n")]
+    [InlineData("## Plan Gaps\nNone so far.\nDONE\n")]
     public void Extractor_Finds_No_Gap_When_None_Is_Reported(string text)
     {
         Assert.Empty(PlanGapExtractor.Extract(text));
+    }
+
+    /// <summary>
+    /// harness:DSH-M5 stage 1.4 (2026-12-10): "None new. ..." paused the stage for a plan
+    /// revision, with the closing "DONE" read into the gap. A gap that only starts with
+    /// "none" is still a gap, and "DONE" is never part of one.
+    /// </summary>
+    [Fact]
+    public void A_Gap_That_Starts_With_None_Is_Still_A_Gap_And_Done_Ends_The_Section()
+    {
+        var gaps = PlanGapExtractor.Extract("## Plan Gaps\n- None of the stages owns the lab reservation.\n- Nobody renews the signing certificate.\n\nDONE\n");
+
+        Assert.Equal(new[] { "None of the stages owns the lab reservation.", "Nobody renews the signing certificate." }, gaps);
     }
 
     [Fact]

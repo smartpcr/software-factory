@@ -39,9 +39,13 @@ public static class PlanGapExtractor
         @"^#{1,6}\s*Waiting\s+On\s+(?:The\s+)?Operator\s*:?\s*$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Multiline);
 
-    /// <summary>Where the gaps section ends: the next heading or a code fence.</summary>
+    /// <summary>
+    /// Where the gaps section ends: the next heading, a code fence, or the agent's
+    /// closing <c>DONE</c> line (harness:DSH-M5 stage 1.4, 2026-12-10: "DONE" was read
+    /// as part of the last gap).
+    /// </summary>
     private static readonly Regex NextHeading = new(
-        @"^(?:#{1,6}\s+\S|\s*```)",
+        @"^(?:#{1,6}\s+\S|\s*```|\s*DONE\s*$)",
         RegexOptions.Compiled | RegexOptions.Multiline);
 
     private static readonly Regex ListItem = new(
@@ -50,6 +54,16 @@ public static class PlanGapExtractor
 
     private static readonly Regex NoGap = new(
         @"^(?:none|n/?a|no(?:ne)?\s+(?:plan\s+)?gaps?(?:\s+found)?|nothing(?:\s+to\s+report)?)[\s\.!_\-]*$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    /// <summary>
+    /// An item that opens with "none" and goes on to explain is not a gap either:
+    /// harness:DSH-M5 stage 1.4 (2026-12-10) wrote "None new. A `self`-gate timeout on
+    /// Windows would become one.", and the stage paused for a plan revision. The phrase
+    /// must end at a sentence break, so "None of the stages owns the lab" stays a gap.
+    /// </summary>
+    private static readonly Regex NoGapLead = new(
+        @"^(?:none|n/?a|nothing|no(?:ne)?(?:\s+new)?\s+(?:plan\s+)?gaps?)(?:\s+(?:new|found|so\s+far|to\s+report|this\s+iteration))?\s*(?:[\.;:!,]|\s[\u2014\u2013-]\s|[\u2014\u2013]|\(|$)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     /// <summary>
@@ -115,7 +129,7 @@ public static class PlanGapExtractor
     private static string Clean(string raw)
     {
         var text = Regex.Replace(raw, @"\s+", " ").Trim();
-        if (text.Length == 0 || NoGap.IsMatch(text)) return string.Empty;
+        if (text.Length == 0 || NoGap.IsMatch(text) || NoGapLead.IsMatch(text)) return string.Empty;
         return text.Length > MaxGapChars ? text[..MaxGapChars].TrimEnd() + "…" : text;
     }
 }
