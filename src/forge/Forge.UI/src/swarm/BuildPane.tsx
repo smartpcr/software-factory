@@ -220,6 +220,8 @@ function BuildEventCard({ event, result = null, openOverride = null, onOpenChang
   const impactedMode = typeof p.impactedMode === 'string' ? (p.impactedMode as string) : '';
   const impactedProjects = Array.isArray(p.impactedProjects) ? (p.impactedProjects as string[]) : [];
   const allTestProjectCount = typeof p.allTestProjectCount === 'number' ? (p.allTestProjectCount as number) : 0;
+  // Why the resolver kept or narrowed the command, e.g. "command has explicit project / --filter override".
+  const impactedReason = typeof p.impactedReason === 'string' ? (p.impactedReason as string) : '';
   const isTestGate = event.kind.startsWith('task.test-gate.');
 
   // Friendly label for the kind. Shortens the full event kind to what
@@ -387,12 +389,15 @@ function BuildEventCard({ event, result = null, openOverride = null, onOpenChang
             </span>
           )}
           {wholeSuiteFallback && (
-            <span title="Impacted set ≥ 80% of all test projects — whole-suite fallback">
+            <span title={impactedReason || 'Impacted set ≥ 80% of all test projects — whole-suite fallback'}>
               whole-suite fallback
             </span>
           )}
           {!impactedRewritten && !wholeSuiteFallback && (
             <span>not rewritten</span>
+          )}
+          {impactedReason && (
+            <span data-testid="build-impacted-reason">why: {impactedReason}</span>
           )}
         </div>
       )}

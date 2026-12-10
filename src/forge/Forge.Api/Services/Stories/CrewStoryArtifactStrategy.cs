@@ -1588,6 +1588,13 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             var impactedRewritten = false;
             var allTestProjectCount = 0;
             var impactedMode = "heuristic";
+            // Why the gate ran what it ran, in the resolver's words (e.g. "command
+            // has explicit project / --filter override"). Without it a repo pinned
+            // to `dotnet test X.sln` showed only "not rewritten, 0 / 0 projects",
+            // which read as "found no test projects" (harness opa, 2026-12-09).
+            string? impactedReason = !testImpactedOnly
+                ? "impacted-test narrowing is off for this repo"
+                : string.IsNullOrWhiteSpace(testBaseRef) ? "no base branch to diff against" : null;
             // A multi-module (go.work) `go test` command is scoped by the
             // go.work branch at the run site below — skip the .NET-shaped
             // resolver chain for it (the chain can't narrow a cross-module
@@ -1694,7 +1701,11 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         {
                             // Couldn't synthesize the scoped proj — fall back to the
                             // whole suite (the resolver's Command is the original).
-                            resolution = resolution with { WholeSuiteFallback = true };
+                            resolution = resolution with
+                            {
+                                WholeSuiteFallback = true,
+                                Reason = $"{resolution.Reason}; could not generate the scoped Traversal project, running the whole suite",
+                            };
                         }
                     }
 
@@ -1708,6 +1719,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     impactedRewritten = resolution.Rewritten;
                     allTestProjectCount = resolution.AllTestProjectCount;
                     impactedMode = resolution.Mode;
+                    impactedReason = resolution.Reason;
 
                     await this.taskChannel.EmitAsync(workItemId, "task.test-gate.resolved", new
                     {
@@ -1721,6 +1733,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         rewritten = resolution.Rewritten,
                         wholeSuiteFallback = resolution.WholeSuiteFallback,
                         skipped = resolution.Skipped,
+                        impactedReason = resolution.Reason,
                     }, agentId: agentId, crewId: crewId, ct: ct);
                     this.logger?.LogInformation(
                         "{Prefix} impacted-test resolution finished in {Ms}ms: mode={Mode} impacted={Impacted}/{All} rewritten={Rewritten} skipped={Skipped} (iter {Iter}).",
@@ -1741,6 +1754,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                             impactedOnly = true,
                             allTestProjectCount,
                             impactedMode,
+                            impactedReason,
                         }, agentId: agentId, crewId: crewId, ct: ct);
                         return null;
                     }
@@ -1770,6 +1784,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     impactedRewritten = false;
                     allTestProjectCount = 0;
                     impactedMode = "heuristic";
+                    impactedReason = $"the impacted-test resolver failed ({ex.GetType().Name}); running the original command";
                 }
             }
 
@@ -2039,6 +2054,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         attempt1TrxRelPaths = t.TrxRelPaths,
                         effectiveTestCommand,
                         impactedMode,
+                        impactedReason,
                         workspace,
                     }, agentId: agentId, crewId: crewId, ct: ct);
 
@@ -2070,6 +2086,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                             attempt2DurationSec = t2.Duration.TotalSeconds,
                             effectiveTestCommand,
                             impactedMode,
+                            impactedReason,
                             workspace,
                         }, agentId: agentId, crewId: crewId, ct: ct);
                         t2 = t2 with { Success = true, ExitCode = 0 };
@@ -2094,6 +2111,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                                 attempt2DurationSec = t2.Duration.TotalSeconds,
                                 effectiveTestCommand,
                                 impactedMode,
+                                impactedReason,
                                 workspace,
                             }, agentId: agentId, crewId: crewId, ct: ct);
                         }
@@ -2133,6 +2151,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         wholeSuiteFallback,
                         allTestProjectCount,
                         impactedMode,
+                        impactedReason,
                         workspace,
                         logUrl = testLogUrl,
                         logRelPath = t.LogRelPath,
@@ -2155,6 +2174,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     wholeSuiteFallback,
                     allTestProjectCount,
                     impactedMode,
+                    impactedReason,
                     workspace,
                     logUrl = testLogUrl,
                     logRelPath = t.LogRelPath,

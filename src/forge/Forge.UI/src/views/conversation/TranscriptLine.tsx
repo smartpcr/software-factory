@@ -171,10 +171,11 @@ export function TestCommandChip(props: { evt: TaskTranscriptEvent }): JSX.Elemen
   }
 
   const cmd = effectiveCmd || originalCmd;
+  const reason = typeof p.impactedReason === 'string' ? p.impactedReason : '';
   return (
     <span
       data-testid="transcript-test-cmd-chip"
-      title={`Ran: ${cmd}`}
+      title={reason ? `Ran: ${cmd}\nWhy: ${reason}` : `Ran: ${cmd}`}
       style={{
         marginLeft: 8,
         padding: '0 6px',
