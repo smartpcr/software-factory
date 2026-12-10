@@ -8,6 +8,7 @@ import { useCallback, useEffect, useState, type MouseEvent as ReactMouseEvent } 
 import { useNavigate } from 'react-router-dom';
 import {
   forgeApi,
+  spawnHasDecomposition,
   type StorySpawn,
   type StorySpawnDetail,
   type StorySpawnWorkstreamSummary,
@@ -204,7 +205,7 @@ function decompositionRect(spawn: StorySpawn): Rect {
   //   - pending  → no decomposition JSON yet
   //   - review   → JSON present but the operator hasn't approved it
   //   - complete → operator approved → workstreams reconciled
-  const hasJson = !!spawn.decompositionJson;
+  const hasJson = spawnHasDecomposition(spawn);
   const approved = spawn.decompositionApproved;
   const status: RectStatus = approved ? 'complete' : hasJson ? 'review' : 'pending';
   return {

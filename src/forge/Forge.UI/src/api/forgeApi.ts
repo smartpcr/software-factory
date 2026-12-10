@@ -355,6 +355,11 @@ export function normalizeWorkItemRules(r: Partial<WorkItemRules> | null | undefi
   };
 }
 
+/** Whether the spawn has a decomposition, whether or not the response carried its JSON. */
+export function spawnHasDecomposition(s: Pick<StorySpawn, 'hasDecomposition' | 'decompositionJson'>): boolean {
+  return s.hasDecomposition ?? !!s.decompositionJson;
+}
+
 function ruleCatalogPath(productId: string, rest = ''): string {
   return `/api/products/${encodeURIComponent(productId)}/rule-catalog${rest}`;
 }
@@ -408,7 +413,10 @@ export interface StorySpawn {
   implRunCap?: number;
   planBranch: string | null;
   planPrId: string | null;
+  /** The workstreams.yaml JSON; null when absent, and always null from the spawn list or a detail fetched without it. */
   decompositionJson: string | null;
+  /** Whether a decomposition exists, even where decompositionJson is left out. Missing from servers older than the field. */
+  hasDecomposition?: boolean;
   decompositionApproved: boolean;
   qaBranch: string | null;
   qaPrId: string | null;
@@ -2016,8 +2024,14 @@ export const forgeApi = {
   },
 
   /** GET /api/stories/{storyId}/spawn — full spawn state + child workstreams. */
-  async getStorySpawn(storyId: string, includeChatSummary = true): Promise<StorySpawnDetail> {
-    return fetchJson<StorySpawnDetail>(`/api/stories/${encodeURIComponent(storyId)}/spawn${includeChatSummary ? "" : "?includeChatSummary=false"}`);
+  async getStorySpawn(storyId: string, includeChatSummary = true, includeDecomposition = true): Promise<StorySpawnDetail> {
+    // includeDecomposition=false: spawn.decompositionJson comes back null (up to
+    // ~200 KB a story); spawn.hasDecomposition still says whether one exists.
+    const qs = [
+      includeChatSummary ? '' : 'includeChatSummary=false',
+      includeDecomposition ? '' : 'includeDecomposition=false',
+    ].filter(Boolean).join('&');
+    return fetchJson<StorySpawnDetail>(`/api/stories/${encodeURIComponent(storyId)}/spawn${qs ? `?${qs}` : ''}`);
   },
 
   /**

@@ -382,6 +382,44 @@ public class Phase28StorySpawnTests
         finally { f.Dispose(); }
     }
 
+    /// <summary>
+    /// The spawn list leaves out each story's workstreams.yaml and says only whether
+    /// it exists; the detail returns it unless asked not to (the story index).
+    /// </summary>
+    [Fact]
+    public async Task Api_Spawn_List_And_Lean_Detail_Report_Decomposition_Without_Its_Json()
+    {
+        var (f, c) = NewFactory();
+        try
+        {
+            await SeedStoryAsync(f, "WI-60012", "Decomposed");
+            await SpawnAsync(c, "WI-60012");
+            await SetPhaseDirectlyAsync(f, "WI-60012", StorySpawnPhases.Decompose);
+            await c.PostAsJsonAsync("/api/stories/WI-60012/spawn/decompose", new
+            {
+                workstreams = new[] { new { title = "a" }, new { title = "b" } },
+            }, JsonOpts);
+            await SeedStoryAsync(f, "WI-60013", "Not decomposed");
+            await SpawnAsync(c, "WI-60013");
+
+            var list = JsonDocument.Parse(await c.GetStringAsync("/api/stories/spawns")).RootElement;
+            var decomposed = list.EnumerateArray().Single(s => s.GetProperty("storyId").GetString() == "WI-60012");
+            var plain = list.EnumerateArray().Single(s => s.GetProperty("storyId").GetString() == "WI-60013");
+            Assert.Equal(JsonValueKind.Null, decomposed.GetProperty("decompositionJson").ValueKind);
+            Assert.True(decomposed.GetProperty("hasDecomposition").GetBoolean());
+            Assert.False(plain.GetProperty("hasDecomposition").GetBoolean());
+
+            var full = JsonDocument.Parse(await c.GetStringAsync("/api/stories/WI-60012/spawn")).RootElement.GetProperty("spawn");
+            Assert.Contains("\"a\"", full.GetProperty("decompositionJson").GetString());
+            Assert.True(full.GetProperty("hasDecomposition").GetBoolean());
+
+            var lean = JsonDocument.Parse(await c.GetStringAsync("/api/stories/WI-60012/spawn?includeDecomposition=false")).RootElement.GetProperty("spawn");
+            Assert.Equal(JsonValueKind.Null, lean.GetProperty("decompositionJson").ValueKind);
+            Assert.True(lean.GetProperty("hasDecomposition").GetBoolean());
+        }
+        finally { f.Dispose(); }
+    }
+
     /// <summary>28.2 — PATCH phase advances when the gate is met.</summary>
     [Fact]
     public async Task Api_Patch_Phase_Advances_When_Gate_Met()

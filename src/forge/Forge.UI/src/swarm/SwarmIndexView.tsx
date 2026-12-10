@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { forgeApi, type StorySpawn, type StorySpawnDetail, type StorySpawnPhase } from '@/api/forgeApi';
+import { forgeApi, spawnHasDecomposition, type StorySpawn, type StorySpawnDetail, type StorySpawnPhase } from '@/api/forgeApi';
 import { useSpawnStore } from '@/state/useSpawnStore';
 import { SwarmTopbar } from './SwarmTopbar';
 import { SwarmNavBar } from './SwarmNavBar';
@@ -67,7 +67,7 @@ function countsForSpawn(d: StorySpawnDetail): ChipCounts {
   // Decomposition (workstreams.yaml). Stays in DECOMPOSE while the
   // architect's YAML is being produced or awaiting operator approval.
   if (s.phase === 'plan') {
-    if (s.decompositionJson) c.decompose += 1;
+    if (spawnHasDecomposition(s)) c.decompose += 1;
     // else: plan-docs still running, decomp hasn't started yet — no count.
   } else if (s.phase === 'decompose') {
     c.decompose += 1;
@@ -153,7 +153,8 @@ export function SwarmIndexView() {
         // and one failing story must not blank the rest. The rows draw
         // from this map instead of fetching the same detail again.
         await Promise.allSettled(rows.map(async (r) => {
-          const d = await forgeApi.getStorySpawn(r.storyId);
+          // Without the decomposition JSON: the index only asks whether it exists.
+          const d = await forgeApi.getStorySpawn(r.storyId, true, false);
           if (cancelled) return;
           setDetails((prev) => ({ ...prev, [r.storyId]: d }));
         }));

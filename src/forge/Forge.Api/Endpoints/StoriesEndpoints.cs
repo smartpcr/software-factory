@@ -1658,9 +1658,13 @@ public static class StoriesEndpoints
         }
         rows.Sort((a, b) => b.Spawn.UpdatedAt.CompareTo(a.Spawn.UpdatedAt));
         var chatSummaries = await Forge.Api.Services.Chat.ChatSummaryService.ReadAsync(control, rows, ctx.RequestAborted, ctx.RequestServices.GetRequiredService<Microsoft.Extensions.Options.IOptions<Forge.Api.Services.Chat.ChatPluginOptions>>().Value);
+        // The list leaves out each spawn's workstreams.yaml (up to ~200 KB a
+        // story; 923 KB of a 964 KB list for 9 stories): list views only ask
+        // whether it exists (hasDecomposition). GET .../spawn returns it.
         return Results.Ok(rows.Select(row => ToContract(row.Spawn, row.ProductId,
             chatSummaries.GetValueOrDefault(Forge.Api.Services.Chat.ChatConfigurationScope.Spawn(row.ProductId, row.Spawn.Id).Key),
-            unansweredBySpawn.GetValueOrDefault((row.ProductId, row.Spawn.Id)))).ToList());
+            unansweredBySpawn.GetValueOrDefault((row.ProductId, row.Spawn.Id)),
+            includeDecomposition: false)).ToList());
     }
 
     /// <summary>
@@ -1742,7 +1746,12 @@ public static class StoriesEndpoints
         return result;
     }
 
-    private static async Task<IResult> GetSpawn(string storyId, ControlDbContext control, ProductDbContext db, Microsoft.Extensions.Options.IOptions<Forge.Api.Services.Chat.ChatPluginOptions> chatOptions, bool includeChatSummary = true)
+    /// <param name="includeDecomposition">
+    /// False leaves out <c>spawn.decompositionJson</c> (and skips rebuilding it from
+    /// the rows) for callers that only need <c>spawn.hasDecomposition</c>, such as the
+    /// story index, which fetches every story's detail on each refresh.
+    /// </param>
+    private static async Task<IResult> GetSpawn(string storyId, ControlDbContext control, ProductDbContext db, Microsoft.Extensions.Options.IOptions<Forge.Api.Services.Chat.ChatPluginOptions> chatOptions, bool includeChatSummary = true, bool includeDecomposition = true)
     {
         var spawn = await db.StorySpawns.AsNoTracking()
             .FirstOrDefaultAsync(s => s.StoryId == storyId);
@@ -2131,7 +2140,7 @@ public static class StoriesEndpoints
         // shows a workstream as soon as it is added, cancelled or changes status
         // (the stored copy is rewritten only by the reconciler). The stored copy
         // keeps the plan's stage order. `spawn` is untracked; nothing is saved.
-        if (spawn.DecompositionApproved && workstreams.Count > 0)
+        if (includeDecomposition && spawn.DecompositionApproved && workstreams.Count > 0)
         {
             spawn.DecompositionJson = Forge.Api.Services.Stories.PlanReconciler.BuildArtifactJson(
                 workstreams, Forge.Api.Services.Stories.PlanReconciler.StageOrderOf(spawn.DecompositionJson));
@@ -2139,7 +2148,8 @@ public static class StoriesEndpoints
 
         return Results.Ok(new
         {
-            spawn = ToContract(spawn, owner, summaries?.GetValueOrDefault(Forge.Api.Services.Chat.ChatConfigurationScope.Spawn(owner, spawn.Id).Key)),
+            spawn = ToContract(spawn, owner, summaries?.GetValueOrDefault(Forge.Api.Services.Chat.ChatConfigurationScope.Spawn(owner, spawn.Id).Key),
+                includeDecomposition: includeDecomposition),
             // Phase 50 — top-level sibling so the strip can colour the QA-PR
             // rect (release stage) without fetching the PR row separately.
             // Sibling rather than inside `spawn` because ToContract is reused
@@ -4172,7 +4182,7 @@ public static class StoriesEndpoints
         actions.ResumeSpawnAsync(storyId, ctx.RequestAborted);
 
     internal static object ToContract(StorySpawnRow row, string? owningProductId = null, Forge.Api.Services.Chat.ChatRowSummary? chatSummary = null,
-        int? unansweredQuestionCount = null) => new
+        int? unansweredQuestionCount = null, bool includeDecomposition = true) => new
     {
         id = row.Id,
         productId = owningProductId,
@@ -4205,7 +4215,10 @@ public static class StoriesEndpoints
                 .Select(e => new { key = e.Key, branch = e.Branch, prId = e.PrId })
                 .ToArray()
             : null,
-        decompositionJson = row.DecompositionJson,
+        // Null when the caller left it out (the spawn list, the story index);
+        // hasDecomposition says whether there is one either way.
+        decompositionJson = includeDecomposition ? row.DecompositionJson : null,
+        hasDecomposition = !string.IsNullOrEmpty(row.DecompositionJson),
         decompositionApproved = row.DecompositionApproved,
         qaBranch = row.QaBranch,
         qaPrId = row.QaPrId,
