@@ -1270,6 +1270,14 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
         var endedWhileWaiting = false;
         var waitedBeforeEnd = TimeSpan.Zero;
 
+        // Answered-turn guard: the agent finished its answer, but the session
+        // stays open because shells it started in the background still run.
+        // End the turn so the iteration is graded instead of the inactivity
+        // watchdog failing it as a dead transport.
+        var answeredGuard = new AnsweredTurnGuard(AnsweredTurnGuard.DefaultGrace);
+        var endedAfterAnswer = false;
+        var quietBeforeEnd = TimeSpan.Zero;
+
         // 2026-05-20 — runaway-output guard shared by both assistant-content
         // cases in the event subscription below. Trips at most once: sets the
         // flag + failReason and signals completion so the consumer loop drains
@@ -1594,6 +1602,7 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
                             break;
 
                         case AssistantMessageEvent msg:
+                            answeredGuard.OnAssistantMessage(msg.Data.ParentToolCallId, msg.Data.ToolRequests?.Any() == true);
                             var content = msg.Data.Content;
                             if (!string.IsNullOrEmpty(content))
                             {
@@ -1663,6 +1672,7 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
                                 ? null
                                 : JsonSerializer.Serialize(tStart.Data.Arguments);
                             waitGuard.OnToolStart(tStart.Data.ToolCallId, tStart.Data.ToolName, toolArgsJson, DateTimeOffset.UtcNow);
+                            answeredGuard.OnToolStart(tStart.Data.ToolCallId);
                             queue.Writer.TryWrite(new AgentEvent(
                                 AgentEventKind.ToolCall,
                                 DateTimeOffset.UtcNow,
@@ -1679,6 +1689,7 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
                             // that the tool returned.
                             Interlocked.Exchange(ref lastToolStartTicks, 0);
                             waitGuard.OnToolComplete(tEnd.Data.ToolCallId, DateTimeOffset.UtcNow);
+                            answeredGuard.OnToolComplete(tEnd.Data.ToolCallId);
                             turnCount++;
                             // 2026-05-16 — Phase 72: compute durationMs from
                             // matching start tick, and extract a typed exit
@@ -1743,6 +1754,14 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
                             {
                                 conversationTokensLatest = ct2;
                             }
+                            break;
+
+                        case AssistantTurnStartEvent turnStart:
+                            answeredGuard.OnTurnStart(turnStart.Data?.ParentToolCallId);
+                            break;
+
+                        case AssistantTurnEndEvent turnEnd:
+                            answeredGuard.OnTurnEnd(turnEnd.Data?.ParentToolCallId, DateTimeOffset.UtcNow);
                             break;
 
                         case SessionIdleEvent:
@@ -1873,6 +1892,31 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
                             {
                                 await AbortUnfinishedTurnAsync(
                                     abortCt => waitingSession.AbortAsync(abortCt), TurnAbortLimit, this.log);
+                            }
+
+                            done.TrySetResult();
+                            return;
+                        }
+
+                        // Answered-turn guard. The agent ended its turn with a
+                        // final answer, but the session never went idle: the
+                        // Copilot runtime holds it open while shells the agent
+                        // started in the background still run. Checked before
+                        // the inactivity gap, which would otherwise fail the
+                        // finished work as a dead transport. Abort the turn
+                        // (background processes keep running) and finish the
+                        // invocation normally so the iteration is graded.
+                        if (answeredGuard.ShouldEnd(now, out var quiet))
+                        {
+                            this.log.LogWarning(
+                                "Copilot SDK turn answered but the session stayed busy for {Quiet} (background shells still running) — ending the turn so the iteration is graded",
+                                quiet);
+                            quietBeforeEnd = quiet;
+                            endedAfterAnswer = true;
+                            if (session is { } answeredSession)
+                            {
+                                await AbortUnfinishedTurnAsync(
+                                    abortCt => answeredSession.AbortAsync(abortCt), TurnAbortLimit, this.log);
                             }
 
                             done.TrySetResult();
@@ -2036,13 +2080,17 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
         }
 
         // Checked first: the abort can surface as a session error, and a
-        // hard timeout racing the guard must not discard the work either.
+        // hard timeout racing either guard must not discard the work either.
         // Neither is a failure here — the turn was ended on purpose.
         var waitEndNote = endedWhileWaiting
             ? $"\n\n[Forge] This iteration was ended after {waitedBeforeEnd.TotalMinutes:0} min in which the agent only waited on "
                 + "background work. Background processes keep running. In the next iteration, read their output from the log "
                 + "files they write instead of waiting inside the iteration."
-            : null;
+            : endedAfterAnswer
+                ? $"\n\n[Forge] The agent finished its answer, but shell commands it started in the background were still "
+                    + $"running {quietBeforeEnd.TotalMinutes:0} min later, so Forge ended the turn. Background processes keep "
+                    + "running. In the next iteration, read their output from the log files they write."
+                : null;
         if (waitEndNote is not null)
         {
             yield return new AgentEvent(AgentEventKind.Token, DateTimeOffset.UtcNow, Text: waitEndNote);
@@ -2061,7 +2109,7 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
                 ReasoningTokens: reasoningTokens > 0 ? reasoningTokens : null,
                 ConversationTokens: conversationTokensLatest > 0 ? conversationTokensLatest : null,
                 ReasoningText: reasoningBuilder.Length > 0 ? reasoningBuilder.ToString() : null,
-                EndedWhileWaiting: true);
+                EndedWhileWaiting: endedWhileWaiting);
             yield break;
         }
 
