@@ -137,6 +137,19 @@ public sealed class PlanRevisionRecoveryTests
         Assert.Equal("active", (await db.Workstreams.AsNoTracking().SingleAsync(w => w.Id == "ws-stale")).Status);
         Assert.False(await PlanGaps.HasOpenAsync(db, SpawnId, default));
         Assert.False(await db.OperatorPrompts.AnyAsync(p => p.CreatedBy == PlanGaps.RevisedAuthor));
+
+        // The plan on the base branch is the doc's last merged PR: recorded again, the
+        // passed doc reads completed, not "awaiting PR review".
+        const string Branch = "story/WI-later-gap/plan-implementation-plan";
+        db.Prs.AddRange(
+            new PrRow { Id = "PR o/r#675", Col = "merged", Branch = Branch, Title = "rev 1" },
+            new PrRow { Id = "PR o/r#677", Col = "merged", Branch = Branch, Title = "rev 2" },
+            new PrRow { Id = "PR o/r#680", Col = "closed", Branch = Branch, Title = "abandoned" });
+        await db.SaveChangesAsync();
+        Assert.Equal("PR o/r#677", await PlanGaps.RecordLastMergedPrAsync(db, SpawnId, "implementation-plan", Branch, default));
+        db.ChangeTracker.Clear();
+        var spawn = await db.StorySpawns.AsNoTracking().SingleAsync(s => s.Id == SpawnId);
+        Assert.Equal("PR o/r#677", PlanDocStateHelpers.GetEntry(spawn, "implementation-plan").PrId);
     }
 
     [Fact]

@@ -2073,6 +2073,7 @@ public sealed class StorySpawnOrchestrator
         }
 
         var finish = await PlanGaps.FinishAsync(db, spawn.Id, revisionPrId: null, ct, settledThrough: readThrough, notify: false);
+        await PlanGaps.RecordLastMergedPrAsync(db, spawn.Id, unchanged.DocKey, unchanged.DocBranch, ct);
         this.logger?.LogInformation(
             "Spawn {SpawnId} ({StoryId}): implementation-plan.md revision passed with no change (iter {Iter}); "
             + "its gaps are settled on {Base} already. Resumed {Resumed}.",

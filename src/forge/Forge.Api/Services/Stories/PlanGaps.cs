@@ -416,6 +416,42 @@ public static class PlanGaps
     }
 
     /// <summary>
+    /// A revision of <paramref name="docKey"/> settled with no change: what is on the base
+    /// branch is the doc's last merged PR, so record that PR as the doc's again. With no PR
+    /// recorded, a passed doc reads "awaiting PR review" though nothing is left to review
+    /// (harness:DSH-M5 implementation-plan.md, 2026-12-10, after PR #677). A later gap
+    /// reopens it as after any merged revision. Saves the change; returns the PR recorded,
+    /// or null when the branch has no merged PR.
+    /// </summary>
+    public static async Task<string?> RecordLastMergedPrAsync(
+        ProductDbContext db, string spawnId, string docKey, string docBranch, CancellationToken ct)
+    {
+        var merged = await db.Prs.AsNoTracking()
+            .Where(p => p.Branch == docBranch && p.Col == "merged")
+            .Select(p => p.Id)
+            .ToListAsync(ct);
+        var prId = merged.OrderByDescending(PrNumber).ThenByDescending(id => id, StringComparer.Ordinal).FirstOrDefault();
+        if (prId is null) return null;
+
+        var spawn = await db.StorySpawns.FirstOrDefaultAsync(s => s.Id == spawnId, ct);
+        if (spawn is null) return null;
+        var states = PlanDocStateHelpers.GetPlanDocStates(spawn).ToList();
+        var idx = states.FindIndex(e => string.Equals(e.Key, docKey, StringComparison.OrdinalIgnoreCase));
+        if (idx >= 0) states[idx] = states[idx] with { PrId = prId };
+        else states.Add(new PlanDocPrEntry(docKey, docBranch, prId));
+        PlanDocStateHelpers.SetPlanDocStates(spawn, states);
+        spawn.UpdatedAt = DateTimeOffset.UtcNow;
+        await db.SaveChangesAsync(ct);
+        return prId;
+    }
+
+    private static int PrNumber(string prId)
+    {
+        var hash = prId.LastIndexOf('#');
+        return hash >= 0 && int.TryParse(prId.AsSpan(hash + 1), out var n) ? n : -1;
+    }
+
+    /// <summary>
     /// Dismiss <paramref name="workItemId"/>'s "plan revised" notices created at or before
     /// <paramref name="seenBy"/>: an iteration whose generator and evaluator both read them
     /// has finished, so they leave later prompts. A notice added after that iteration began
