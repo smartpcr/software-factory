@@ -7,7 +7,10 @@ import {
   PHASE_STATUS_FILTER_KEYS,
   type PhaseStatusFilterKey,
 } from '@/state/useWorkstreamsStore';
-import { isQaE2e, qaE2eByImplId } from './qaE2eSelector';
+import { e2eRerunsByOriginalId, isQaE2e, qaE2eByImplId } from './qaE2eSelector';
+import { useConfirmStore } from '@/state/useConfirmStore';
+import { useToastStore } from '@/state/useToastStore';
+import { useSpawnStore } from '@/state/useSpawnStore';
 import { computeStageNumbers } from './stageNumbering';
 import { dismiss, isDismissed, loadDismissals, saveDismissals, type Dismissals } from './attentionDismissals';
 import { cancelReasonLabel } from './planRevision';
@@ -221,6 +224,9 @@ function ImplMaster({ detail, selection, onSelect, collapsed, onToggleCollapsed 
   // standalone top-level phase card). The selector is exported so a
   // vitest unit lock-in covers the pairing contract.
   const qaE2eByImpl = useMemo(() => qaE2eByImplId(ws), [ws]);
+  // Re-runs of finished E2E stages pair with no impl row, so they stack
+  // beneath their original E2E card instead.
+  const e2eReruns = useMemo(() => e2eRerunsByOriginalId(ws), [ws]);
 
   // Phase-board status filter — operator narrows which phase rows render.
   // Counts shown on chips are derived from the unfiltered list so the
@@ -424,6 +430,8 @@ function ImplMaster({ detail, selection, onSelect, collapsed, onToggleCollapsed 
                 />
               );
               if (!qa) return implCard;
+              const reruns = e2eReruns.get(qa.id) ?? [];
+              const hasOpenRerun = reruns.some((r) => !RERUN_CLOSED_STATUSES.has(r.status));
               return (
                 <div key={w.id} className="phase-stack" data-impl-id={w.id}>
                   {implCard}
@@ -436,7 +444,22 @@ function ImplMaster({ detail, selection, onSelect, collapsed, onToggleCollapsed 
                     selected={selection.kind === 'phase' && selection.id === qa.id}
                     onSelect={() => onSelect({ kind: 'phase', id: qa.id })}
                     variant="qae2e"
+                    storyId={storyId}
+                    hasOpenRerun={hasOpenRerun}
                   />
+                  {reruns.map((r, i) => (
+                    <PhaseCard
+                      key={r.id}
+                      ws={r}
+                      index={originalIndex}
+                      stageNum={`${stageNum}-e2e·r${i + 1}`}
+                      stageNumOf={stageNumOf}
+                      wsNameById={wsNameById}
+                      selected={selection.kind === 'phase' && selection.id === r.id}
+                      onSelect={() => onSelect({ kind: 'phase', id: r.id })}
+                      variant="qae2e"
+                    />
+                  ))}
                 </div>
               );
             })}
@@ -460,6 +483,51 @@ interface PhaseCardProps {
    *  `phase--qae2e` CSS modifier so it visually reads as a stacked
    *  child of its impl sibling. Defaults to `'impl'`. */
   variant?: 'impl' | 'qae2e';
+  /** Story the card belongs to; refreshes the board after a re-run is added. */
+  storyId?: string;
+  /** A re-run of this E2E stage is already open: the RE-RUN E2E button hides. */
+  hasOpenRerun?: boolean;
+}
+
+/** Statuses of a re-run that no longer count as open (mirrors `E2eRerun.AddAsync`). */
+const RERUN_CLOSED_STATUSES = new Set(['complete', 'cancelled', 'historic']);
+
+/**
+ * Re-run a finished E2E stage after its implementation. A merged stage cannot be
+ * restarted, and Retry would only re-complete it; the server adds an amend of the
+ * stage instead (`POST /api/workstreams/{id}/rerun-e2e`).
+ */
+async function rerunE2e(ws: StorySpawnWorkstreamSummary, storyId: string | undefined) {
+  const reason = await useConfirmStore.getState().askText({
+    title: 'Re-run E2E stage?',
+    body: `${ws.name} finished, but its scenarios may have run before the implementation they test. A re-run is a new E2E stage that runs them again against the implementation.`,
+    tone: 'info',
+    confirmLabel: '↻ Re-run E2E',
+    cancelLabel: 'Cancel',
+    checklist: [
+      'Add a new E2E stage on its own branch; this stage, its branch and its merged PR stay as they are',
+      'The new stage waits for the same stages as this one, so it runs after the implementation',
+      'Every stage that waits for this one also waits for the re-run',
+      'It passes only when Forge runs every scenario green; a test is fixed only where the test is wrong',
+      'When it passes, the items this stage deferred close; with nothing to change it completes without a PR',
+    ],
+    input: {
+      label: 'Reason (optional, goes into the brief)',
+      placeholder: 'e.g. scenarios ran before the implementation',
+      rows: 2,
+      required: false,
+      maxLength: 500,
+    },
+  });
+  if (reason === null) return;
+  const toast = useToastStore.getState().show;
+  try {
+    const r = await forgeApi.rerunWorkstreamE2e(ws.id, reason);
+    toast(r.created ? `Added ${r.name}.` : `${r.name} is already open.`, r.created ? 'success' : 'info');
+    if (storyId) useSpawnStore.getState().bump(storyId);
+  } catch (e) {
+    toast(e instanceof Error ? e.message : 'Re-run failed', 'danger');
+  }
 }
 
 /**
@@ -483,7 +551,7 @@ export function QuestionsCell({ total, unanswered, scope }: { total: number; una
   );
 }
 
-function PhaseCard({ ws, stageNum, stageNumOf, wsNameById, selected, onSelect, variant = 'impl' }: PhaseCardProps) {
+function PhaseCard({ ws, stageNum, stageNumOf, wsNameById, selected, onSelect, variant = 'impl', storyId, hasOpenRerun = false }: PhaseCardProps) {
   const phaseCls = STATUS_TO_PHASE_CLASS[ws.status] ?? 'queued';
   const badgeCls = STATUS_TO_BADGE[ws.status] ?? 'blocked';
   const pct = STATUS_PROGRESS[ws.status] ?? 0;
@@ -509,6 +577,10 @@ function PhaseCard({ ws, stageNum, stageNumOf, wsNameById, selected, onSelect, v
   // an amend row (added by a plan revision for a finished stage) says so.
   const cancelReason = ws.status === 'cancelled' ? ws.cancelReason ?? null : null;
   const isAmend = !!ws.amendsWorkstreamId;
+  // An amend on an E2E card (no impl amend beside it) is a re-run.
+  const isRerun = isAmend && variant === 'qae2e';
+  const canRerun = variant === 'qae2e' && !isAmend && !hasOpenRerun
+    && (ws.status === 'complete' || ws.status === 'historic');
 
   return (
     <div
@@ -558,11 +630,29 @@ function PhaseCard({ ws, stageNum, stageNumOf, wsNameById, selected, onSelect, v
           </span>
         )}
         {!isObsolete && !cancelReason && isAmend && (
-          <span className="badge amend" title={`Amends ${ws.amendsWorkstreamId}: implements only what a plan revision changed after that stage shipped.`}>
-            amend
+          <span
+            className="badge amend"
+            title={isRerun
+              ? `Re-runs ${ws.amendsWorkstreamId} after its implementation: runs that stage's scenarios again and passes only when they all pass.`
+              : `Amends ${ws.amendsWorkstreamId}: implements only what a plan revision changed after that stage shipped.`}
+          >
+            {isRerun ? 're-run' : 'amend'}
           </span>
         )}
       </div>
+      {canRerun && (
+        <div className="phase-actions">
+          <button
+            type="button"
+            className="phase-rerun-btn"
+            data-testid="rerun-e2e"
+            title="Run this E2E stage's scenarios again, after its implementation, as a new E2E stage."
+            onClick={(e) => { e.stopPropagation(); void rerunE2e(ws, storyId); }}
+          >
+            ↻ RE-RUN E2E
+          </button>
+        </div>
+      )}
       {cancelReason && <div className="phase-cancel-reason">Cancelled: {cancelReason}</div>}
       {hasRun && (
         <div className="phase-metrics">

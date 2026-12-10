@@ -1664,6 +1664,31 @@
 .swarm-ctrl .badge.cancelled     { color: var(--sc-text); border-color: var(--sc-red-d); background: rgba(255,107,128,0.06); }
 .swarm-ctrl .badge.cancel-reason { color: var(--sc-text); border-color: var(--sc-orange); background: rgba(255,170,90,0.10); margin-left: 4px; cursor: help; }
 .swarm-ctrl .badge.amend         { color: var(--sc-text); border-color: var(--sc-magenta); background: rgba(200,155,255,0.10); margin-left: 4px; }
+/* Re-run a finished E2E stage. Label at full text strength; the QA accent
+ * sits on the border, and fills the button on hover/focus. */
+.swarm-ctrl .phase-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin: 4px 0 0;
+}
+.swarm-ctrl .phase-rerun-btn {
+  font-family: var(--sc-font-display);
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  padding: 3px 10px;
+  background: transparent;
+  border: 1px solid var(--sc-t-qa);
+  color: var(--sc-text);
+  cursor: pointer;
+  transition: background-color 0.18s, color 0.18s;
+}
+.swarm-ctrl .phase-rerun-btn:hover,
+.swarm-ctrl .phase-rerun-btn:focus-visible {
+  background: var(--sc-t-qa);
+  color: var(--sc-bg);
+  outline: none;
+}
 .swarm-ctrl .phase-cancel-reason {
   margin: 4px 0 0;
   padding: 3px 6px;

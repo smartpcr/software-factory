@@ -69,6 +69,32 @@ export function qaE2eByImplId(
 }
 
 /**
+ * Re-runs of finished E2E stages, keyed on the original E2E workstream's id.
+ * A re-run (`POST /api/workstreams/{id}/rerun-e2e`) is a qa-e2e amend of the
+ * original, anchored `{stage}@amend-{n}/e2e`. No impl row carries
+ * `{stage}@amend-{n}`, so `qaE2eByImplId` cannot pair it, and the top-level
+ * board drops every qa-e2e row: without this map a re-run is invisible. The
+ * board stacks each re-run beneath its original E2E card.
+ *
+ * A qa-e2e amend that does pair with an impl amend (a plan revision's
+ * `{stage}@amend-{n}` + `/e2e`) is that amend's own E2E card and is left out.
+ * Each list is in input order.
+ */
+export function e2eRerunsByOriginalId(
+  workstreams: ReadonlyArray<StorySpawnWorkstreamSummary>,
+): Map<string, StorySpawnWorkstreamSummary[]> {
+  const paired = new Set(Array.from(qaE2eByImplId(workstreams).values(), (w) => w.id));
+  const result = new Map<string, StorySpawnWorkstreamSummary[]>();
+  for (const w of workstreams) {
+    if (!isQaE2e(w) || !w.amendsWorkstreamId || paired.has(w.id)) continue;
+    const list = result.get(w.amendsWorkstreamId);
+    if (list) list.push(w);
+    else result.set(w.amendsWorkstreamId, [w]);
+  }
+  return result;
+}
+
+/**
  * Strip a trailing reconciler delta-suffix (`@{contentHash}`) from an
  * impl anchor before pairing. When a SHIPPED stage's plan content changes,
  * `PlanReconciler` "splits for delta": it re-anchors the merged impl row to

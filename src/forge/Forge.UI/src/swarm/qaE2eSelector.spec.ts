@@ -7,7 +7,7 @@
 
 import { describe, expect, it } from 'vitest';
 import type { StorySpawnWorkstreamSummary } from '../api/forgeApi';
-import { qaE2eByImplId, QA_E2E_ANCHOR_SUFFIX, QA_E2E_CATEGORY, isQaE2e } from './qaE2eSelector';
+import { e2eRerunsByOriginalId, qaE2eByImplId, QA_E2E_ANCHOR_SUFFIX, QA_E2E_CATEGORY, isQaE2e } from './qaE2eSelector';
 
 function ws(
   id: string,
@@ -146,5 +146,34 @@ describe('qaE2eByImplId', () => {
     expect(isQaE2e(legacyNullCategory)).toBe(false);
     expect(isQaE2e(legacyUndefinedCategory)).toBe(false);
     expect(isQaE2e(ws('q', { category: QA_E2E_CATEGORY }))).toBe(true);
+  });
+});
+
+describe('e2eRerunsByOriginalId', () => {
+  const impl = ws('ws-rules', { category: 'impl', planAnchor: 'phase-a/stage-rules' });
+  const e2e = ws('ws-rules-e2e', { category: QA_E2E_CATEGORY, planAnchor: 'phase-a/stage-rules/e2e', status: 'complete' });
+
+  it('keys a re-run of a finished E2E stage on the original, and leaves the original paired with its impl', () => {
+    const rerun = ws('ws-rules-amend-1-e2e', {
+      category: QA_E2E_CATEGORY,
+      planAnchor: 'phase-a/stage-rules@amend-1/e2e',
+      amendsWorkstreamId: e2e.id,
+    });
+
+    const reruns = e2eRerunsByOriginalId([impl, e2e, rerun]);
+
+    expect(reruns.get(e2e.id)?.map((w) => w.id)).toEqual([rerun.id]);
+    expect(qaE2eByImplId([impl, e2e, rerun]).get(impl.id)?.id).toBe(e2e.id);
+  });
+
+  it('leaves out the E2E card of a plan-revision amend, which pairs with its impl amend', () => {
+    const implAmend = ws('ws-rules-amend-1', { category: 'impl', planAnchor: 'phase-a/stage-rules@amend-1', amendsWorkstreamId: impl.id });
+    const e2eAmend = ws('ws-rules-amend-1-e2e', {
+      category: QA_E2E_CATEGORY,
+      planAnchor: 'phase-a/stage-rules@amend-1/e2e',
+      amendsWorkstreamId: e2e.id,
+    });
+
+    expect(e2eRerunsByOriginalId([impl, e2e, implAmend, e2eAmend]).size).toBe(0);
   });
 });

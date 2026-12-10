@@ -1612,6 +1612,29 @@ export const forgeApi = {
   },
 
   /**
+   * POST /api/workstreams/{id}/rerun-e2e — run a finished E2E stage again,
+   * after its implementation. Adds a new qa-e2e workstream (an amend of this
+   * one, on its own branch) that waits for the stage's dependencies; returns
+   * the open re-run with `created: false` when one exists. 409 when the
+   * workstream is not a finished, original E2E stage.
+   */
+  async rerunWorkstreamE2e(id: string, reason?: string): Promise<{
+    id: string;
+    name: string;
+    branch: string;
+    status: string;
+    deps: string[];
+    created: boolean;
+    rerunOf: string;
+  }> {
+    return fetchJson(`/api/workstreams/${encodeURIComponent(id)}/rerun-e2e`, {
+      method: 'POST',
+      headers: { 'X-Forge-User': writerHeader() },
+      body: JSON.stringify({ reason: reason?.trim() || null }),
+    });
+  },
+
+  /**
    * POST /api/workstreams/{id}/retry — soft retry. Demotes the last
    * deliverable's verdict to "iterate" so the orchestrator re-enters
    * the gen/eval loop at iter+1. Preserves worktree, deliverables,
