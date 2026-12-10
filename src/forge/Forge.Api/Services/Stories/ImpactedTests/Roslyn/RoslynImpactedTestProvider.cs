@@ -290,6 +290,17 @@ public sealed class RoslynImpactedTestProvider : IImpactedTestProvider
                 Mode: "roslyn");
         }
 
+        // More than one impacted project: `dotnet test` takes a single target
+        // (`dotnet test a.csproj b.csproj` fails with MSB1008 "Only one project
+        // can be specified"), so scope a generated Traversal proj or run the
+        // original command, exactly as the heuristic provider does.
+        var multiProject = MultiProjectResult(
+            tokens, workspace, originalCommand, SortRelativeProjectPaths(workspace, byProject.Keys), totalTestProjectCount);
+        if (multiProject is not null)
+        {
+            return multiProject;
+        }
+
         // Per-test narrowing when we matched < 80% of any single
         // project's tests; per-project narrowing when we matched
         // most of them. The threshold check is intentionally
@@ -306,6 +317,57 @@ public sealed class RoslynImpactedTestProvider : IImpactedTestProvider
             WholeSuiteFallback: false,
             Skipped: false,
             Reason: $"matched {impactedTestMethods.Count} test method(s) across {byProject.Count} of {totalTestProjectCount} test project(s)",
+            Mode: "roslyn");
+    }
+
+    /// <summary>
+    /// The result for a change whose impacted tests span more than one project,
+    /// or null for zero or one project (the caller narrows those itself). With a
+    /// Traversal <c>.proj</c> in the command the caller generates a scoped
+    /// Traversal proj over <paramref name="impactedRel"/>; without one the
+    /// original command runs, since no single target covers just those projects.
+    /// </summary>
+    internal static ImpactedTestResolverResult? MultiProjectResult(
+        string[] tokens,
+        string workspace,
+        string originalCommand,
+        IReadOnlyList<string> impactedRel,
+        int totalTestProjectCount)
+    {
+        if (impactedRel.Count < 2)
+        {
+            return null;
+        }
+
+        for (var i = 2; i < tokens.Length; i++)
+        {
+            var t = tokens[i];
+            if (t.EndsWith(".proj", StringComparison.OrdinalIgnoreCase)
+                && !t.StartsWith('-')
+                && ImpactedTestResolver.IsTraversalProjFile(workspace, t))
+            {
+                return new ImpactedTestResolverResult(
+                    Command: originalCommand,
+                    Rewritten: false,
+                    ImpactedProjects: impactedRel,
+                    AllTestProjectCount: totalTestProjectCount,
+                    WholeSuiteFallback: false,
+                    Skipped: false,
+                    Reason: $"matched tests in {impactedRel.Count} of {totalTestProjectCount} test projects; caller scopes a generated Traversal proj",
+                    Mode: "roslyn",
+                    RequiresScopedTraversal: true,
+                    TraversalProjPath: t);
+            }
+        }
+
+        return new ImpactedTestResolverResult(
+            Command: originalCommand,
+            Rewritten: false,
+            ImpactedProjects: impactedRel,
+            AllTestProjectCount: totalTestProjectCount,
+            WholeSuiteFallback: true,
+            Skipped: false,
+            Reason: $"matched tests in {impactedRel.Count} of {totalTestProjectCount} test projects, but dotnet test accepts only one project target and no Traversal anchor is present; running the original command",
             Mode: "roslyn");
     }
 
@@ -666,9 +728,9 @@ public sealed class RoslynImpactedTestProvider : IImpactedTestProvider
         }
         else
         {
-            // Multiple projects — list them all. Per-test
-            // narrowing across projects gets unwieldy; just
-            // run each impacted project in full.
+            // Not reached from ResolveAsync: MultiProjectResult handles more than
+            // one project, because `dotnet test` rejects several project targets
+            // (MSB1008). Kept so a direct caller still gets every project listed.
             foreach (var projPath in impactedByProject.Keys.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
             {
                 sb.Append(' ');

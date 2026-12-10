@@ -361,4 +361,63 @@ namespace N { public class C {
             Assert.Contains(m.Identifier.Text, normalized); // method name preserved
         }
     }
+
+    // ── C.T10 — several impacted projects never become `dotnet test a b` ──
+
+    /// <summary>
+    /// `dotnet test a.csproj b.csproj` fails with MSB1008 "Only one project can
+    /// be specified" (checked on SDK 11.0.101). With impacted tests in more than
+    /// one project the provider must hand the caller a Traversal anchor to scope,
+    /// or run the original command, never list the projects.
+    /// </summary>
+    [Fact]
+    public void C_T10_MultiProject_WithTraversalAnchor_AsksCallerToScopeIt()
+    {
+        var root = BuildFixture(new[]
+        {
+            new FixtureFile("build.proj", "<Project Sdk=\"Microsoft.Build.Traversal/4.1.0\">\n</Project>\n"),
+        });
+        var tokens = ImpactedTestResolver.ParseCommandLine("dotnet test build.proj --logger trx");
+        var impacted = new[] { "tests/A.Tests/A.Tests.csproj", "tests/B.Tests/B.Tests.csproj" };
+
+        var result = RoslynImpactedTestProvider.MultiProjectResult(tokens, root, "dotnet test build.proj --logger trx", impacted, 6);
+
+        Assert.NotNull(result);
+        Assert.True(result!.RequiresScopedTraversal);
+        Assert.Equal("build.proj", result.TraversalProjPath);
+        Assert.Equal("dotnet test build.proj --logger trx", result.Command);
+        Assert.Equal(impacted, result.ImpactedProjects);
+        Assert.False(result.WholeSuiteFallback);
+        Assert.Equal("roslyn", result.Mode);
+    }
+
+    [Theory]
+    [InlineData("dotnet test")]
+    [InlineData("dotnet test --logger trx")]
+    [InlineData("dotnet test custom.proj")]
+    public void C_T10b_MultiProject_WithoutTraversalAnchor_RunsTheOriginalCommand(string command)
+    {
+        var root = BuildFixture(new[]
+        {
+            new FixtureFile("custom.proj", "<Project>\n  <Target Name=\"VSTest\" />\n</Project>\n"),
+        });
+        var impacted = new[] { "tests/A.Tests/A.Tests.csproj", "tests/B.Tests/B.Tests.csproj" };
+
+        var result = RoslynImpactedTestProvider.MultiProjectResult(
+            ImpactedTestResolver.ParseCommandLine(command), root, command, impacted, 6);
+
+        Assert.NotNull(result);
+        Assert.Equal(command, result!.Command);
+        Assert.True(result.WholeSuiteFallback);
+        Assert.False(result.RequiresScopedTraversal);
+        Assert.Contains("accepts only one project target", result.Reason);
+    }
+
+    [Fact]
+    public void C_T10c_SingleProject_IsLeftToTheNormalRewrite()
+    {
+        var tokens = ImpactedTestResolver.ParseCommandLine("dotnet test");
+        Assert.Null(RoslynImpactedTestProvider.MultiProjectResult(tokens, Path.GetTempPath(), "dotnet test", new[] { "tests/A.Tests/A.Tests.csproj" }, 6));
+        Assert.Null(RoslynImpactedTestProvider.MultiProjectResult(tokens, Path.GetTempPath(), "dotnet test", Array.Empty<string>(), 6));
+    }
 }
