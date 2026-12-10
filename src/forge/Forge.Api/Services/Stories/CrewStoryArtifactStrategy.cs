@@ -12257,10 +12257,16 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
 
     /// <summary>
     /// Before a gate chain: when this stage declared lanes that still run, it takes
-    /// the machine-wide lane slot and its own gates go ahead. Otherwise, while
-    /// another stage holds the slot, wait for its lanes to end, for at most
-    /// <c>Forge:LaneSlot:MaxGateWaitMinutes</c> (default 45), then run anyway.
-    /// <c>Forge:LaneSlot:Enabled=false</c> turns the wait off.
+    /// the machine-wide lane slot, and its own gates wait for those lanes, until the
+    /// declaration's limit (<c>Forge:LaneSlot:HoldOwnGates=false</c> lets them run
+    /// beside the lanes). Then, while another stage holds the slot, wait for its lanes
+    /// to end, for at most <c>Forge:LaneSlot:MaxGateWaitMinutes</c> (default 45), then
+    /// run anyway. <c>Forge:LaneSlot:Enabled=false</c> turns both waits off.
+    /// <para>harness:DSH-M5 stage 1.4 (2026-12-10): its own build and test gates ran
+    /// 5:44-6:16 AM Pacific beside its Windows lane's test gate on the same commit, and
+    /// both failed in load-sensitive tests. The lanes run every gate on that commit
+    /// anyway, and the agent waits for them before its next real turn, so holding the
+    /// gates until the lanes end costs no time and takes the stage's own load off them.</para>
     /// </summary>
     private async Task WaitForOtherStagesLanesAsync(
         string workItemId, string workspace, int iter, string stagePrefix, string? agentId, string? crewId, CancellationToken ct)
@@ -12268,7 +12274,14 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         if (!(this.config.GetValue<bool?>("Forge:LaneSlot:Enabled") ?? true)) return;
 
         static bool IsDone(BackgroundJob j) => BackgroundWait.IsDone(j, BackgroundWait.ProcessAlive, BackgroundWait.ReadLogTail);
-        if (this.LaneSlot.ClaimFromWorkspace(workItemId, workspace, IsDone, DateTimeOffset.UtcNow)) return;
+        if (this.LaneSlot.ClaimFromWorkspace(workItemId, workspace, IsDone, DateTimeOffset.UtcNow))
+        {
+            if (!(this.config.GetValue<bool?>("Forge:LaneSlot:HoldOwnGates") ?? true)) return;
+            await this.HoldGatesForOwnLanesAsync(workItemId, workspace, iter, stagePrefix, agentId, crewId, IsDone, ct);
+
+            // Still holding means the declaration's limit passed: run the gates now.
+            if (this.LaneSlot.ClaimFromWorkspace(workItemId, workspace, IsDone, DateTimeOffset.UtcNow)) return;
+        }
 
         var maxWait = TimeSpan.FromMinutes(Math.Max(0, this.config.GetValue<double?>("Forge:LaneSlot:MaxGateWaitMinutes") ?? 45));
         var outcome = await this.LaneSlot.WaitForOthersAsync(
@@ -12296,6 +12309,51 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             timedOut = outcome.TimedOut,
             stillHolding = outcome.StillHolding.Select(h => h.WorkItemId),
             waitedSeconds = (long)outcome.Duration.TotalSeconds,
+        }, agentId: agentId, crewId: crewId, ct: ct);
+    }
+
+    /// <summary>
+    /// Holds this stage's gate chain while the lanes it declared still run, with the
+    /// same heartbeat as the background-wait hold, until they end or the declaration's
+    /// limit passes.
+    /// </summary>
+    private async Task HoldGatesForOwnLanesAsync(
+        string workItemId, string workspace, int iter, string stagePrefix, string? agentId, string? crewId,
+        Func<BackgroundJob, bool> isDone, CancellationToken ct)
+    {
+        var wait = BackgroundWait.Read(workspace, out _);
+        if (wait is null) return;
+
+        await this.taskChannel.EmitAsync(workItemId, "task.gate.waiting-for-own-lanes", new
+        {
+            stage = stagePrefix,
+            iter,
+            reason = wait.Reason,
+            running = wait.Jobs.Where(j => !isDone(j)).Select(j => j.Name),
+            deadline = wait.Deadline,
+            note = "This stage's own lanes are running on the machine, so its gates wait for them instead of running beside them.",
+        }, agentId: agentId, crewId: crewId, ct: ct);
+
+        var outcome = await wait.HoldAsync(
+            isDone,
+            () => DateTimeOffset.UtcNow,
+            (d, token) => Task.Delay(d, token),
+            poll: TimeSpan.FromSeconds(30),
+            heartbeat: TimeSpan.FromMinutes(5),
+            onHeartbeat: pending => this.taskChannel.EmitAsync(workItemId, "task.waiting.heartbeat", new
+            {
+                iter,
+                running = pending,
+            }, agentId: agentId, crewId: crewId, ct: ct),
+            ct);
+
+        await this.taskChannel.EmitAsync(workItemId, "task.gate.own-lanes-wait-finished", new
+        {
+            stage = stagePrefix,
+            iter,
+            timedOut = outcome.TimedOut,
+            stillRunning = outcome.Pending,
+            waitedSeconds = (long)outcome.Waited.TotalSeconds,
         }, agentId: agentId, crewId: crewId, ct: ct);
     }
 

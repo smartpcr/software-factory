@@ -27,8 +27,9 @@ using System.Threading.Tasks;
 /// in WSL and in the quiet runs.
 /// </para>
 /// <para>
-/// The holder's own gates do not wait: the evaluator needs them on the commit the
-/// lanes test. A gate already running when a lane starts is not stopped. A gate
+/// The holder's own gates wait for its lanes too (CrewStoryArtifactStrategy holds
+/// them until the declaration ends). A gate already running when a lane starts is
+/// not stopped. A gate
 /// waits at most <c>maxWait</c>, then runs anyway, so a long or forgotten
 /// declaration cannot starve the other stages. A holder is known from its first
 /// gate chain or hold after it declares, so after a Forge restart a holder that is
