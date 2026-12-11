@@ -2169,6 +2169,14 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
 
         if (failReason is not null)
         {
+            // A session error, an acquire failure or a dead transport with nothing
+            // back from the model (no usage, no text, no reasoning, no tool) means the
+            // request was refused before the model ran, often by the runtime itself
+            // (its prompt-budget and model checks). Pricing the prompt anyway recorded
+            // $1,226 for 12 refused calls on harness:IMPLEMENT-E2E-USING-'s plan
+            // revision (2026-12-10), each priced from a prompt that was never sent.
+            var modelAnswered = inputTokens > 0 || outputTokens > 0 || contentBuilder.Length > 0
+                || reasoningTokens > 0 || turnCount > 0;
             yield return this.BuildFailedWithUsage(
                 error: failReason,
                 accumulatedInputTokens: inputTokens,
@@ -2181,7 +2189,8 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
                 cacheReadTokens: cacheReadTokens,
                 cacheWriteTokens: cacheWriteTokens,
                 reasoningTokens: reasoningTokens,
-                conversationTokens: conversationTokensLatest);
+                conversationTokens: conversationTokensLatest,
+                estimateWithoutUsage: modelAnswered);
             yield break;
         }
 
@@ -2316,7 +2325,9 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
     // the path never received a usage event before failing. Either way
     // the consumer (PumpEvents / CrewQueueWorker accumulator /
     // CrewStoryArtifactStrategy generator delegate) now receives a
-    // non-zero estimate instead of silently dropping the spend.
+    // non-zero estimate instead of silently dropping the spend. A caller that
+    // knows the model never ran passes estimateWithoutUsage: false, and an
+    // unreported call then costs $0.
     // The helper is `internal` (rather than private) so the
     // Forge.Api.Tests project can pin its behaviour directly via
     // `Phase58GeneratorCapTests.BuildFailedWithUsage_*`. The CSPROJ
@@ -2333,8 +2344,26 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
         long cacheReadTokens = 0,
         long cacheWriteTokens = 0,
         long reasoningTokens = 0,
-        long conversationTokens = 0)
+        long conversationTokens = 0,
+        bool estimateWithoutUsage = true)
     {
+        // The model never ran: nothing was reported and nothing came back, so there
+        // is no spend to estimate.
+        if (!estimateWithoutUsage
+            && accumulatedInputTokens <= 0
+            && accumulatedOutputTokens <= 0
+            && !(accumulatedCostUsd is decimal paid && paid > 0m))
+        {
+            return new AgentEvent(
+                AgentEventKind.Failed,
+                DateTimeOffset.UtcNow,
+                Error: error,
+                InputTokens: 0,
+                OutputTokens: 0,
+                CostUsd: 0m,
+                SessionId: sessionId);
+        }
+
         var modelInfo = this.models.Find(modelName);
         var inTok = accumulatedInputTokens > 0
             ? accumulatedInputTokens

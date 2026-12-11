@@ -1804,6 +1804,32 @@ public sealed class StorySpawnOrchestrator
 
         if (entry.PrId is null)
         {
+            // A revision whose generator keeps failing before it can work waits
+            // between attempts instead of retrying (and spending an iteration) on
+            // every tick (PlanRevisionBackoff).
+            var docRows = await db.Deliverables.AsNoTracking()
+                .Where(d => d.WorkItemId == docId)
+                .Select(d => new DeliverableRow
+                {
+                    Iter = d.Iter,
+                    Verdict = d.Verdict,
+                    FailureKind = d.FailureKind,
+                    FailureReason = d.FailureReason,
+                    CreatedAt = d.CreatedAt,
+                })
+                .ToListAsync(ct);
+            var (failures, retryAt, lastReason) = PlanRevisionBackoff.Compute(docRows);
+            if (retryAt is { } holdUntil && DateTimeOffset.UtcNow < holdUntil)
+            {
+                var hold = PlanRevisionBackoff.HoldNote(failures, holdUntil, lastReason);
+                if (!string.Equals(fresh.LastError, hold, StringComparison.Ordinal))
+                {
+                    await PersistLastErrorAsync(control, db, spawn.Id, hold, hub, ct);
+                }
+
+                return false;
+            }
+
             if (!this.StartWorkstreamRun(docId, "plan revision", () => this.RunPlanRevisionAsync(spawn.Id, docBranch, hub), out var wait))
             {
                 return false;

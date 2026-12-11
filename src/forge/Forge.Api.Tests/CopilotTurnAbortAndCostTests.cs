@@ -152,6 +152,46 @@ public sealed class CopilotTurnAbortAndCostTests
         Assert.Equal(0.03m, evt.CostUsd);
     }
 
+    [Fact]
+    public void RefusedCall_WhereTheModelNeverRan_CostsNothing()
+    {
+        // The runtime's prompt-budget refusal: a 1.1M-character prompt never sent.
+        var evt = NewDispatcher().BuildFailedWithUsage(
+            error: "Copilot session error: Execution failed: Request exceeds the model's prompt budget after reserving output (282843 tokens; limit 200000).",
+            accumulatedInputTokens: 0,
+            accumulatedOutputTokens: 0,
+            accumulatedCostUsd: null,
+            promptCharCount: 1_131_372,
+            outputCharCount: 0,
+            modelName: "claude-opus-5.5",
+            sessionId: "session-2",
+            estimateWithoutUsage: false);
+
+        Assert.Equal(AgentEventKind.Failed, evt.Kind);
+        Assert.Equal(0, evt.InputTokens);
+        Assert.Equal(0, evt.OutputTokens);
+        Assert.Equal(0m, evt.CostUsd);
+        Assert.Equal("session-2", evt.SessionId);
+    }
+
+    [Fact]
+    public void RefusedCall_StillReportsUsageTheProviderSent()
+    {
+        var evt = NewDispatcher().BuildFailedWithUsage(
+            error: "Copilot session error: Execution failed: 400 bad request",
+            accumulatedInputTokens: 2_000,
+            accumulatedOutputTokens: 100,
+            accumulatedCostUsd: null,
+            promptCharCount: 8_000,
+            outputCharCount: 0,
+            modelName: "claude-opus-5.5",
+            estimateWithoutUsage: false);
+
+        Assert.Equal(2_000, evt.InputTokens);
+        Assert.Equal(100, evt.OutputTokens);
+        Assert.Equal(0.0375m, evt.CostUsd);
+    }
+
     private static AgentRunnerDispatcher NewDispatcher() => new(
         new NoHttp(),
         new Models(Opus, Gpt),
