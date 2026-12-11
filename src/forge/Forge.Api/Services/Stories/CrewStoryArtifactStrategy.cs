@@ -2277,6 +2277,36 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             runTestsElevated: runTestsElevated);
 
     /// <summary>
+    /// True, after a <c>task.gate.skipped-records-only</c> event, when everything
+    /// changed in <paramref name="workspace"/> since <paramref name="lastGreenSha"/>
+    /// (the HEAD the last green per-iter chain ran on) is a record:
+    /// <c>Forge:Gates:RecordsOnlyPaths</c> globs, by default lane evidence and
+    /// <c>.forge/</c> (<see cref="RecordsOnlyGateSkip"/>).
+    /// <c>Forge:Gates:SkipRecordsOnly=false</c> always runs the gates.
+    /// </summary>
+    private async Task<bool> RecordsOnlySinceLastGreenAsync(
+        string workItemId, string workspace, int iter, string? lastGreenSha, string? agentId, string? crewId, CancellationToken ct)
+    {
+        if (lastGreenSha is null || !(this.config.GetValue<bool?>("Forge:Gates:SkipRecordsOnly") ?? true)) return false;
+
+        var configured = this.config.GetSection("Forge:Gates:RecordsOnlyPaths").Get<string[]>();
+        var globs = RecordsOnlyGateSkip.Compile(configured is { Length: > 0 } ? configured : RecordsOnlyGateSkip.DefaultGlobs);
+        var records = await RecordsOnlyGateSkip.RecordsOnlySinceAsync(workspace, lastGreenSha, globs, ct);
+        if (records is null) return false;
+
+        await this.taskChannel.EmitAsync(workItemId, "task.gate.skipped-records-only", new
+        {
+            stage = "per-iter",
+            iter,
+            sinceSha = lastGreenSha,
+            changedFiles = records.Count,
+            sample = records.Take(8),
+            note = "Only records changed since the last green gate chain, so its result stands and the gates did not run again.",
+        }, agentId: agentId, crewId: crewId, ct: ct);
+        return true;
+    }
+
+    /// <summary>
     /// True when both test attempts failed only on named tests and no test
     /// failed in both, so neither failure reproduced. False whenever either
     /// attempt's failure is not fully explained by named tests
@@ -8741,6 +8771,10 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // so a stale failure doesn't haunt the prompt forever once the
         // agent fixes it.
         GateFailure? lastGateFailure = null;
+        // The HEAD the last green per-iter gate chain ran on, in this run. An
+        // iteration whose changes since it are only records skips its gates
+        // (RecordsOnlyGateSkip); null until a chain passes, and after a failure.
+        string? lastGreenGateSha = null;
         const int NoProgressThreshold = 3;
         const int BuildFailThreshold = 3;
         // Phase 56 -- post-pass recovery cap. Each time the evaluator
@@ -10038,7 +10072,12 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     // skip semantics). Each stage emits its own
                     // task.{build,test}-gate.{passed,failed,skipped}
                     // event so the Build tab shows the full timeline.
-                    GateFailure? perIterFailure = await this.RunPerIterGateChainAsync(
+                    // An iteration that changed only records (lane evidence) since
+                    // the last green chain keeps that chain's result instead of
+                    // re-testing the same code.
+                    var recordsOnly = await this.RecordsOnlySinceLastGreenAsync(
+                        workItemId, workspace, iter, lastGreenGateSha, genAgentId, crew.Id, iterCt);
+                    GateFailure? perIterFailure = recordsOnly ? null : await this.RunPerIterGateChainAsync(
                         workItemId,
                         workspace,
                         iter,
@@ -10058,8 +10097,15 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
 
                     // Phase 92 — durable mirror of this iter's gate result onto the
                     // workstream row so the phase-board BUILD/TEST badges survive
-                    // transcript-event eviction.
-                    await this.PersistGateOutcomeAsync(workItemId, buildCommand, testCommand, perIterFailure, iterCt);
+                    // transcript-event eviction. A skipped chain leaves the last one's.
+                    if (!recordsOnly)
+                    {
+                        await this.PersistGateOutcomeAsync(workItemId, buildCommand, testCommand, perIterFailure, iterCt);
+                    }
+
+                    lastGreenGateSha = perIterFailure is null
+                        ? await RecordsOnlyGateSkip.HeadShaAsync(workspace, iterCt)
+                        : null;
 
                     if (perIterFailure is not null)
                     {
