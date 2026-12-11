@@ -1316,6 +1316,10 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // gates wait behind it (MachineLaneSlot).
         await this.WaitForOtherStagesLanesAsync(workItemId, workspace, iter, stagePrefix, agentId, crewId, ct);
 
+        // Published while it runs (MachineLaneSlot.StatusPath), so a lane runner
+        // another stage is about to start waits for this chain to end first.
+        using var runningGates = this.LaneSlot.EnterGates(workItemId, stagePrefix, DateTimeOffset.UtcNow);
+
         // init → restore prologue, prepended to each gate stage's command
         // so they share one cmd.exe session (empty = direct exec).
         var sessionSetup = BuildSessionSetup(initCommand, restoreCommand);
@@ -6789,13 +6793,14 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// ends (see <see cref="BackgroundWait"/>). Shared by the impl and qa-e2e
     /// generator briefs.
     /// </summary>
-    internal const string BackgroundWaitSection = """
+    internal static readonly string BackgroundWaitSection = $$"""
         ## Waiting on long background work
         When you start work that runs longer than your turn (a harness-gate
         lane, a long build or test run) and have nothing else to change
         until it ends, do NOT end turns just to check on it: a turn that
-        changes no file counts toward the no-progress stop. Instead, before
-        `DONE`, write `.forge/waiting.json` naming each job:
+        changes no file counts toward the no-progress stop. Instead, write
+        `.forge/waiting.json` naming each job as soon as you start it, not
+        at the end of your turn:
         ```json
         {
           "reason": "harness-gate lanes at <sha>",
@@ -6817,6 +6822,17 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         results and act on them; delete `.forge/waiting.json` once nothing
         is running. A declaration whose jobs are all done, or one that does
         not parse, is ignored.
+
+        A whole-repository lane shares this machine with other stages'
+        build and test gates. From the moment the declaration names a
+        running job, a gate chain about to start waits for your jobs to end
+        (for up to 45 minutes), but gate chains that already started keep
+        running. So start each lane
+        from a runner script whose pid you declare, and have the runner
+        first wait until `{{MachineLaneSlot.StatusPath}}` lists no
+        `gates` (Forge rewrites it as gate chains start and end; a missing
+        file means none run), checking every 30 seconds for at most 45
+        minutes, and log how long it waited before it starts the lane.
         """;
 
     /// <summary>
@@ -9341,6 +9357,10 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             int turnIndex = 0;
             editedPathsThisIter.Clear();
             var turnTiming = new TurnTimeSummary();
+
+            // Lanes this turn declares in .forge/waiting.json hold the machine
+            // from the moment they are declared, not from the turn's end.
+            this.LaneSlot.Track(workItemId, workspace);
             await foreach (var evt in invocation.Events.WithCancellation(iterCt))
             {
                 turnTiming.Add(evt);

@@ -9,7 +9,9 @@ namespace Forge.Api.Services.Stories;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -31,17 +33,75 @@ using System.Threading.Tasks;
 /// them until the declaration ends). A gate already running when a lane starts is
 /// not stopped. A gate
 /// waits at most <c>maxWait</c>, then runs anyway, so a long or forgotten
-/// declaration cannot starve the other stages. A holder is known from its first
-/// gate chain or hold after it declares, so after a Forge restart a holder that is
-/// still in its agent turn is not seen until that turn ends.
+/// declaration cannot starve the other stages.
+/// </para>
+/// <para>
+/// A holder is known from the moment its agent writes the declaration, not only
+/// once Forge's hold starts: the slot remembers every stage's workspace from its
+/// turns and gate chains (<see cref="Track"/>) and reads their declarations when a
+/// gate asks. In the other direction, the gate chains running now are published to
+/// <see cref="StatusPath"/>, so an agent's lane runner can wait for them to end
+/// before it starts. Observed 2026-12-10: a 30-minute <c>dotnet test</c> gate of
+/// another product started at 12:46 PM, the stage 1.4 Windows lane at 12:51 and
+/// Forge's hold at 12:53, so the two ran side by side and the lane's test gate
+/// took twice as long.
 /// </para>
 /// </summary>
 public sealed class MachineLaneSlot
 {
     private readonly ConcurrentDictionary<string, BackgroundWait> holders = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> workspaces = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, RunningGates> gates = new(StringComparer.Ordinal);
+    private readonly Func<string, BackgroundWait?> readDeclaration;
+    private readonly string? statusPath;
+    private readonly object statusLock = new();
+
+    /// <summary>Initializes a new instance of the <see cref="MachineLaneSlot"/> class.</summary>
+    /// <param name="statusPath">Where the running gate chains are published; null publishes nothing.</param>
+    /// <param name="readDeclaration">Reads a workspace's declaration; by default <see cref="BackgroundWait.Read"/>.</param>
+    public MachineLaneSlot(string? statusPath = null, Func<string, BackgroundWait?>? readDeclaration = null)
+    {
+        this.statusPath = statusPath;
+        this.readDeclaration = readDeclaration ?? (ws => BackgroundWait.Read(ws, out _));
+        this.Publish(DateTimeOffset.UtcNow);
+    }
+
+    /// <summary>
+    /// Gets where this host publishes the gate chains it is running:
+    /// <c>%LOCALAPPDATA%\Forge\running-gates.json</c>. An agent's lane runner waits
+    /// until its <c>gates</c> list is empty before it starts.
+    /// </summary>
+    public static string StatusPath { get; } = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Forge", "running-gates.json");
 
     /// <summary>Gets the slot every stage on this Forge host shares.</summary>
-    public static MachineLaneSlot Shared { get; } = new();
+    public static MachineLaneSlot Shared { get; } = new(StatusPath);
+
+    /// <summary>
+    /// Remembers that <paramref name="workItemId"/> works in <paramref name="workspace"/>,
+    /// so a declaration written there during its agent turn holds the slot at once.
+    /// </summary>
+    public void Track(string workItemId, string workspace)
+    {
+        if (!string.IsNullOrEmpty(workItemId) && !string.IsNullOrEmpty(workspace)) this.workspaces[workItemId] = workspace;
+    }
+
+    /// <summary>
+    /// Records that <paramref name="workItemId"/>'s gate chain (<paramref name="stage"/>)
+    /// runs from <paramref name="now"/> until the returned handle is disposed, and
+    /// publishes the running chains to the status file.
+    /// </summary>
+    public IDisposable EnterGates(string workItemId, string stage, DateTimeOffset now)
+    {
+        var entry = new RunningGates(workItemId, stage, now);
+        this.gates[workItemId] = entry;
+        this.Publish(now);
+        return new GateHandle(this, entry);
+    }
+
+    /// <summary>The gate chains running now, oldest first.</summary>
+    public IReadOnlyList<RunningGates> RunningGateChains() =>
+        this.gates.Values.OrderBy(g => g.StartedAt).ThenBy(g => g.WorkItemId, StringComparer.Ordinal).ToList();
 
     /// <summary>
     /// Records <paramref name="workItemId"/>'s declaration in <paramref name="workspace"/>:
@@ -50,7 +110,8 @@ public sealed class MachineLaneSlot
     /// </summary>
     public bool ClaimFromWorkspace(string workItemId, string workspace, Func<BackgroundJob, bool> isDone, DateTimeOffset now)
     {
-        var wait = BackgroundWait.Read(workspace, out _);
+        this.Track(workItemId, workspace);
+        var wait = this.readDeclaration(workspace);
         if (wait is not null && IsRunning(wait, isDone, now))
         {
             this.holders[workItemId] = wait;
@@ -74,6 +135,15 @@ public sealed class MachineLaneSlot
     /// </summary>
     public IReadOnlyList<LaneHolder> OtherHolders(string workItemId, Func<BackgroundJob, bool> isDone, DateTimeOffset now)
     {
+        // A stage whose agent declared running jobs holds the slot from that moment,
+        // before Forge's hold on it starts.
+        foreach (var (id, workspace) in this.workspaces)
+        {
+            if (string.Equals(id, workItemId, StringComparison.Ordinal) || this.holders.ContainsKey(id)) continue;
+            var declared = this.readDeclaration(workspace);
+            if (declared is not null && IsRunning(declared, isDone, now)) this.holders.TryAdd(id, declared);
+        }
+
         var result = new List<LaneHolder>();
         foreach (var (id, wait) in this.holders)
         {
@@ -130,7 +200,59 @@ public sealed class MachineLaneSlot
 
     private static bool IsRunning(BackgroundWait wait, Func<BackgroundJob, bool> isDone, DateTimeOffset now) =>
         now < wait.Deadline && wait.Jobs.Any(j => !isDone(j));
+
+    private void Leave(RunningGates entry)
+    {
+        // Only the chain this handle entered: a newer chain of the same stage stays.
+        if (this.gates.TryRemove(new KeyValuePair<string, RunningGates>(entry.WorkItemId, entry))) this.Publish(DateTimeOffset.UtcNow);
+    }
+
+    /// <summary>Writes the running gate chains to the status file; best-effort.</summary>
+    private void Publish(DateTimeOffset now)
+    {
+        if (this.statusPath is null) return;
+        lock (this.statusLock)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(this.statusPath)!);
+                var json = JsonSerializer.Serialize(new
+                {
+                    updatedAt = now,
+                    hostPid = Environment.ProcessId,
+                    gates = this.RunningGateChains().Select(g => new { workItemId = g.WorkItemId, stage = g.Stage, startedAt = g.StartedAt }),
+                });
+                var temp = this.statusPath + ".tmp";
+                File.WriteAllText(temp, json);
+                File.Move(temp, this.statusPath, overwrite: true);
+            }
+            catch (IOException)
+            {
+                // A reader holding the file open; the next change writes it again.
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Same: best-effort.
+            }
+        }
+    }
+
+    private sealed class GateHandle(MachineLaneSlot slot, RunningGates entry) : IDisposable
+    {
+        private int disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref this.disposed, 1) == 0) slot.Leave(entry);
+        }
+    }
 }
+
+/// <summary>A gate chain running on this host.</summary>
+/// <param name="WorkItemId">The workstream whose gates run.</param>
+/// <param name="Stage">Which gate chain: the iteration's, post-pass, and so on.</param>
+/// <param name="StartedAt">When it passed the lane slot and started.</param>
+public sealed record RunningGates(string WorkItemId, string Stage, DateTimeOffset StartedAt);
 
 /// <summary>A stage that holds the lane slot.</summary>
 /// <param name="WorkItemId">The holding workstream.</param>

@@ -71,7 +71,7 @@ public sealed class MachineLaneSlotTests
 
             // The declared job (if any) has ended.
             Assert.False(slot.ClaimFromWorkspace("ws-1.4", ws, _ => true, DateTimeOffset.UtcNow));
-            Assert.Empty(slot.OtherHolders("ws-other", _ => false, DateTimeOffset.UtcNow));
+            Assert.Empty(slot.OtherHolders("ws-other", j => j.Name != "old", DateTimeOffset.UtcNow));
         }
         finally
         {
@@ -174,6 +174,67 @@ public sealed class MachineLaneSlotTests
             TimeSpan.FromMinutes(45),
             _ => Task.CompletedTask,
             cts.Token));
+    }
+
+    [Fact]
+    public void A_Declaration_Written_During_A_Turn_Holds_The_Slot_Before_Forge_Holds_The_Stage()
+    {
+        // 2026-12-10: the stage 1.4 runner started at 12:51 PM, mid-turn; Forge's
+        // hold (and so the claim) came only at 12:53 when the turn ended.
+        var declarations = new Dictionary<string, BackgroundWait?> { ["C:\\ws-1.4"] = null };
+        var slot = new MachineLaneSlot(readDeclaration: ws => declarations[ws]);
+        slot.Track("ws-1.4", "C:\\ws-1.4");
+
+        Assert.Empty(slot.OtherHolders("ws-other", _ => false, T0));
+
+        declarations["C:\\ws-1.4"] = Wait("windows lane");
+        var holder = Assert.Single(slot.OtherHolders("ws-other", _ => false, T0));
+        Assert.Equal("ws-1.4", holder.WorkItemId);
+        Assert.Equal(new[] { "windows lane" }, holder.Running);
+
+        // The stage does not wait for its own declaration, and an ended job holds nothing.
+        Assert.Empty(slot.OtherHolders("ws-1.4", _ => false, T0));
+        Assert.Empty(slot.OtherHolders("ws-other", _ => true, T0));
+    }
+
+    [Fact]
+    public void Running_Gate_Chains_Are_Published_Until_They_End()
+    {
+        var dir = Directory.CreateTempSubdirectory("laneslot-status-").FullName;
+        var path = Path.Combine(dir, "Forge", "running-gates.json");
+        try
+        {
+            var slot = new MachineLaneSlot(path);
+            Assert.Empty(GatesIn(path));
+
+            var opa = slot.EnterGates("ws-opa-h4", "post-pass", T0);
+            var other = slot.EnterGates("ws-1.3", "iter-4", T0.AddMinutes(1));
+            Assert.Equal(new[] { "ws-opa-h4", "ws-1.3" }, slot.RunningGateChains().Select(g => g.WorkItemId));
+            Assert.Equal(new[] { "ws-opa-h4:post-pass", "ws-1.3:iter-4" }, GatesIn(path));
+
+            opa.Dispose();
+            opa.Dispose(); // twice is harmless
+            Assert.Equal(new[] { "ws-1.3:iter-4" }, GatesIn(path));
+
+            // A newer chain of the same stage outlives the older chain's handle.
+            var again = slot.EnterGates("ws-1.3", "iter-5", T0.AddMinutes(2));
+            other.Dispose();
+            Assert.Equal(new[] { "ws-1.3:iter-5" }, GatesIn(path));
+            again.Dispose();
+            Assert.Empty(GatesIn(path));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private static List<string> GatesIn(string path)
+    {
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+        return doc.RootElement.GetProperty("gates").EnumerateArray()
+            .Select(g => g.GetProperty("workItemId").GetString() + ":" + g.GetProperty("stage").GetString())
+            .ToList();
     }
 
     private static BackgroundWait Wait(string job) =>
