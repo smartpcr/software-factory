@@ -4327,6 +4327,7 @@ public sealed class CrewQueueWorker : IHostedService, IDisposable
             psi.ArgumentList.Add("/c");
         }
         for (var i = argStart; i < parts.Length; i++) psi.ArgumentList.Add(parts[i]);
+        PrepareGateEnvironment(psi);
 
         using var proc = System.Diagnostics.Process.Start(psi)!;
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(timeout));
@@ -4357,6 +4358,30 @@ public sealed class CrewQueueWorker : IHostedService, IDisposable
 
             return (-1, TruncateOutput(partialOut), TruncateOutput(partialErr + "\n[TIMED OUT]"), timedOut);
         }
+    }
+
+    /// <summary>
+    /// Gives a build or test gate command the environment of a fresh shell, as
+    /// <see cref="Stories.StoryBuildRunner"/> does for the story gates.
+    /// <para>
+    /// Forge.Api's own environment carries the MSBuild SDK-resolver variables
+    /// that <c>MSBuildLocator.RegisterDefaults()</c> injects (see
+    /// <see cref="Agents.ChildProcessEnv"/>). A <c>dotnet build</c> that inherits
+    /// them prints "MSBuild server unavailable ... Falling back to an in-process
+    /// build" and fails in seconds with "Build FAILED. 0 Error(s)". On
+    /// 2026-12-11 that failed the build-fix delivery gate of harness stage
+    /// 6.2-e2e (opa-net, 7 seconds, exit 1); the same build with those
+    /// variables set reproduced it, and without them it passed.
+    /// </para>
+    /// The MSBuild server and node reuse are turned off as on the story gates,
+    /// so a gate leaves no long-lived MSBuild processes behind.
+    /// </summary>
+    internal static void PrepareGateEnvironment(System.Diagnostics.ProcessStartInfo psi)
+    {
+        Agents.ChildProcessEnv.Apply(psi);
+        Agents.ChildProcessEnv.OverlayLiveRegistryPath(psi);
+        psi.Environment["MSBUILDDISABLENODEREUSE"] = "1";
+        psi.Environment["DOTNET_CLI_USE_MSBUILD_SERVER"] = "0";
     }
 
     /// <summary>Truncate command output to <see cref="MaxOutputChars"/>, keeping the tail.</summary>
