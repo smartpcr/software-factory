@@ -50,7 +50,12 @@ public sealed class BackgroundWait
     /// <summary>The most of a job's log read when matching its done pattern.</summary>
     private const int MaxLogTailBytes = 1 << 20;
 
+    /// <summary>The longest progress line reported; a longer one is cut.</summary>
+    private const int MaxProgressLineLength = 200;
+
     private static readonly TimeSpan PatternTimeout = TimeSpan.FromSeconds(1);
+
+    private static readonly Regex AnsiEscape = new(@"\x1B\[[0-9;?]*[ -/]*[@-~]", RegexOptions.CultureInvariant);
 
     private BackgroundWait(string reason, IReadOnlyList<BackgroundJob> jobs, DateTimeOffset deadline)
     {
@@ -183,10 +188,50 @@ public sealed class BackgroundWait
     }
 
     /// <summary>
+    /// What a running job's log says it is doing: the latest line matching its
+    /// <c>stepWhen</c> pattern, and its last non-empty line. Null when the job
+    /// names no log or the log cannot be read yet.
+    /// <para>
+    /// Observed 2026-12-10 on harness:DSH-M5 stage 1.4: an hour-long Windows lane
+    /// showed in the trajectory as twelve identical "still running" heartbeats,
+    /// while its log said which gate it was in and which package had just passed.
+    /// </para>
+    /// </summary>
+    public static JobProgress? ProgressOf(BackgroundJob job, Func<string, string?> readLogTail)
+    {
+        if (job.Log is null) return null;
+        var text = readLogTail(job.Log);
+        if (text is null) return null;
+
+        string? last = null;
+        string? step = null;
+        foreach (var raw in text.Split('\n'))
+        {
+            var line = Clean(raw);
+            if (line.Length == 0) continue;
+            last = line;
+            if (job.StepWhen is null) continue;
+            try
+            {
+                if (job.StepWhen.IsMatch(line)) step = line;
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                // A pathological pattern reports no step; the last line still shows.
+            }
+        }
+
+        return last is null ? null : new JobProgress(step, last);
+    }
+
+    /// <summary>
     /// Holds until every job is done, the deadline passes, or
-    /// <paramref name="ct"/> is cancelled. <paramref name="onHeartbeat"/> runs
-    /// every <paramref name="heartbeat"/> with the jobs still running, so the
-    /// workstream shows activity while nothing else happens.
+    /// <paramref name="ct"/> is cancelled. <paramref name="onPoll"/> runs at every
+    /// poll with the jobs still running and returns true when it reported
+    /// something (their progress, typically), which counts as a heartbeat.
+    /// <paramref name="onHeartbeat"/> runs when nothing was reported for
+    /// <paramref name="heartbeat"/>, so the workstream shows activity while
+    /// nothing else happens.
     /// </summary>
     public async Task<BackgroundWaitOutcome> HoldAsync(
         Func<BackgroundJob, bool> isDone,
@@ -195,18 +240,24 @@ public sealed class BackgroundWait
         TimeSpan poll,
         TimeSpan heartbeat,
         Func<IReadOnlyList<string>, Task> onHeartbeat,
-        CancellationToken ct)
+        CancellationToken ct,
+        Func<IReadOnlyList<BackgroundJob>, Task<bool>>? onPoll = null)
     {
         var start = now();
         var lastBeat = start;
         while (true)
         {
             ct.ThrowIfCancellationRequested();
-            var pending = this.Jobs.Where(j => !isDone(j)).Select(j => j.Name).ToList();
+            var pendingJobs = this.Jobs.Where(j => !isDone(j)).ToList();
+            var pending = pendingJobs.Select(j => j.Name).ToList();
             var at = now();
             if (pending.Count == 0) return new BackgroundWaitOutcome(false, pending, at - start);
             if (at >= this.Deadline) return new BackgroundWaitOutcome(true, pending, at - start);
-            if (at - lastBeat >= heartbeat)
+            if (onPoll is not null && await onPoll(pendingJobs))
+            {
+                lastBeat = at;
+            }
+            else if (at - lastBeat >= heartbeat)
             {
                 await onHeartbeat(pending);
                 lastBeat = at;
@@ -281,11 +332,22 @@ public sealed class BackgroundWait
 
         string? log = null;
         Regex? doneWhen = null;
+        Regex? stepWhen = null;
         var hasLog = j.TryGetProperty("log", out var l) && l.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(l.GetString());
         var hasPattern = j.TryGetProperty("doneWhen", out var d) && d.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(d.GetString());
-        if (hasLog != hasPattern)
+        var hasStep = j.TryGetProperty("stepWhen", out var s) && s.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(s.GetString());
+
+        // A log alone is allowed beside a pid: the pid ends the job and the log
+        // only reports its progress.
+        if ((hasPattern && !hasLog) || (hasLog && !hasPattern && pid is null))
         {
-            error = $"{name}: log and doneWhen are given together or not at all";
+            error = $"{name}: log and doneWhen are given together, or a log alone beside a pid";
+            return null;
+        }
+
+        if (hasStep && !hasLog)
+        {
+            error = $"{name}: stepWhen needs a log";
             return null;
         }
 
@@ -293,14 +355,16 @@ public sealed class BackgroundWait
         {
             var raw = l.GetString()!;
             log = Path.IsPathFullyQualified(raw) ? raw : Path.GetFullPath(Path.Combine(workspace, raw));
-            try
+            if (hasPattern)
             {
-                doneWhen = new Regex(d.GetString()!, RegexOptions.Multiline | RegexOptions.CultureInvariant, PatternTimeout);
+                doneWhen = Pattern(name, "doneWhen", d.GetString()!, RegexOptions.Multiline, out error);
+                if (doneWhen is null) return null;
             }
-            catch (ArgumentException ex)
+
+            if (hasStep)
             {
-                error = $"{name}: doneWhen is not a valid pattern: {ex.Message}";
-                return null;
+                stepWhen = Pattern(name, "stepWhen", s.GetString()!, RegexOptions.None, out error);
+                if (stepWhen is null) return null;
             }
         }
 
@@ -310,16 +374,43 @@ public sealed class BackgroundWait
             return null;
         }
 
-        return new BackgroundJob(name, pid, log, doneWhen);
+        return new BackgroundJob(name, pid, log, doneWhen, stepWhen);
+    }
+
+    private static Regex? Pattern(string name, string field, string pattern, RegexOptions options, out string? error)
+    {
+        error = null;
+        try
+        {
+            return new Regex(pattern, options | RegexOptions.CultureInvariant, PatternTimeout);
+        }
+        catch (ArgumentException ex)
+        {
+            error = $"{name}: {field} is not a valid pattern: {ex.Message}";
+            return null;
+        }
+    }
+
+    /// <summary>A log line without terminal colour codes or surrounding space, cut to a readable length.</summary>
+    private static string Clean(string line)
+    {
+        var plain = AnsiEscape.Replace(line, "").Trim();
+        return plain.Length <= MaxProgressLineLength ? plain : plain[..(MaxProgressLineLength - 1)] + "…";
     }
 }
 
 /// <summary>One declared background job.</summary>
 /// <param name="Name">What the agent calls it.</param>
 /// <param name="Pid">A Windows process id that runs until the job ends.</param>
-/// <param name="Log">A log the job writes; with <paramref name="DoneWhen"/>.</param>
+/// <param name="Log">A log the job writes: with <paramref name="DoneWhen"/>, or alone beside a pid to report progress.</param>
 /// <param name="DoneWhen">A line pattern in <paramref name="Log"/> that marks the job done.</param>
-public sealed record BackgroundJob(string Name, int? Pid, string? Log, Regex? DoneWhen);
+/// <param name="StepWhen">A line pattern in <paramref name="Log"/> whose latest match names the job's current step.</param>
+public sealed record BackgroundJob(string Name, int? Pid, string? Log, Regex? DoneWhen, Regex? StepWhen = null);
+
+/// <summary>What a running job's log says it is doing.</summary>
+/// <param name="Step">The latest line matching the job's step pattern, if it has one and a line matched.</param>
+/// <param name="LastLine">The log's last non-empty line.</param>
+public sealed record JobProgress(string? Step, string LastLine);
 
 /// <summary>How a hold ended.</summary>
 /// <param name="TimedOut">True when the deadline passed with jobs still running.</param>

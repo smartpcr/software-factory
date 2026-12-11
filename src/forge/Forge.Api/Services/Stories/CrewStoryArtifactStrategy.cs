@@ -6801,14 +6801,17 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
           "reason": "harness-gate lanes at <sha>",
           "maxMinutes": 90,
           "jobs": [
-            { "name": "windows lane", "pid": 32036 },
-            { "name": "wsl lane", "log": "\\\\wsl.localhost\\Ubuntu\\home\\me\\lane.log", "doneWhen": "^exit: \\d+" }
+            { "name": "windows lane", "pid": 32036, "log": "E:\\lanes\\win.log", "stepWhen": "^harness-gate: gate \\d+/\\d+" },
+            { "name": "wsl lane", "log": "\\\\wsl.localhost\\Ubuntu\\home\\me\\lane.log", "doneWhen": "^exit: \\d+", "stepWhen": "^harness-gate: gate \\d+/\\d+" }
           ]
         }
         ```
         A job is done when its Windows `pid` has exited, or when its `log`
         (absolute, or relative to the worktree) has a line matching the
-        `doneWhen` regex. Forge then holds the next iteration until every
+        `doneWhen` regex. Always name the job's `log`, beside its `pid` too:
+        while you wait, Forge reports its last line, and the latest line
+        matching the optional `stepWhen` regex as its current step, so the
+        operator sees what it is doing. Forge then holds the next iteration until every
         job is done (at most `maxMinutes`, default 90, capped at 180) and
         the turn does not count as no progress. Next iteration, read the
         results and act on them; delete `.forge/waiting.json` once nothing
@@ -12313,6 +12316,74 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     }
 
     /// <summary>
+    /// Holds on <paramref name="wait"/> and says what its jobs are doing: a
+    /// <c>task.waiting.progress</c> event when a running job's log moved on (at
+    /// most one a minute), else a <c>task.waiting.heartbeat</c> every 5 minutes.
+    /// Both carry each running job's step and last log line, so the trajectory
+    /// shows the lane's gates and packages passing instead of a bare "running".
+    /// </summary>
+    private Task<BackgroundWaitOutcome> HoldReportingProgressAsync(
+        string workItemId, int iter, BackgroundWait wait, Func<BackgroundJob, bool> isDone,
+        string? agentId, string? crewId, CancellationToken ct)
+    {
+        var start = DateTimeOffset.UtcNow;
+        var reported = new Dictionary<string, JobProgress?>(StringComparer.Ordinal);
+        var lastProgressAt = DateTimeOffset.MinValue;
+
+        object Describe(IEnumerable<BackgroundJob> jobs, IReadOnlyDictionary<string, JobProgress?> progress) => jobs.Select(j =>
+        {
+            progress.TryGetValue(j.Name, out var p);
+            return new { name = j.Name, pid = j.Pid, log = j.Log, step = p?.Step, lastLine = p?.LastLine };
+        }).ToList();
+
+        Dictionary<string, JobProgress?> Read(IEnumerable<BackgroundJob> jobs)
+        {
+            var now = new Dictionary<string, JobProgress?>(StringComparer.Ordinal);
+            foreach (var j in jobs) now[j.Name] = BackgroundWait.ProgressOf(j, BackgroundWait.ReadLogTail);
+            return now;
+        }
+
+        return wait.HoldAsync(
+            isDone,
+            () => DateTimeOffset.UtcNow,
+            (d, token) => Task.Delay(d, token),
+            poll: TimeSpan.FromSeconds(30),
+            heartbeat: TimeSpan.FromMinutes(5),
+            onHeartbeat: pending =>
+            {
+                var jobs = wait.Jobs.Where(j => pending.Contains(j.Name)).ToList();
+                return this.taskChannel.EmitAsync(workItemId, "task.waiting.heartbeat", new
+                {
+                    iter,
+                    running = pending,
+                    waitedSeconds = (long)(DateTimeOffset.UtcNow - start).TotalSeconds,
+                    jobs = Describe(jobs, Read(jobs)),
+                }, agentId: agentId, crewId: crewId, ct: ct);
+            },
+            ct,
+            onPoll: async pending =>
+            {
+                var at = DateTimeOffset.UtcNow;
+                if (at - lastProgressAt < TimeSpan.FromMinutes(1)) return false;
+                if (!pending.Any(j => j.Log is not null)) return false;
+                var now = Read(pending);
+                var moved = now.Any(kv => kv.Value is not null && (!reported.TryGetValue(kv.Key, out var was) || was != kv.Value));
+                if (!moved) return false;
+
+                await this.taskChannel.EmitAsync(workItemId, "task.waiting.progress", new
+                {
+                    iter,
+                    running = pending.Select(j => j.Name),
+                    waitedSeconds = (long)(at - start).TotalSeconds,
+                    jobs = Describe(pending, now),
+                }, agentId: agentId, crewId: crewId, ct: ct);
+                foreach (var kv in now) reported[kv.Key] = kv.Value;
+                lastProgressAt = at;
+                return true;
+            });
+    }
+
+    /// <summary>
     /// Holds this stage's gate chain while the lanes it declared still run, with the
     /// same heartbeat as the background-wait hold, until they end or the declaration's
     /// limit passes.
@@ -12334,18 +12405,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             note = "This stage's own lanes are running on the machine, so its gates wait for them instead of running beside them.",
         }, agentId: agentId, crewId: crewId, ct: ct);
 
-        var outcome = await wait.HoldAsync(
-            isDone,
-            () => DateTimeOffset.UtcNow,
-            (d, token) => Task.Delay(d, token),
-            poll: TimeSpan.FromSeconds(30),
-            heartbeat: TimeSpan.FromMinutes(5),
-            onHeartbeat: pending => this.taskChannel.EmitAsync(workItemId, "task.waiting.heartbeat", new
-            {
-                iter,
-                running = pending,
-            }, agentId: agentId, crewId: crewId, ct: ct),
-            ct);
+        var outcome = await this.HoldReportingProgressAsync(workItemId, iter, wait, isDone, agentId, crewId, ct);
 
         await this.taskChannel.EmitAsync(workItemId, "task.gate.own-lanes-wait-finished", new
         {
@@ -12404,18 +12464,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             note = "The agent changed nothing and is waiting on background work it declared, so Forge holds the next iteration until that work ends.",
         }, agentId: agentId, crewId: crewId, ct: ct);
 
-        var outcome = await wait.HoldAsync(
-            IsDone,
-            () => DateTimeOffset.UtcNow,
-            (d, token) => Task.Delay(d, token),
-            poll: TimeSpan.FromSeconds(30),
-            heartbeat: TimeSpan.FromMinutes(5),
-            onHeartbeat: pending => this.taskChannel.EmitAsync(workItemId, "task.waiting.heartbeat", new
-            {
-                iter,
-                running = pending,
-            }, agentId: agentId, crewId: crewId, ct: ct),
-            ct);
+        var outcome = await this.HoldReportingProgressAsync(workItemId, iter, wait, IsDone, agentId, crewId, ct);
 
         await this.taskChannel.EmitAsync(workItemId, "task.waiting.finished", new
         {

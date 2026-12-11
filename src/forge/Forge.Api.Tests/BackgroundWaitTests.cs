@@ -69,6 +69,8 @@ public sealed class BackgroundWaitTests
     [InlineData("""{"jobs":[{"name":"a","doneWhen":"^exit"}]}""", "together")]
     [InlineData("""{"jobs":[{"name":"a","log":"x.log","doneWhen":"(unclosed"}]}""", "not a valid pattern")]
     [InlineData("""{"jobs":["lane"]}""", "must be an object")]
+    [InlineData("""{"jobs":[{"name":"a","pid":1,"stepWhen":"^gate"}]}""", "stepWhen needs a log")]
+    [InlineData("""{"jobs":[{"name":"a","pid":1,"log":"x.log","stepWhen":"(unclosed"}]}""", "stepWhen is not a valid pattern")]
     public void Parse_RefusesWhatCannotBeWaitedOn(string json, string expected)
     {
         var wait = BackgroundWait.Parse(json, Workspace, T0, out var error);
@@ -89,6 +91,75 @@ public sealed class BackgroundWaitTests
         Assert.False(BackgroundWait.IsDone(byLog, _ => true, _ => null));
         Assert.False(BackgroundWait.IsDone(byLog, _ => true, _ => "harness-gate: PASS gofmt\n"));
         Assert.True(BackgroundWait.IsDone(byLog, _ => true, _ => "PASS gofmt\nexit: 0\n"));
+    }
+
+    [Fact]
+    public void Parse_TakesALogAloneBesideAPidForProgress()
+    {
+        var job = BackgroundWait.Parse(
+            """{"jobs":[{"name":"win","pid":7,"log":"C:\\w.log","stepWhen":"^harness-gate: gate \\d+/\\d+"}]}""",
+            Workspace, T0, out var error)!.Jobs[0];
+
+        Assert.Null(error);
+        Assert.Equal(7, job.Pid);
+        Assert.Equal("C:\\w.log", job.Log);
+        Assert.Null(job.DoneWhen);
+        Assert.NotNull(job.StepWhen);
+
+        // The log reports progress only: the job still ends with its pid, never on a log line.
+        Assert.False(BackgroundWait.IsDone(job, _ => true, _ => "exit: 0\n"));
+        Assert.True(BackgroundWait.IsDone(job, _ => false, _ => null));
+    }
+
+    [Fact]
+    public void ProgressOf_NamesTheStepAndTheLastLine()
+    {
+        var job = BackgroundWait.Parse(
+            """{"jobs":[{"name":"win","pid":7,"log":"C:\\w.log","stepWhen":"^harness-gate: gate \\d+/\\d+"}]}""",
+            Workspace, T0, out _)!.Jobs[0];
+        var log = "harness-gate: gate 4/14 modules -- go mod tidy\r\nharness-gate: PASS modules (1m17s)\r\n"
+            + "harness-gate: gate 5/14 test -- go test -race ./...\r\n\u001b[32mok  \u001b[0m\tpkg/a\t1.2s\r\n\r\n";
+
+        var progress = BackgroundWait.ProgressOf(job, _ => log);
+
+        Assert.Equal(new JobProgress("harness-gate: gate 5/14 test -- go test -race ./...", "ok  \tpkg/a\t1.2s"), progress);
+        Assert.Null(BackgroundWait.ProgressOf(job, _ => null));
+        Assert.Null(BackgroundWait.ProgressOf(job, _ => "\r\n  \n"));
+        Assert.Null(BackgroundWait.ProgressOf(new BackgroundJob("p", 7, null, null), _ => log));
+
+        var noStep = BackgroundWait.ProgressOf(job, _ => "building\n" + new string('x', 500));
+        Assert.Null(noStep!.Step);
+        Assert.Equal(200, noStep.LastLine.Length);
+        Assert.EndsWith("…", noStep.LastLine);
+    }
+
+    [Fact]
+    public async Task HoldAsync_AReportedPollCountsAsTheHeartbeat()
+    {
+        var wait = TwoJobs(limitMinutes: 90);
+        var clock = new FakeClock(T0);
+        var beats = 0;
+        var polls = 0;
+
+        // Progress is reported at every poll through minute 10, then nothing moves.
+        var outcome = await wait.HoldAsync(
+            _ => clock.Now() >= T0.AddMinutes(21),
+            clock.Now,
+            (d, _) => { clock.Advance(d); return Task.CompletedTask; },
+            TimeSpan.FromMinutes(1),
+            TimeSpan.FromMinutes(5),
+            _ => { beats++; return Task.CompletedTask; },
+            CancellationToken.None,
+            onPoll: pending =>
+            {
+                polls++;
+                Assert.Equal(2, pending.Count);
+                return Task.FromResult(clock.Now() <= T0.AddMinutes(10));
+            });
+
+        Assert.False(outcome.TimedOut);
+        Assert.Equal(21, polls);                      // minutes 0..20
+        Assert.Equal(2, beats);                       // at 15 and 20 minutes: none while progress was reported
     }
 
     [Fact]

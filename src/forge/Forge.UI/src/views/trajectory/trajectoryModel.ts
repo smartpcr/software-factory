@@ -241,6 +241,42 @@ export function toolCallSummary(args: string | null): string {
   return args ? oneLine(args) : '';
 }
 
+// A hold on background work the agent declared (a harness-gate lane, say):
+// Forge's events from its start, through its heartbeats and progress, to its
+// end fold into one timed row, so the stretch where no agent runs shows what
+// the job was doing instead of a column of identical "still running" rows.
+const WAIT_TITLES: Record<string, string> = {
+  'task.waiting.background': 'waiting on background work',
+  'task.gate.waiting-for-own-lanes': 'gates wait for own lanes',
+  'task.gate.waiting-for-lanes': 'gates wait for other stages\' lanes',
+};
+const WAIT_BEAT_KINDS = new Set(['task.waiting.heartbeat', 'task.waiting.progress']);
+const WAIT_END_KINDS = new Set(['task.waiting.finished', 'task.gate.own-lanes-wait-finished', 'task.gate.lanes-wait-finished']);
+
+/**
+ * One line on what a wait's jobs are doing, from a wait event's payload: each
+ * job's current step and last log line when Forge read them, else the names of
+ * the jobs still running, else the declared reason.
+ */
+export function waitSummary(p: Record<string, unknown>): string {
+  if (Array.isArray(p.jobs) && p.jobs.length > 0) {
+    return (p.jobs as unknown[]).map((j) => {
+      const o = (j ?? {}) as Record<string, unknown>;
+      const name = str(o.name) ?? 'job';
+      const step = str(o.step);
+      const last = str(o.lastLine);
+      const what = [step, last !== step ? last : null].filter(Boolean).join(' · ');
+      return what ? `${name}: ${what}` : name;
+    }).join(' | ');
+  }
+  const running = Array.isArray(p.running) ? (p.running as unknown[]).map(str).filter(Boolean) : [];
+  if (running.length > 0) return `running: ${running.join(', ')}`;
+  if (Array.isArray(p.holders) && p.holders.length > 0) {
+    return `held by ${(p.holders as unknown[]).map((h) => str(((h ?? {}) as Record<string, unknown>).workItemId) ?? '?').join(', ')}`;
+  }
+  return str(p.reason) ?? '';
+}
+
 function gateStatus(kind: string): TrajStatus {
   if (kind.endsWith('.passed') || kind.endsWith('-passed') || kind.endsWith('.resolved') || kind.endsWith('.flake-recovered') || kind.endsWith('.flake-tolerated')) return 'ok';
   if (kind.endsWith('.skipped')) return 'skipped';
@@ -402,6 +438,8 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[], options?
   // read_powershell on that shell is known to be waiting on the same run.
   const shells = new Map<string, TrajRecord>();
   let verdictRecord: TrajRecord | null = null;
+  // The background wait whose end has not arrived yet.
+  let openWait: TrajRecord | null = null;
 
   /** Close every call of a run still open when the run ended: it never returned. */
   const cutOffCalls = (group: TrajGroup, at: number | null, reason: string) => {
@@ -428,6 +466,7 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[], options?
     };
     turns.push(t);
     verdictRecord = null;
+    openWait = null;
     return t;
   };
   const currentTurn = (e: TaskTranscriptEvent): TrajTurn => turns[turns.length - 1] ?? newTurn(null, time(e), e.id);
@@ -851,6 +890,39 @@ export function buildTrajectory(events: readonly TaskTranscriptEvent[], options?
         status: null, startedAt: at, endedAt: at, durationMs: null, role: null, agentId: null,
         output: JSON.stringify(p, null, 2), events: [e],
       });
+      touch(turn, group, at);
+      continue;
+    }
+    if (kind in WAIT_TITLES || WAIT_BEAT_KINDS.has(kind) || WAIT_END_KINDS.has(kind)) {
+      // A beat or end whose start is not loaded opens the row itself, dated
+      // back by how long Forge says it had waited.
+      const waited = num(p.waitedSeconds);
+      if (kind in WAIT_TITLES || !openWait) {
+        const from = at !== null && waited !== null && !(kind in WAIT_TITLES) ? at - waited * 1000 : at;
+        openWait = addRecord(group, {
+          id: `wait:${e.id}`, kind: 'event', title: WAIT_TITLES[kind] ?? 'waiting on background work',
+          preview: '', status: 'running', startedAt: from, endedAt: at, durationMs: 0,
+          role: null, agentId: null, input: str(p.reason) ?? undefined, output: '', events: [],
+        });
+        touch(turn, group, from);
+      }
+      const wait = openWait;
+      wait.events.push(e);
+      const summary = waitSummary(p);
+      const ended = WAIT_END_KINDS.has(kind);
+      const timedOut = p.timedOut === true;
+      if (summary && !(ended && !Array.isArray(p.jobs) && wait.preview)) wait.preview = oneLine(summary);
+      if (at !== null) {
+        wait.endedAt = at;
+        wait.durationMs = wait.startedAt !== null ? at - wait.startedAt : null;
+        const label = kind.replace(/^task\.(gate\.)?/, '');
+        wait.output = `${wait.output ? `${wait.output}\n` : ''}${new Date(at).toLocaleTimeString()}  ${label}${summary ? `  ${summary}` : ''}`;
+      }
+      if (ended) {
+        wait.status = timedOut ? 'error' : 'ok';
+        if (timedOut) wait.preview = oneLine(`timed out · ${wait.preview}`);
+        openWait = null;
+      }
       touch(turn, group, at);
       continue;
     }

@@ -243,6 +243,51 @@ describe('worktree ticks', () => {
   });
 });
 
+describe('a background wait', () => {
+  const lane = (step: string | null, lastLine: string | null) => ({ name: 'windows lane', pid: 7, log: 'E:\\l\\win.log', step, lastLine });
+
+  it('folds its start, heartbeats and progress into one timed row that says what the job is doing', () => {
+    const traj = buildTrajectory([
+      ev('task.waiting.background', 0, { iter: 27, reason: 'windows lane rerun', running: ['windows lane'] }),
+      ev('task.waiting.heartbeat', 300, { iter: 27, running: ['windows lane'], waitedSeconds: 300, jobs: [lane(null, null)] }),
+      ev('task.waiting.progress', 360, { iter: 27, waitedSeconds: 360, jobs: [lane('harness-gate: gate 5/14 test', 'ok  pkg/a  1.2s')] }),
+      ev('task.waiting.progress', 420, { iter: 27, waitedSeconds: 420, jobs: [lane('harness-gate: gate 5/14 test', 'harness-gate: gate 5/14 test')] }),
+      ev('task.waiting.finished', 900, { iter: 27, timedOut: false, stillRunning: [], waitedSeconds: 900 }),
+    ]);
+
+    expect(traj.records).toHaveLength(1);
+    const [r] = traj.records;
+    expect([r.kind, r.title, r.status, r.durationMs, r.input]).toEqual(['event', 'waiting on background work', 'ok', 900_000, 'windows lane rerun']);
+    expect(r.preview).toBe('windows lane: harness-gate: gate 5/14 test');
+    expect(r.events).toHaveLength(5);
+    expect(r.output!.split('\n')).toHaveLength(5);
+    expect(r.output).toContain('waiting.progress  windows lane: harness-gate: gate 5/14 test · ok  pkg/a  1.2s');
+  });
+
+  it('opens from a heartbeat whose start is not loaded, dated back by the time waited, and stays running', () => {
+    const traj = buildTrajectory([
+      ev('task.waiting.heartbeat', 3600, { iter: 27, running: ['windows lane'], waitedSeconds: 3000 }),
+    ]);
+
+    const [r] = traj.records;
+    expect([r.status, r.durationMs, r.preview]).toEqual(['running', 3_000_000, 'running: windows lane']);
+  });
+
+  it('marks a hold that reached its limit, and a gate wait gets its own title', () => {
+    const traj = buildTrajectory([
+      ev('task.gate.waiting-for-own-lanes', 0, { iter: 3, reason: 'lanes', running: ['wsl lane'] }),
+      ev('task.gate.own-lanes-wait-finished', 60, { iter: 3, timedOut: true, stillRunning: ['wsl lane'], waitedSeconds: 60 }),
+      ev('task.gate.waiting-for-lanes', 61, { iter: 3, holders: [{ workItemId: 'ws-other', reason: 'r', running: ['x'] }] }),
+      ev('task.gate.lanes-wait-finished', 90, { iter: 3, timedOut: false, waitedSeconds: 29 }),
+    ]);
+
+    expect(traj.records.map((r) => [r.title, r.status, r.preview])).toEqual([
+      ['gates wait for own lanes', 'error', 'timed out · running: wsl lane'],
+      ['gates wait for other stages\' lanes', 'ok', 'held by ws-other'],
+    ]);
+  });
+});
+
 describe('trajectory helpers', () => {
   it('summarises a call by its most telling argument', () => {
     expect(toolCallSummary('{"command":"Get-ChildItem","description":"List lanes"}')).toBe('List lanes');
