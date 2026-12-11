@@ -6805,6 +6805,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         {
           "reason": "harness-gate lanes at <sha>",
           "maxMinutes": 90,
+          "holdsMachine": true,
           "jobs": [
             { "name": "windows lane", "pid": 32036, "log": "E:\\lanes\\win.log", "stepWhen": "^harness-gate: gate \\d+/\\d+" },
             { "name": "wsl lane", "log": "\\\\wsl.localhost\\Ubuntu\\home\\me\\lane.log", "doneWhen": "^exit: \\d+", "stepWhen": "^harness-gate: gate \\d+/\\d+" }
@@ -6823,11 +6824,14 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         is running. A declaration whose jobs are all done, or one that does
         not parse, is ignored.
 
-        A whole-repository lane shares this machine with other stages'
+        Set `"holdsMachine": true` only when the jobs load this machine
+        heavily, such as whole-repository harness-gate lanes; leave it out
+        for work that mostly waits on something remote, such as a lab run.
+        A machine-holding lane shares this machine with other stages'
         build and test gates. From the moment the declaration names a
         running job, a gate chain about to start waits for your jobs to end
         (for up to 45 minutes), but gate chains that already started keep
-        running. So start each lane
+        running. So start each such lane
         from a runner script whose pid you declare, and have the runner
         first wait until `{{MachineLaneSlot.StatusPath}}` lists no
         `gates` (Forge rewrites it as gate chains start and end; a missing

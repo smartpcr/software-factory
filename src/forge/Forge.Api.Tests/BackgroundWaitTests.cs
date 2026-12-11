@@ -46,6 +46,16 @@ public sealed class BackgroundWaitTests
         Assert.Matches(wait.Jobs[1].DoneWhen!, "rehearse\nexit: 1\n");
     }
 
+    [Theory]
+    [InlineData("""{"holdsMachine":true,"jobs":[{"pid":1}]}""", true)]
+    [InlineData("""{"holdsMachine":false,"jobs":[{"pid":1}]}""", false)]
+    [InlineData("""{"holdsMachine":"yes","jobs":[{"pid":1}]}""", false)]
+    [InlineData("""{"jobs":[{"pid":1}]}""", false)]
+    public void Parse_HoldsTheMachineOnlyWhenItSaysSo(string json, bool expected)
+    {
+        Assert.Equal(expected, BackgroundWait.Parse(json, Workspace, T0, out _)!.HoldsMachine);
+    }
+
     [Fact]
     public void Parse_DefaultsAndCapsTheLimit()
     {

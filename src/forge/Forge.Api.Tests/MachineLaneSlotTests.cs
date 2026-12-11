@@ -29,7 +29,7 @@ public sealed class MachineLaneSlotTests
     public void A_Stage_Whose_Declared_Lanes_Run_Holds_The_Slot_And_Others_See_It()
     {
         var slot = new MachineLaneSlot();
-        var ws = NewWorkspace("""{"reason":"lanes on 08a65b8f","maxMinutes":180,"jobs":[{"name":"runner","pid":4242}]}""");
+        var ws = NewWorkspace("""{"reason":"lanes on 08a65b8f","maxMinutes":180,"holdsMachine":true,"jobs":[{"name":"runner","pid":4242}]}""");
         try
         {
             var running = new HashSet<string> { "runner" };
@@ -59,14 +59,14 @@ public sealed class MachineLaneSlotTests
     [Theory]
     [InlineData(null)]
     [InlineData("not json")]
-    [InlineData("""{"jobs":[{"name":"runner","pid":4242}]}""")]
+    [InlineData("""{"holdsMachine":true,"jobs":[{"name":"runner","pid":4242}]}""")]
     public void A_Stage_Without_Running_Declared_Lanes_Does_Not_Hold_And_Drops_An_Earlier_Hold(string? declaration)
     {
         var slot = new MachineLaneSlot();
         var ws = NewWorkspace(declaration);
         try
         {
-            var earlier = BackgroundWait.Parse("""{"jobs":[{"name":"old","pid":1}]}""", ws, DateTimeOffset.UtcNow, out _)!;
+            var earlier = BackgroundWait.Parse("""{"holdsMachine":true,"jobs":[{"name":"old","pid":1}]}""", ws, DateTimeOffset.UtcNow, out _)!;
             slot.Claim("ws-1.4", earlier);
 
             // The declared job (if any) has ended.
@@ -83,7 +83,7 @@ public sealed class MachineLaneSlotTests
     public void A_Declaration_Past_Its_Limit_Does_Not_Hold_The_Slot()
     {
         var slot = new MachineLaneSlot();
-        var wait = BackgroundWait.Parse("""{"maxMinutes":30,"jobs":[{"name":"runner","pid":4242}]}""", "C:\\ws", T0, out _)!;
+        var wait = BackgroundWait.Parse("""{"maxMinutes":30,"holdsMachine":true,"jobs":[{"name":"runner","pid":4242}]}""", "C:\\ws", T0, out _)!;
         slot.Claim("ws-1.4", wait);
 
         Assert.Single(slot.OtherHolders("ws-other", _ => false, T0.AddMinutes(29)));
@@ -234,6 +234,22 @@ public sealed class MachineLaneSlotTests
         }
     }
 
+    [Fact]
+    public void A_Declaration_That_Does_Not_Hold_The_Machine_Holds_Nothing()
+    {
+        // 2026-12-10: a remote lab proof chain (hci stage 7.4) held stage 1.4's gates for 45 minutes.
+        var lab = BackgroundWait.Parse(
+            """{"reason":"D-30 proof chain","maxMinutes":180,"jobs":[{"name":"stage74 d4-chain","pid":4242}]}""", "C:\\hci", T0, out _)!;
+        Assert.False(lab.HoldsMachine);
+
+        var slot = new MachineLaneSlot(readDeclaration: _ => lab);
+        slot.Claim("ws-hci-7.4", lab);
+        Assert.False(slot.ClaimFromWorkspace("ws-hci-7.4", "C:\\hci", _ => false, T0));
+        slot.Track("ws-hci-7.4", "C:\\hci");
+
+        Assert.Empty(slot.OtherHolders("ws-1.4", _ => false, T0));
+    }
+
     private static List<string> GatesIn(string path)
     {
         using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
@@ -243,7 +259,7 @@ public sealed class MachineLaneSlotTests
     }
 
     private static BackgroundWait Wait(string job) =>
-        BackgroundWait.Parse($$"""{"reason":"lanes","maxMinutes":180,"jobs":[{"name":"{{job}}","pid":4242}]}""", "C:\\ws", T0, out _)!;
+        BackgroundWait.Parse($$"""{"reason":"lanes","maxMinutes":180,"holdsMachine":true,"jobs":[{"name":"{{job}}","pid":4242}]}""", "C:\\ws", T0, out _)!;
 
     private static string NewWorkspace(string? declaration)
     {

@@ -57,15 +57,25 @@ public sealed class BackgroundWait
 
     private static readonly Regex AnsiEscape = new(@"\x1B\[[0-9;?]*[ -/]*[@-~]", RegexOptions.CultureInvariant);
 
-    private BackgroundWait(string reason, IReadOnlyList<BackgroundJob> jobs, DateTimeOffset deadline)
+    private BackgroundWait(string reason, IReadOnlyList<BackgroundJob> jobs, DateTimeOffset deadline, bool holdsMachine)
     {
         this.Reason = reason;
         this.Jobs = jobs;
         this.Deadline = deadline;
+        this.HoldsMachine = holdsMachine;
     }
 
     /// <summary>Gets what the agent said it is waiting for.</summary>
     public string Reason { get; }
+
+    /// <summary>
+    /// Gets a value indicating whether the jobs load this machine heavily (a
+    /// whole-repository harness-gate lane), so they take the machine-wide lane
+    /// slot (<see cref="MachineLaneSlot"/>). False unless the declaration says
+    /// <c>"holdsMachine": true</c>: on 2026-12-10 a remote lab proof chain held
+    /// another stage's gates for 45 minutes while it mostly waited on the lab.
+    /// </summary>
+    public bool HoldsMachine { get; }
 
     /// <summary>Gets the declared jobs.</summary>
     public IReadOnlyList<BackgroundJob> Jobs { get; }
@@ -156,7 +166,8 @@ public sealed class BackgroundWait
                 jobs.Add(job);
             }
 
-            return new BackgroundWait(reason, jobs, writtenAt + limit);
+            var holdsMachine = root.TryGetProperty("holdsMachine", out var hm) && hm.ValueKind == JsonValueKind.True;
+            return new BackgroundWait(reason, jobs, writtenAt + limit, holdsMachine);
         }
     }
 

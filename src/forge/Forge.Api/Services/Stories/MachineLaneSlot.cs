@@ -123,7 +123,7 @@ public sealed class MachineLaneSlot
     {
         this.Track(workItemId, workspace);
         var wait = this.readDeclaration(workspace);
-        if (wait is not null && IsRunning(wait, isDone, now))
+        if (wait is not null && wait.HoldsMachine && IsRunning(wait, isDone, now))
         {
             this.holders[workItemId] = wait;
             return true;
@@ -133,8 +133,14 @@ public sealed class MachineLaneSlot
         return false;
     }
 
-    /// <summary>Records that <paramref name="workItemId"/> runs the lanes <paramref name="wait"/> declares.</summary>
-    public void Claim(string workItemId, BackgroundWait wait) => this.holders[workItemId] = wait;
+    /// <summary>
+    /// Records that <paramref name="workItemId"/> runs the lanes <paramref name="wait"/>
+    /// declares; a declaration that does not say it holds the machine claims nothing.
+    /// </summary>
+    public void Claim(string workItemId, BackgroundWait wait)
+    {
+        if (wait.HoldsMachine) this.holders[workItemId] = wait;
+    }
 
     /// <summary>Releases <paramref name="workItemId"/>'s hold, if it has one.</summary>
     public void Release(string workItemId) => this.holders.TryRemove(workItemId, out _);
@@ -152,7 +158,7 @@ public sealed class MachineLaneSlot
         {
             if (string.Equals(id, workItemId, StringComparison.Ordinal) || this.holders.ContainsKey(id)) continue;
             var declared = this.readDeclaration(workspace);
-            if (declared is not null && IsRunning(declared, isDone, now)) this.holders.TryAdd(id, declared);
+            if (declared is not null && declared.HoldsMachine && IsRunning(declared, isDone, now)) this.holders.TryAdd(id, declared);
         }
 
         var result = new List<LaneHolder>();
