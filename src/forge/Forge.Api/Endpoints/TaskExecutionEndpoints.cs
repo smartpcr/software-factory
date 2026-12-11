@@ -115,12 +115,22 @@ public static class TaskExecutionEndpoints
         var autoOptions = autoAnswer.CurrentValue;
         var rowsById = rows.GroupBy(q => q.ExternalId, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => (IReadOnlyCollection<DeliverableQuestionRow>)g.ToList(), StringComparer.OrdinalIgnoreCase);
-        var autoAnswerLive = autoOptions.Enabled
-            && !id.StartsWith("plan-doc:", StringComparison.Ordinal)
-            && latestPerId.Any(q => string.IsNullOrEmpty(q.Answer))
-            && (await OpenQuestionAutoAnswer.LiveWorkItemIdsAsync(db, new[] { id }, ct)).Count > 0;
-        AutoAnswerPick? AutoPick(DeliverableQuestionRow q) =>
-            autoAnswerLive && string.IsNullOrEmpty(q.Answer) ? OpenQuestionAutoAnswer.PickDefault(rowsById[q.ExternalId]) : null;
+        // A plan doc's questions get one only on the implementation plan of a story being
+        // implemented, after the longer plan timeout, and only for a recommended option.
+        var isPlanDoc = OpenQuestionAutoAnswer.IsPlanDoc(id);
+        var autoTimeout = isPlanDoc ? autoOptions.PlanTimeout : autoOptions.Timeout;
+        var anyUnanswered = autoOptions.Enabled && latestPerId.Any(q => string.IsNullOrEmpty(q.Answer));
+        int? planIter = anyUnanswered && isPlanDoc && autoTimeout > TimeSpan.Zero
+            && (await OpenQuestionAutoAnswer.PlansTakingDefaultsAsync(db, new[] { id }, ct)).TryGetValue(id, out var iter) ? iter : null;
+        var autoAnswerLive = anyUnanswered
+            && (isPlanDoc ? planIter is not null : (await OpenQuestionAutoAnswer.LiveWorkItemIdsAsync(db, new[] { id }, ct)).Count > 0);
+        AutoAnswerPick? AutoPick(DeliverableQuestionRow q)
+        {
+            if (!autoAnswerLive || !string.IsNullOrEmpty(q.Answer)) return null;
+            var all = rowsById[q.ExternalId];
+            if (planIter is not { } current) return OpenQuestionAutoAnswer.PickDefault(all);
+            return OpenQuestionAutoAnswer.AskedByIteration(all, current) ? OpenQuestionAutoAnswer.PickPlanDefault(all) : null;
+        }
 
         var items = latestPerId.Select(q => new
         {
@@ -137,7 +147,7 @@ public static class TaskExecutionEndpoints
             answerRevision = q.AnsweredAt == null ? null : q.AnsweredAt.Value.ToString("O"),
             answeredBy = q.AnsweredBy,
             autoAnswered = OpenQuestionAutoAnswer.IsAutoAnswered(q.AnsweredBy),
-            autoAnswerAt = AutoPick(q) is null ? (DateTimeOffset?)null : OpenQuestionAutoAnswer.FirstAskedAt(rowsById[q.ExternalId]) + autoOptions.Timeout,
+            autoAnswerAt = AutoPick(q) is null ? (DateTimeOffset?)null : OpenQuestionAutoAnswer.FirstAskedAt(rowsById[q.ExternalId]) + autoTimeout,
             autoAnswerChoice = AutoPick(q)?.Choice,
             // Parsed operator-facing rationale (terms / per-choice logic /
             // recommendation) — null until agent-authored or generated.

@@ -467,6 +467,80 @@ public sealed class PlanGapTests
         Assert.False(await PlanGaps.ReopenForLateAnswersAsync(db, SpawnId, default));
     }
 
+    /// <summary>
+    /// A plan question nobody answered in time takes the recommended option
+    /// (<see cref="OpenQuestionAutoAnswer.FindDuePlanAsync"/>). The plan records it as a
+    /// default, and the answer the operator changes it to afterwards replaces it, whether
+    /// or not the plan's last iteration passed.
+    /// </summary>
+    [Fact]
+    public async Task An_Answer_Forge_Picked_Is_Written_In_As_A_Default_And_A_Changed_Answer_Reopens_The_Plan()
+    {
+        using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot + apply migrations */ }
+        using var scope = f.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        const string SpawnId = "spawn-WI-default";
+        var docId = PlanGaps.DocWorkItemId(SpawnId);
+        var passedAt = DateTimeOffset.UtcNow.AddHours(-2);
+        db.StorySpawns.Add(new StorySpawnRow
+        {
+            Id = SpawnId,
+            StoryId = "WI-default",
+            StoryTitle = "default",
+            Phase = StorySpawnPhases.Implement,
+            DecompositionApproved = true,
+            PlanDocPrsJson = """[{"key":"implementation-plan","branch":null,"prId":"PR #3"}]""",
+            CreatedAt = passedAt,
+            UpdatedAt = passedAt,
+        });
+        db.Deliverables.Add(new DeliverableRow { WorkItemId = docId, Iter = 24, Score = 94, Verdict = "pass", CreatedAt = passedAt });
+        var question = new DeliverableQuestionRow
+        {
+            WorkItemId = docId, ExternalId = "lane-gate-overlap", Iter = 24, Text = "May two lanes overlap?", Kind = "choice", CreatedAt = passedAt,
+            Answer = "No, queue them", AnsweredAt = passedAt.AddHours(2), AnsweredBy = OpenQuestionAutoAnswer.Actor,
+        };
+        db.DeliverableQuestions.Add(question);
+        await db.SaveChangesAsync();
+
+        Assert.True(await PlanGaps.ReopenForLateAnswersAsync(db, SpawnId, default));
+
+        var gap = await db.OperatorPrompts.AsNoTracking().SingleAsync();
+        Assert.Contains(
+            "`lane-gate-overlap` (May two lanes overlap?): No, queue them. (Nobody answered in time, so Forge took this recommended option. "
+            + "Record it in the plan as a default the operator can still change.)",
+            gap.Body);
+        var spawn = await db.StorySpawns.AsNoTracking().FirstAsync(s => s.Id == SpawnId);
+        Assert.StartsWith(PlanGaps.SpawnNotePrefix + ": nobody answered 1 question(s) on implementation-plan.md in time, so Forge took the recommended option", spawn.LastError);
+        Assert.Null(PlanDocStateHelpers.GetEntry(spawn, "implementation-plan").PrId);
+
+        // The revision with the default is still being written (its last scored iteration did
+        // not pass) when the operator changes the answer: the change still reaches the plan.
+        db.Deliverables.Add(new DeliverableRow { WorkItemId = docId, Iter = 25, Score = 80, Verdict = "iterate", CreatedAt = DateTimeOffset.UtcNow });
+        question.Answer = "Yes, on different machines";
+        question.AnsweredBy = "operator";
+        question.AnsweredAt = DateTimeOffset.UtcNow;
+        await db.SaveChangesAsync();
+
+        Assert.False(await PlanGaps.ReopenForChangedAnswersAsync(db, SpawnId, new[] { question.Id + 1000 }, default));
+        Assert.True(await PlanGaps.ReopenForChangedAnswersAsync(db, SpawnId, new[] { question.Id }, default));
+
+        var change = (await db.OperatorPrompts.AsNoTracking().ToListAsync()).Single(p => p.Id != gap.Id);
+        Assert.Equal(docId, change.WorkstreamId);
+        Assert.Equal(PlanGaps.Author, change.CreatedBy);
+        Assert.Contains("THE OPERATOR CHANGED", change.Body);
+        Assert.Contains("`lane-gate-overlap` (May two lanes overlap?): Yes, on different machines.", change.Body);
+        Assert.DoesNotContain("Forge took this recommended option", change.Body);
+        spawn = await db.StorySpawns.AsNoTracking().FirstAsync(s => s.Id == SpawnId);
+        Assert.StartsWith(PlanGaps.SpawnNotePrefix + ": you changed 1 answer(s) on implementation-plan.md", spawn.LastError);
+
+        // A plan still in the plan phase takes changed answers through its own loop.
+        var tracked = await db.StorySpawns.FirstAsync(s => s.Id == SpawnId);
+        tracked.Phase = StorySpawnPhases.Plan;
+        await db.SaveChangesAsync();
+        Assert.False(await PlanGaps.ReopenForChangedAnswersAsync(db, SpawnId, new[] { question.Id }, default));
+    }
+
     [Fact]
     public async Task Unanswered_Questions_Are_Those_The_Latest_Iteration_Asks_And_Nobody_Answered()
     {

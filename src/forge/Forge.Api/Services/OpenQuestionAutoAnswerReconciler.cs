@@ -27,6 +27,14 @@ using Microsoft.Extensions.Options;
 /// the agent's next prompt show the answer was automatic. The operator can still
 /// change it afterwards from the Questions panel.</para>
 ///
+/// <para>Questions on the implementation plan of a story being implemented wait
+/// longer (<see cref="OpenQuestionAutoAnswerOptions.PlanTimeout"/>, 2 hours by
+/// default) and take only the plan agent's recommended option
+/// (<see cref="OpenQuestionAutoAnswer.FindDuePlanAsync"/>). The revised plan does not
+/// merge while one is unanswered, so without this the stages waiting for the plan
+/// stay paused until the operator is back. Other plan-doc questions are left to the
+/// operator.</para>
+///
 /// <para>Each work item with new automatic answers gets one chat notice
 /// (<see cref="IChatNotifier.EnqueueQuestionsAutoAnsweredAsync"/>) naming the
 /// questions and the options picked, so the operator who missed the question
@@ -56,13 +64,18 @@ public sealed class OpenQuestionAutoAnswerReconciler : BackgroundService
     /// <returns>The number of questions answered.</returns>
     public async Task<int> RunOnceAsync(DateTimeOffset now, CancellationToken ct)
     {
-        var timeout = this.options.CurrentValue.Timeout;
+        var settings = this.options.CurrentValue;
         using var scope = this.scopeFactory.CreateScope();
         var fanout = scope.ServiceProvider.GetRequiredService<ProductFanout>();
         var answered = 0;
         await fanout.ForEachProductAsync(async (control, db, slug, fct) =>
         {
-            var due = await OpenQuestionAutoAnswer.FindDueAsync(db, now, timeout, fct);
+            var due = (await OpenQuestionAutoAnswer.FindDueAsync(db, now, settings.Timeout, fct)).ToList();
+            if (settings.PlanTimeout > TimeSpan.Zero)
+            {
+                due.AddRange(await OpenQuestionAutoAnswer.FindDuePlanAsync(db, now, settings.PlanTimeout, fct));
+            }
+
             if (due.Count == 0) return;
 
             // Resolve the service in a child scope so its ProductDbContext binds to
@@ -95,6 +108,7 @@ public sealed class OpenQuestionAutoAnswerReconciler : BackgroundService
                             d.ExternalId, d.WorkItemId, slug, d.Choice, d.Basis, d.FirstAskedAt, result.UnansweredCount, result.ResumeScheduled);
                     }
 
+                    var timeout = OpenQuestionAutoAnswer.IsPlanDoc(workItem.Key) ? settings.PlanTimeout : settings.Timeout;
                     await this.NotifyAsync(productScope.ServiceProvider, productDb, slug, workItem.Key, picked, timeout, fct);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
@@ -141,7 +155,10 @@ public sealed class OpenQuestionAutoAnswerReconciler : BackgroundService
         {
             var notifier = services.GetService<IChatNotifier>();
             if (notifier is null) return;
-            var spawnId = await db.Workstreams.AsNoTracking().Where(w => w.Id == workItemId).Select(w => w.StorySpawnId).FirstOrDefaultAsync(ct);
+            // A plan doc's id is plan-doc:{spawnId}:{file}; a stage's spawn is on its workstream.
+            var spawnId = OpenQuestionAutoAnswer.IsPlanDoc(workItemId)
+                ? workItemId.Split(':', 3).ElementAtOrDefault(1)
+                : await db.Workstreams.AsNoTracking().Where(w => w.Id == workItemId).Select(w => w.StorySpawnId).FirstOrDefaultAsync(ct);
             var sent = await notifier.EnqueueQuestionsAutoAnsweredAsync(BuildNotice(slug, workItemId, spawnId, picked, timeout), ct);
             this.logger.LogInformation("Auto-answer chat notice for {WorkItemId} (product {Slug}): {Outcome}.", workItemId, slug, sent ? "enqueued" : "not enqueued");
         }

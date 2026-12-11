@@ -23,6 +23,15 @@ public sealed class OpenQuestionAutoAnswerOptions
     /// <summary>How long a question may wait, from when it was first asked, before its default option is picked.</summary>
     public TimeSpan Timeout { get; set; } = TimeSpan.FromMinutes(30);
 
+    /// <summary>
+    /// How long a question on the implementation plan of a story being implemented may
+    /// wait before its recommended option is picked. Such a question holds a plan
+    /// revision that stages wait for, so it cannot wait overnight; it gets longer than
+    /// <see cref="Timeout"/> because the answer is written into the plan every stage
+    /// follows. Zero or less leaves these questions to the operator.
+    /// </summary>
+    public TimeSpan PlanTimeout { get; set; } = TimeSpan.FromHours(2);
+
     /// <summary>How often the reconciler looks for overdue questions.</summary>
     public TimeSpan TickInterval { get; set; } = TimeSpan.FromMinutes(1);
 }

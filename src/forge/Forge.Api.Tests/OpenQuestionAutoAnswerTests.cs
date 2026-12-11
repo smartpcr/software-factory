@@ -6,9 +6,13 @@
 
 namespace Forge.Api.Tests;
 
+using System.Net;
+using System.Net.Http.Json;
 using System.Text.Json;
 using Forge.Api.Persistence;
 using Forge.Api.Services;
+using Forge.Api.Services.Stories;
+using Forge.Api.Tests.Chat;
 using Forge.Api.Tests.Infrastructure;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -23,6 +27,7 @@ using Xunit;
 public sealed class OpenQuestionAutoAnswerTests : IAsyncDisposable
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan PlanTimeout = TimeSpan.FromHours(2);
     private static readonly DateTimeOffset Now = new(2026, 12, 2, 12, 0, 0, TimeSpan.Zero);
     private static readonly string[] Options = { "Use the cache", "Skip the cache", QuestionOptions.BestJudgmentChoice, QuestionOptions.DeferChoice };
 
@@ -229,6 +234,171 @@ public sealed class OpenQuestionAutoAnswerTests : IAsyncDisposable
             Assert.Equal("operator", q.AnsweredBy);
         }
     }
+
+    /// <summary>
+    /// A question on the implementation plan of a story being implemented holds the
+    /// revised plan's merge, and the stages that wait for the plan with it. Nobody
+    /// answering for 2 hours, it takes the plan agent's recommended option. Every other
+    /// plan-doc question stays with the operator.
+    /// </summary>
+    [Fact]
+    public async Task Plan_Questions_Are_Due_Only_On_A_Plan_Being_Implemented_After_Two_Hours_With_A_Recommendation()
+    {
+        await using var sp = await this.BuildServicesAsync();
+        using var scope = sp.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+
+        db.StorySpawns.AddRange(
+            Spawn("spawn-impl", StorySpawnPhases.Implement),
+            Spawn("spawn-plan", StorySpawnPhases.Plan),
+            Spawn("spawn-paused", StorySpawnPhases.Paused),
+            Spawn("spawn-legacy", StorySpawnPhases.Implement, perDocBranches: false));
+        var plan = PlanGaps.DocWorkItemId("spawn-impl");
+        db.Deliverables.Add(new DeliverableRow { WorkItemId = plan, Iter = 5, Score = 93, Verdict = "pass", CreatedAt = Now.AddHours(-3) });
+        Add(db, plan, "overdue", Now.AddMinutes(-121), iter: 5, recommendation: "Skip the cache");
+        Add(db, plan, "fresh", Now.AddMinutes(-119), iter: 5, recommendation: "Skip the cache");
+        // No recommendation: a plan question never falls back to "best judgment".
+        Add(db, plan, "no-recommendation", Now.AddHours(-3), iter: 5);
+        // Asked by iteration 3 and dropped since: it no longer holds the plan.
+        Add(db, plan, "dropped", Now.AddHours(-5), iter: 3, recommendation: "Skip the cache");
+        Add(db, plan, "answered", Now.AddHours(-3), iter: 5, answer: "Use the cache", recommendation: "Skip the cache");
+        Add(db, "plan-doc:spawn-impl:architecture.md", "design", Now.AddHours(-3), recommendation: "Skip the cache");
+        foreach (var other in new[] { "spawn-plan", "spawn-paused", "spawn-legacy" })
+        {
+            Add(db, PlanGaps.DocWorkItemId(other), "q-" + other, Now.AddHours(-3), recommendation: "Skip the cache");
+        }
+
+        await db.SaveChangesAsync();
+
+        var only = Assert.Single(await OpenQuestionAutoAnswer.FindDuePlanAsync(db, Now, PlanTimeout, default));
+        Assert.Equal(
+            (plan, "overdue", "Skip the cache", OpenQuestionAutoAnswer.BasisRecommended, Now.AddMinutes(-121)),
+            (only.WorkItemId, only.ExternalId, only.Choice, only.Basis, only.FirstAskedAt));
+
+        // The 30-minute sweep for running work still leaves every plan-doc question alone.
+        Assert.Empty(await OpenQuestionAutoAnswer.FindDueAsync(db, Now, Timeout, default));
+    }
+
+    /// <summary>
+    /// harness:DSH-M5 (2026-12-11): a plan revision passed at 4:34 AM asking one question,
+    /// and the stage that reported the gap stayed paused until the operator answered at
+    /// 10:46 AM. The reconciler now takes the recommended option, which reopens the plan
+    /// to write it in as a default, and tells the operator in chat.
+    /// </summary>
+    [Fact]
+    public async Task Reconciler_Takes_The_Recommended_Option_For_A_Held_Plan_Question_And_Reopens_The_Plan()
+    {
+        await using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot + migrations */ }
+        await f.SeedProductAsync();
+        const string SpawnId = "spawn-auto-plan";
+        var plan = PlanGaps.DocWorkItemId(SpawnId);
+
+        using (var scope = f.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            db.StorySpawns.Add(Spawn(SpawnId, StorySpawnPhases.Implement));
+            db.Deliverables.Add(new DeliverableRow { WorkItemId = plan, Iter = 24, Score = 94, Verdict = "pass", CreatedAt = Now.AddHours(-3) });
+            Add(db, plan, "lane-gate-overlap", Now.AddHours(-3), iter: 24, recommendation: "Skip the cache");
+            await db.SaveChangesAsync();
+        }
+
+        var reconciler = f.Services.GetRequiredService<OpenQuestionAutoAnswerReconciler>();
+        Assert.Equal(1, await reconciler.RunOnceAsync(Now, default));
+        Assert.Equal(0, await reconciler.RunOnceAsync(Now, default)); // nothing left to answer
+
+        using (var scope = f.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            var question = await db.DeliverableQuestions.AsNoTracking().SingleAsync(q => q.WorkItemId == plan);
+            Assert.Equal("Skip the cache", question.Answer);
+            Assert.Equal(OpenQuestionAutoAnswer.Actor, question.AnsweredBy);
+
+            // The answer went to the plan as a gap, marked as a default the operator did not choose.
+            var gap = await db.OperatorPrompts.AsNoTracking().SingleAsync(p => p.WorkstreamId == plan && p.CreatedBy == PlanGaps.Author);
+            Assert.Contains("ANSWERS ARRIVED", gap.Body);
+            Assert.Contains("`lane-gate-overlap` (Question lane-gate-overlap): Skip the cache. (Nobody answered in time, so Forge took this recommended option.", gap.Body);
+
+            var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
+            var notice = await control.ChatNotifications.AsNoTracking()
+                .SingleAsync(n => n.Kind == Forge.Api.Services.Chat.ChatEventCatalog.QuestionsAutoAnswered);
+            Assert.Equal(plan, notice.WorkItemId);
+            Assert.Equal(SpawnId, notice.SpawnId);
+            Assert.Contains("Nobody answered within 2 h", notice.Body);
+            Assert.Contains("Question lane-gate-overlap\n  → Skip the cache (★ recommended)", notice.Body);
+        }
+    }
+
+    /// <summary>
+    /// The Questions panel shows when a plan question will take its recommended option.
+    /// The operator can overrule an option Forge picked: changing the answer there
+    /// reopens the plan again, with the new answer and no "default" mark.
+    /// </summary>
+    [Fact]
+    public async Task Operator_Change_To_An_Automatic_Plan_Answer_Reopens_The_Plan_With_The_New_Answer()
+    {
+        await using var f = new ChatRuntimeTestFactory();
+        await f.SetupAsync();
+        // The factory's story: in the implement phase, on a repo "owner-p" may act on.
+        const string SpawnId = "shared";
+        var plan = PlanGaps.DocWorkItemId(SpawnId);
+        await f.WithAsync(async sp =>
+        {
+            var db = sp.GetRequiredService<IProductDbContextFactory>().CreateFor("p");
+            (await db.StorySpawns.SingleAsync(s => s.Id == SpawnId)).PlanDocPrsJson = Spawn(SpawnId, StorySpawnPhases.Implement).PlanDocPrsJson;
+            var picked = Add(db, plan, "lane-gate-overlap", DateTimeOffset.UtcNow.AddMinutes(-5), iter: 24, answer: "Skip the cache");
+            picked.AnsweredBy = OpenQuestionAutoAnswer.Actor;
+            Add(db, plan, "host-count", Now, iter: 24, recommendation: "Skip the cache");
+            await db.SaveChangesAsync();
+        });
+        var question = await f.ReadAsync(sp => sp.GetRequiredService<IProductDbContextFactory>().CreateFor("p")
+            .DeliverableQuestions.AsNoTracking().SingleAsync(q => q.WorkItemId == plan && q.ExternalId == "lane-gate-overlap"));
+
+        using var client = await f.PairedClientAsync("owner-p");
+        client.DefaultRequestHeaders.Add("X-Forge-ProductId", "p");
+        var questions = $"/api/work-items/{Uri.EscapeDataString(plan)}/questions";
+
+        using (var listed = await client.GetAsync(questions + "?productId=p"))
+        {
+            Assert.True(listed.IsSuccessStatusCode, await listed.Content.ReadAsStringAsync());
+            var items = (await listed.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("items").EnumerateArray()
+                .ToDictionary(i => i.GetProperty("externalId").GetString()!);
+            Assert.Equal("Skip the cache", items["host-count"].GetProperty("autoAnswerChoice").GetString());
+            Assert.Equal(Now + PlanTimeout, items["host-count"].GetProperty("autoAnswerAt").GetDateTimeOffset());
+            Assert.True(items["lane-gate-overlap"].GetProperty("autoAnswered").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, items["lane-gate-overlap"].GetProperty("autoAnswerAt").ValueKind);
+        }
+
+        var endpoint = questions + "/answer?productId=p";
+        var change = new
+        {
+            answers = new[]
+            {
+                new
+                {
+                    externalId = "lane-gate-overlap", answer = "Use the cache", expectedRevision = question.Id, editExisting = true,
+                    expectedAnswerRevision = question.AnsweredAt!.Value.ToString("O"),
+                },
+            },
+        };
+        Assert.Equal(HttpStatusCode.OK, (await client.PostAsJsonAsync(endpoint, change)).StatusCode);
+
+        var gap = await f.ReadAsync(sp => sp.GetRequiredService<IProductDbContextFactory>().CreateFor("p")
+            .OperatorPrompts.AsNoTracking().SingleAsync(p => p.WorkstreamId == plan && p.CreatedBy == PlanGaps.Author));
+        Assert.Contains("THE OPERATOR CHANGED", gap.Body);
+        Assert.Contains("`lane-gate-overlap` (Question lane-gate-overlap): Use the cache.", gap.Body);
+        Assert.DoesNotContain("Forge took this recommended option", gap.Body);
+    }
+
+    private static StorySpawnRow Spawn(string id, string phase, bool perDocBranches = true) => new()
+    {
+        Id = id,
+        StoryId = "WI-" + id,
+        StoryTitle = id,
+        Phase = phase,
+        DecompositionApproved = true,
+        PlanDocPrsJson = perDocBranches ? """[{"key":"implementation-plan","branch":null,"prId":"PR #3"}]""" : null,
+    };
 
     private static DeliverableQuestionRow Add(
         ProductDbContext db, string workItemId, string id, DateTimeOffset createdAt, int iter = 1, string? answer = null,

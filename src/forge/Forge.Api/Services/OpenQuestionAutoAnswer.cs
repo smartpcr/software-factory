@@ -7,6 +7,7 @@
 namespace Forge.Api.Services;
 
 using Forge.Api.Persistence;
+using Forge.Api.Services.Stories;
 using Microsoft.EntityFrameworkCore;
 
 /// <summary>
@@ -87,7 +88,7 @@ public static class OpenQuestionAutoAnswer
     /// counts as unanswered only when no row of it has an answer (agents re-ask
     /// every iteration). Work counts as running when it is an <c>active</c>
     /// workstream, or a plain work item that is queued, live or awaiting answers.
-    /// Plan-doc questions are left to the operator.
+    /// Plan-doc questions are not included: see <see cref="FindDuePlanAsync"/>.
     /// </summary>
     public static async Task<IReadOnlyList<DueAutoAnswer>> FindDueAsync(
         ProductDbContext db, DateTimeOffset now, TimeSpan timeout, CancellationToken ct)
@@ -113,6 +114,97 @@ public static class OpenQuestionAutoAnswer
             var firstAsked = FirstAskedAt(all);
             if (now - firstAsked < timeout) continue;
             if (PickDefault(all) is not { } pick) continue;
+            var latest = all.OrderByDescending(q => q.Iter).ThenByDescending(q => q.Id).First();
+            due.Add(new DueAutoAnswer(group.Key.WorkItemId, latest.ExternalId, latest.Id, pick.Choice, pick.Basis, firstAsked, latest.Text));
+        }
+
+        return due;
+    }
+
+    /// <summary>True when <paramref name="workItemId"/> is a plan document's work item (<c>plan-doc:{spawnId}:{file}</c>).</summary>
+    public static bool IsPlanDoc(string workItemId) => workItemId.StartsWith("plan-doc:", StringComparison.Ordinal);
+
+    /// <summary>
+    /// The option to pick for an unanswered plan question: the plan agent's recommended
+    /// option, or null when it recommended none that can be picked. Unlike
+    /// <see cref="PickDefault"/> there is no fallback, because the answer is written into
+    /// the plan every stage follows; a question without a recommendation waits for the operator.
+    /// </summary>
+    public static AutoAnswerPick? PickPlanDefault(IReadOnlyCollection<DeliverableQuestionRow> rows) =>
+        PickDefault(rows) is { Basis: BasisRecommended } pick ? pick : null;
+
+    /// <summary>
+    /// The subset of <paramref name="workItemIds"/> that is the implementation plan of a
+    /// story being implemented (<see cref="PlanGaps.RevisedThroughGaps"/>), with the
+    /// iteration each plan is on. A question there holds a plan revision that stages
+    /// wait for (<see cref="PlanGaps.UnansweredQuestionsAsync"/>). Plan documents still
+    /// in the plan phase, and those of a paused or finished story, are not included:
+    /// nothing is waiting on them but the operator.
+    /// </summary>
+    public static async Task<IReadOnlyDictionary<string, int>> PlansTakingDefaultsAsync(
+        ProductDbContext db, IReadOnlyCollection<string> workItemIds, CancellationToken ct)
+    {
+        var plans = new Dictionary<string, int>(StringComparer.Ordinal);
+        var candidates = workItemIds.Where(IsPlanDoc).ToHashSet(StringComparer.Ordinal);
+        if (candidates.Count == 0) return plans;
+
+        var spawns = await db.StorySpawns.AsNoTracking()
+            .Where(s => s.Phase == StorySpawnPhases.Implement || s.Phase == StorySpawnPhases.Review || s.Phase == StorySpawnPhases.Qa)
+            .ToListAsync(ct);
+        foreach (var docId in spawns.Where(PlanGaps.RevisedThroughGaps).Select(s => PlanGaps.DocWorkItemId(s.Id)).Where(candidates.Contains))
+        {
+            // The iteration the plan is on: its newest deliverable or question, whichever is later.
+            var scored = await db.Deliverables.AsNoTracking().Where(d => d.WorkItemId == docId).Select(d => (int?)d.Iter).MaxAsync(ct) ?? 0;
+            var asked = await db.DeliverableQuestions.AsNoTracking().Where(q => q.WorkItemId == docId).Select(q => (int?)q.Iter).MaxAsync(ct) ?? 0;
+            plans[docId] = Math.Max(scored, asked);
+        }
+
+        return plans;
+    }
+
+    /// <summary>
+    /// True when a plan question (<paramref name="rows"/>: every row of one question id)
+    /// is still asked by the iteration the plan is on. A question an earlier iteration
+    /// asked and a later one dropped no longer holds the plan, so it is never picked for.
+    /// </summary>
+    public static bool AskedByIteration(IEnumerable<DeliverableQuestionRow> rows, int planIter) => rows.Any(q => q.Iter == planIter);
+
+    /// <summary>
+    /// Unanswered questions on the implementation plan of a story being implemented
+    /// (<see cref="PlansTakingDefaultsAsync"/>) whose wait has reached
+    /// <paramref name="timeout"/>, with the recommended option to pick for each
+    /// (<see cref="PickPlanDefault"/>). Until someone answers, the revised plan does not
+    /// merge and the stages that reported the gap stay paused; harness:DSH-M5
+    /// (2026-12-11) waited from 4:34 AM until the operator signed in at 10:33 AM.
+    /// Recording the pick reopens the plan so the answer is written in
+    /// (<see cref="PlanGaps.ReopenForLateAnswersAsync"/>), marked as a default.
+    /// </summary>
+    public static async Task<IReadOnlyList<DueAutoAnswer>> FindDuePlanAsync(
+        ProductDbContext db, DateTimeOffset now, TimeSpan timeout, CancellationToken ct)
+    {
+        var waiting = await db.DeliverableQuestions.AsNoTracking()
+            .Where(q => (q.Answer == null || q.Answer == string.Empty) && q.WorkItemId.StartsWith("plan-doc:"))
+            .Select(q => q.WorkItemId)
+            .Distinct()
+            .ToListAsync(ct);
+        if (waiting.Count == 0) return Array.Empty<DueAutoAnswer>();
+
+        var plans = await PlansTakingDefaultsAsync(db, waiting, ct);
+        if (plans.Count == 0) return Array.Empty<DueAutoAnswer>();
+
+        var planIds = plans.Keys.ToList();
+        var rows = await db.DeliverableQuestions.AsNoTracking()
+            .Where(q => planIds.Contains(q.WorkItemId))
+            .ToListAsync(ct);
+        var due = new List<DueAutoAnswer>();
+        foreach (var group in rows.GroupBy(q => (q.WorkItemId, Id: q.ExternalId.ToLowerInvariant())))
+        {
+            var all = group.ToList();
+            if (all.Any(q => !string.IsNullOrEmpty(q.Answer))) continue;
+            if (!AskedByIteration(all, plans[group.Key.WorkItemId])) continue;
+            var firstAsked = FirstAskedAt(all);
+            if (now - firstAsked < timeout) continue;
+            if (PickPlanDefault(all) is not { } pick) continue;
             var latest = all.OrderByDescending(q => q.Iter).ThenByDescending(q => q.Id).First();
             due.Add(new DueAutoAnswer(group.Key.WorkItemId, latest.ExternalId, latest.Id, pick.Choice, pick.Basis, firstAsked, latest.Text));
         }

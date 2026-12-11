@@ -24,6 +24,15 @@
 .PARAMETER Status
   Show the current status of Forge UI and server processes and exit.
 
+.PARAMETER Resume
+  Bring Forge back after a reboot without changing anything that is running.
+  Starts only the services that are not running (a running Forge.Api or UI is
+  never stopped), starts the Forge.Api binary that is already built instead of
+  compiling the working tree (so a reboot never puts unreviewed edits live), and
+  skips the elevated test broker (so no UAC prompt waits on an unattended
+  sign-in; only RunTestsElevated repos need it, and a normal start brings it
+  back). scripts\forge-autostart.ps1 runs this at sign-in.
+
 .EXAMPLE
   .\scripts\run-forge-ui.ps1                # start both
   .\scripts\run-forge-ui.ps1 -Rebuild       # rebuild + start both
@@ -32,6 +41,7 @@
   .\scripts\run-forge-ui.ps1 -Stop          # stop both
   .\scripts\run-forge-ui.ps1 -Stop -UIOnly  # stop UI only
   .\scripts\run-forge-ui.ps1 -Status        # check status of both
+  .\scripts\run-forge-ui.ps1 -Resume        # start whatever is not running, as built
 #>
 [CmdletBinding()]
 param(
@@ -39,7 +49,8 @@ param(
     [switch]$UIOnly,
     [switch]$ServerOnly,
     [switch]$Stop,
-    [switch]$Status
+    [switch]$Status,
+    [switch]$Resume
 )
 
 $ErrorActionPreference = 'Stop'
@@ -324,6 +335,27 @@ if ($Stop) {
     return
 }
 
+# ── Resume: start only what is not running ───────────────────────────────
+# After a reboot nothing runs and both services start. When the operator (or an
+# earlier run of the sign-in entry) already started one, it is left alone: the
+# default start below stops its targets first, which would end in-flight agent
+# turns, so a running service is taken out of the target set here.
+if ($Resume) {
+    if ($Rebuild) { throw '-Resume cannot be combined with -Rebuild: a rebuild stops the running services.' }
+    if ($targetServer -and @(Get-ServerProcesses).Count -gt 0) {
+        Write-Host "  Forge.Api is already running; leaving it alone." -ForegroundColor Gray
+        $targetServer = $false
+    }
+    if ($targetUI -and @(Get-UIProcesses).Count -gt 0) {
+        Write-Host "  Forge UI is already running; leaving it alone." -ForegroundColor Gray
+        $targetUI = $false
+    }
+    if (-not $targetServer -and -not $targetUI) {
+        Write-Host "✅ Nothing to resume." -ForegroundColor Green
+        return
+    }
+}
+
 # ── Start action (default) ───────────────────────────────────────────────
 $env:FORGE_UI_HOSTS = $remoteUiHosts -join ','
 # Keep local origins; add the exact remote UI origins separately. Refresh stale
@@ -453,7 +485,9 @@ if ($targetServer) {
     # cleanly for every caller.
     # Ensure the binary is up-to-date. -Rebuild already handled this above;
     # otherwise do an incremental compile (no-op when nothing changed).
-    if (-not $Rebuild) {
+    # -Resume starts the binary as it was last built: a reboot must not put
+    # whatever is in the working tree live.
+    if (-not $Rebuild -and -not $Resume) {
         Write-Host "🔨 Ensuring Forge.Api is built..." -ForegroundColor Gray
         dotnet build $ServerProj -c Debug --nologo --verbosity quiet | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Server build failed" }
@@ -549,7 +583,9 @@ if ($targetServer) {
     # so we don't pass -RedirectStandard*. If the operator declines the UAC
     # prompt the broker just isn't there: RunTestsElevated gates stall (safe)
     # and everything non-elevated is unaffected.
-    if ($serverProc) {
+    if ($serverProc -and $Resume) {
+        Write-Host "  Elevated test broker not started (-Resume shows no UAC prompt). RunTestsElevated repos stall their test gate until a normal start." -ForegroundColor Gray
+    } elseif ($serverProc) {
         Write-Host "🔐 Starting elevated test broker (accept the UAC prompt; only RunTestsElevated repos use it)..." -ForegroundColor Yellow
         try {
             Start-Process -FilePath $serverExe `

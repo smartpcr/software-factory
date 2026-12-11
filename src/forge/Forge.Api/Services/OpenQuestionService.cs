@@ -137,6 +137,8 @@ public sealed class OpenQuestionService : IOpenQuestionService
         var conflict = false;
         var notAnOption = 0;
         ChatActionReceiptRow? resume = null;
+        var changed = new List<long>();
+        string? reopenedStoryId = null;
         int unanswered;
         await using (var tx = await this.db.Database.BeginTransactionAsync(ct))
         {
@@ -152,6 +154,11 @@ public sealed class OpenQuestionService : IOpenQuestionService
                 // Operator rule: answers are picked, never typed. Store the option's own text.
                 var chosen = answer.Answer == DismissSentinel ? DismissSentinel : MatchOption(latest, answer.Answer!);
                 if (chosen is null) { notAnOption++; continue; }
+                if (editing && !string.Equals(latest.Answer, chosen, StringComparison.Ordinal))
+                {
+                    changed.Add(latest.Id);
+                }
+
                 var actionKey = editing ? $"question-edit:{workItemId}:{latest.Id}:{answer.ExpectedAnswerRevision}" : $"question:{workItemId}:{latest.Id}";
                 latest.Answer = chosen; latest.AnsweredAt = now; latest.AnsweredBy = actor;
                 this.db.ChatActionReceipts.Add(new() { ProductId = productId, ActionKey = ChatEventCatalog.Hash(actionKey),
@@ -169,9 +176,26 @@ public sealed class OpenQuestionService : IOpenQuestionService
                 this.db.ChatActionReceipts.Add(resume);
             }
             await this.db.SaveChangesAsync(ct);
+
+            // The operator changed an answer on the implementation plan of a story being implemented
+            // (usually one Forge picked because nobody answered in time). The plan took the earlier
+            // answer, so reopen it, in the same transaction as the change, to write this one in instead.
+            if (resume is null && changed.Count > 0)
+            {
+                reopenedStoryId = await this.ReopenPlanForChangedAnswersAsync(workItemId, changed, ct);
+            }
+
             await tx.CommitAsync(ct);
         }
         var scheduled = false;
+        if (reopenedStoryId is not null)
+        {
+            this.DrivePlanRevision(reopenedStoryId);
+            await this.hub.Clients.All.SendAsync("story-spawn.changed",
+                new { kind = "plan-reopened", storyId = reopenedStoryId, key = "implementation-plan", workItemId }, ct);
+            scheduled = true;
+        }
+
         if (resume is not null)
         {
             try { scheduled = await this.TryUnparkAndResumeAsync(workItemId, ct); resume.State = "completed"; resume.Result = scheduled ? "scheduled" : "no-resume-needed"; resume.TerminalAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(); }
@@ -207,6 +231,45 @@ public sealed class OpenQuestionService : IOpenQuestionService
     }
 
     /// <summary>
+    /// Records the changed answers (<paramref name="questionRowIds"/>) as a gap on the implementation
+    /// plan when <paramref name="workItemId"/> is one that is revised through gaps
+    /// (<see cref="PlanGaps.ReopenForChangedAnswersAsync"/>). Returns the story to drive, or null
+    /// when nothing was reopened.
+    /// </summary>
+    private async Task<string?> ReopenPlanForChangedAnswersAsync(string workItemId, IReadOnlyCollection<long> questionRowIds, CancellationToken ct)
+    {
+        const string prefix = "plan-doc:";
+        const string suffix = ":implementation-plan.md";
+        if (!workItemId.StartsWith(prefix, StringComparison.Ordinal) || !workItemId.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)
+            || workItemId.Length <= prefix.Length + suffix.Length)
+        {
+            return null;
+        }
+
+        var spawnId = workItemId[prefix.Length..^suffix.Length];
+        if (!await PlanGaps.ReopenForChangedAnswersAsync(this.db, spawnId, questionRowIds, ct)) return null;
+        return await this.db.StorySpawns.AsNoTracking().Where(s => s.Id == spawnId).Select(s => s.StoryId).FirstOrDefaultAsync(ct);
+    }
+
+    /// <summary>Starts the orchestrator on a story whose plan was just reopened, without waiting for it.</summary>
+    private void DrivePlanRevision(string storyId)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var scope = this.scopeFactory.CreateScope();
+                var orchestrator = scope.ServiceProvider.GetRequiredService<StorySpawnOrchestrator>();
+                await orchestrator.DriveAsync(storyId, CancellationToken.None);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Best-effort: the scheduler tick drives the revision.
+            }
+        });
+    }
+
+    /// <summary>
     /// Phase 66 — flip a work item out of <see cref="ExecutionStatuses.AwaitingAnswers"/>
     /// and kick the appropriate resume path (plan-doc / workstream / bare work-item).
     /// Moved verbatim from <c>TaskExecutionEndpoints.TryUnparkAndResumeAsync</c>.
@@ -235,19 +298,7 @@ public sealed class OpenQuestionService : IOpenQuestionService
                 && await PlanGaps.ReopenForLateAnswersAsync(this.db, spawnId, ct))
             {
                 var revisedStoryId = spawn.StoryId;
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        using var scope = this.scopeFactory.CreateScope();
-                        var orchestrator = scope.ServiceProvider.GetRequiredService<StorySpawnOrchestrator>();
-                        await orchestrator.DriveAsync(revisedStoryId, CancellationToken.None);
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        // Best-effort: the scheduler tick drives the revision.
-                    }
-                });
+                this.DrivePlanRevision(revisedStoryId);
 
                 await this.hub.Clients.All.SendAsync("story-spawn.changed",
                     new { kind = "plan-reopened", storyId = revisedStoryId, key = docKey, workItemId }, ct);

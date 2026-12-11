@@ -35,6 +35,13 @@ using Microsoft.EntityFrameworkCore;
 /// plan passed reopen it (<see cref="ReopenForLateAnswersAsync"/>), so they are written into
 /// the plan instead of a resume replaying the pass, and the stages that waited on them
 /// resume when that revision merges.</para>
+///
+/// <para>The hold does not last overnight. A question nobody answers within
+/// <see cref="OpenQuestionAutoAnswerOptions.PlanTimeout"/> takes the plan agent's
+/// recommended option (<see cref="OpenQuestionAutoAnswer.FindDuePlanAsync"/>), which
+/// reopens the plan the same way with the answer marked as a default. When the operator
+/// later changes an answer, <see cref="ReopenForChangedAnswersAsync"/> reopens the plan
+/// again to write the new answer in over the earlier one.</para>
 /// </summary>
 public static class PlanGaps
 {
@@ -240,7 +247,9 @@ public static class PlanGaps
     /// iteration. Replaying that pass would leave the answers out of the plan, so record
     /// them as a gap: the orchestrator iterates the plan again with the answers, merges
     /// the revision, and <see cref="FinishAsync"/> resumes and notifies the stages.
-    /// Returns false, changing nothing, when the plan is not revised through gaps, has no
+    /// An answer Forge picked because nobody answered in time
+    /// (<see cref="OpenQuestionAutoAnswer.Actor"/>) is recorded as a default, so the plan
+    /// says the operator did not choose it. Returns false, changing nothing, when the plan is not revised through gaps, has no
     /// passing iteration, or got no answer after it. Saves the changes.
     /// </summary>
     public static async Task<bool> ReopenForLateAnswersAsync(ProductDbContext db, string spawnId, CancellationToken ct)
@@ -268,7 +277,8 @@ public static class PlanGaps
         if (answered.Count == 0) return false;
 
         var now = DateTimeOffset.UtcNow;
-        var list = string.Join(" ", answered.Select(q => $"`{q.ExternalId}` ({q.Text}): {q.Answer}."));
+        var list = string.Join(" ", answered.Select(AnswerLine));
+        var defaults = answered.Count(q => OpenQuestionAutoAnswer.IsAutoAnswered(q.AnsweredBy));
         db.OperatorPrompts.Add(new OperatorPromptRow
         {
             WorkstreamId = docId,
@@ -281,13 +291,75 @@ public static class PlanGaps
         });
 
         ClearPlanPr(spawn);
-        spawn.LastError = $"{SpawnNotePrefix}: you answered {answered.Count} question(s) after implementation-plan.md passed; "
-            + "it is being revised to write the answers in. The stages keep going.";
+        var who = defaults == answered.Count
+            ? $"nobody answered {defaults} question(s) on implementation-plan.md in time, so Forge took the recommended option "
+                + "for each (you can change an answer in the Questions panel)"
+            : $"you answered {answered.Count - defaults} question(s) after implementation-plan.md passed"
+                + (defaults > 0 ? $", and Forge took the recommended option for {defaults} more nobody answered in time" : string.Empty);
+        spawn.LastError = $"{SpawnNotePrefix}: {who}; it is being revised to write the answers in. The stages keep going.";
         spawn.LastErrorAt = now;
         spawn.UpdatedAt = now;
         await db.SaveChangesAsync(ct);
         return true;
     }
+
+    /// <summary>
+    /// The operator changed answers on the implementation plan: usually ones Forge had
+    /// picked because nobody answered in time
+    /// (<see cref="OpenQuestionAutoAnswer.FindDuePlanAsync"/>), or their own earlier ones.
+    /// The plan was revised, or is being revised, with the earlier answers, so record the
+    /// new ones as a gap: the next revision writes them in over the earlier ones, and
+    /// <see cref="FinishAsync"/> notifies the stages when it merges. Unlike
+    /// <see cref="ReopenForLateAnswersAsync"/> this does not need the plan's last
+    /// iteration to have passed, because the change must reach a revision in progress too.
+    /// Returns false, changing nothing, when the plan is not revised through gaps or none
+    /// of <paramref name="questionRowIds"/> is an answered question on it. Saves the changes.
+    /// </summary>
+    public static async Task<bool> ReopenForChangedAnswersAsync(
+        ProductDbContext db, string spawnId, IReadOnlyCollection<long> questionRowIds, CancellationToken ct)
+    {
+        var spawn = await db.StorySpawns.FirstOrDefaultAsync(s => s.Id == spawnId, ct);
+        if (spawn is null || !RevisedThroughGaps(spawn)) return false;
+
+        var docId = DocWorkItemId(spawnId);
+        var ids = questionRowIds.ToList();
+        var changed = await db.DeliverableQuestions.AsNoTracking()
+            .Where(q => q.WorkItemId == docId && ids.Contains(q.Id) && q.Answer != null && q.Answer != "")
+            .ToListAsync(ct);
+        if (changed.Count == 0) return false;
+
+        var now = DateTimeOffset.UtcNow;
+        var list = string.Join(" ", changed.OrderBy(q => q.ExternalId, StringComparer.OrdinalIgnoreCase).Select(AnswerLine));
+        db.OperatorPrompts.Add(new OperatorPromptRow
+        {
+            WorkstreamId = docId,
+            Body = $"THE OPERATOR CHANGED answers the plan already took: {list}\n"
+                + "Each one replaces the answer, or the default Forge picked, that an earlier note or the plan records for that "
+                + "question. Write it into the plan where the plan depends on it (`# Prerequisites and Decisions` and the stages "
+                + "that follow it), and no longer call it a default. Change only what the answers settle, because stages in "
+                + "progress follow the revised plan.",
+            CreatedAt = now,
+            CreatedBy = Author,
+        });
+
+        ClearPlanPr(spawn);
+        spawn.LastError = $"{SpawnNotePrefix}: you changed {changed.Count} answer(s) on implementation-plan.md; "
+            + "it is being revised to write them in. The stages keep going.";
+        spawn.LastErrorAt = now;
+        spawn.UpdatedAt = now;
+        await db.SaveChangesAsync(ct);
+        return true;
+    }
+
+    /// <summary>
+    /// One answer as a plan gap states it. An answer Forge picked is marked, so the plan
+    /// records it as a default the operator did not choose and can still change.
+    /// </summary>
+    private static string AnswerLine(DeliverableQuestionRow q) =>
+        $"`{q.ExternalId}` ({q.Text}): {q.Answer}."
+        + (OpenQuestionAutoAnswer.IsAutoAnswered(q.AnsweredBy)
+            ? " (Nobody answered in time, so Forge took this recommended option. Record it in the plan as a default the operator can still change.)"
+            : string.Empty);
 
     /// <summary>
     /// After the revision merged as <paramref name="revisionPrId"/>: dismiss the gaps it
