@@ -5429,6 +5429,14 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             Produce review comments. Each comment must point at a real
             file/line and describe a concrete issue worth fixing -- not nits.
 
+            ## Keep the review to reading code
+            Forge's gates already build and test this PR, so do not start long
+            runs: no E2E or lab suites, and no build or test run that takes more
+            than a few minutes. A turn that does nothing but wait on background
+            work for about 15 minutes is ended, and a review that was never
+            written counts as failed. Write `.forge/comments.json` as soon as you
+            reach a verdict.
+
             ## How to deliver
             Write a single file at `.forge/comments.json` (the `.forge/` directory
             inside this worktree is git-excluded, so it will NOT be committed to
@@ -5451,11 +5459,23 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // them in the new Review subtab. Was emitting to spawn.Id and the
         // review activity was invisible to the operator unless they
         // queried the spawn-level transcript directly.
-        await this.InvokeAsync("Review", workstream.Id, $"review:{workstream.Id}:r{round}", prompt, workspace,
-            BudgetForPhase(spawn.StoryPoints, "review", workstream.Category), ct,
-            maxTurns: spawn.StoryPoints > 0 ? spawn.StoryPoints * 30 : null);
-
         var diskPath = Path.Combine(workspace, ".forge", "comments.json");
+        var reviewMaxTurns = spawn.StoryPoints > 0 ? spawn.StoryPoints * 30 : (int?)null;
+        await RunReviewTurnsAsync(
+            (phaseTag, turnPrompt, turnBudget, turnCt) => this.InvokeAsync(
+                "Review", workstream.Id, phaseTag, turnPrompt, workspace, turnBudget, turnCt, maxTurns: reviewMaxTurns),
+            $"review:{workstream.Id}:r{round}",
+            prompt,
+            BudgetForPhase(spawn.StoryPoints, "review", workstream.Category),
+            diskPath,
+            writeUpCt => this.taskChannel.EmitAsync(workstream.Id, "task.review.write-up", new
+            {
+                round,
+                prId,
+                reason = "The review turn was ended while it only waited on background work, before it wrote .forge/comments.json; one short turn is given to write the review.",
+            }, ct: writeUpCt),
+            ct);
+
         if (!File.Exists(diskPath))
         {
             throw new InvalidOperationException(
@@ -5477,6 +5497,64 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 $"Reviewer comments.json failed to parse: {ex.Message}. Workspace: {workspace}", ex);
         }
     }
+
+    /// <summary>Longest a review write-up turn may run (see <see cref="RunReviewTurnsAsync"/>).</summary>
+    internal static readonly TimeSpan ReviewWriteUpBudget = TimeSpan.FromMinutes(15);
+
+    /// <summary>
+    /// Runs the review turn and, when the wait-only guard ended it before the
+    /// reviewer wrote <paramref name="commentsPath"/>, one short write-up turn.
+    /// <para>
+    /// Observed 2026-12-11 on harness stage 6.2-e2e (PR opa-net#158): the
+    /// reviewer started the opt-in E2E suite itself and waited on it; after
+    /// 14 minutes the guard ended the turn, no comments.json existed, and the
+    /// stage stalled with "Restart the workstream to re-run the review". The
+    /// write-up turn is a fresh session (review turns keep no memory), so its
+    /// prompt says why it runs, forbids long runs, and repeats the review task.
+    /// A write-up turn that still writes nothing fails the review as before.
+    /// </para>
+    /// </summary>
+    /// <param name="invoke">Runs one agent turn (phase tag, prompt, budget); returns true when the wait-only guard ended it.</param>
+    /// <param name="phaseTag">The review turn's phase tag; the write-up turn appends <c>:write-up</c>.</param>
+    /// <param name="prompt">The review prompt.</param>
+    /// <param name="budget">The review turn's wall-clock budget.</param>
+    /// <param name="commentsPath">Where the reviewer writes its comments.</param>
+    /// <param name="onWriteUp">Called before the write-up turn starts.</param>
+    /// <param name="ct">Cancellation.</param>
+    /// <returns>True when a write-up turn ran.</returns>
+    internal static async Task<bool> RunReviewTurnsAsync(
+        Func<string, string, TimeSpan?, CancellationToken, Task<bool>> invoke,
+        string phaseTag,
+        string prompt,
+        TimeSpan? budget,
+        string commentsPath,
+        Func<CancellationToken, Task>? onWriteUp,
+        CancellationToken ct)
+    {
+        var endedWhileWaiting = await invoke(phaseTag, prompt, budget, ct);
+        if (!endedWhileWaiting || File.Exists(commentsPath)) return false;
+
+        if (onWriteUp is not null) await onWriteUp(ct);
+
+        var writeUpBudget = budget is { } b && b < ReviewWriteUpBudget ? b : ReviewWriteUpBudget;
+        await invoke($"{phaseTag}:write-up", BuildReviewWriteUpPrompt(prompt), writeUpBudget, ct);
+        return true;
+    }
+
+    /// <summary>The prompt for a review write-up turn: why it runs, then the review prompt.</summary>
+    internal static string BuildReviewWriteUpPrompt(string reviewPrompt) =>
+        $"""
+        ## Why this turn runs
+        A previous review turn on this PR was ended before it wrote its review:
+        for about 15 minutes it did nothing but wait on background work it had
+        started (a build, test or E2E run). Forge's gates already build and test
+        this PR. In this turn do NOT run builds, tests or anything else that takes
+        more than a minute: read the diff and the changed files, then write
+        `.forge/comments.json`. If this turn also ends without that file, the
+        review fails.
+
+        {reviewPrompt}
+        """;
 
     public async Task<MergedPrScore> ScoreMergedPrAsync(
         StorySpawnRow spawn, WorkstreamRow workstream, string mergedPrId, CancellationToken ct = default)
@@ -11652,7 +11730,8 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// the crew-wide default (which was a single-point-of-failure when that
     /// default agent's transport hung).
     /// </summary>
-    private async Task InvokeAsync(string team, string workItemId, string phaseTag, string prompt, string workspace, TimeSpan? budget, CancellationToken ct, string? agentIdOverride = null, int? maxTurns = null)
+    /// <returns>True when the wait-only guard ended the turn (the agent was only waiting on background work).</returns>
+    private async Task<bool> InvokeAsync(string team, string workItemId, string phaseTag, string prompt, string workspace, TimeSpan? budget, CancellationToken ct, string? agentIdOverride = null, int? maxTurns = null)
     {
         var prefix = CrewIdPrefix(team);
 
@@ -11774,8 +11853,14 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         var invocation = await this.runner.StartAsync(workItemId, agentId, prompt, context, ct);
 
         string? failure = null;
+        var endedWhileWaiting = false;
         await foreach (var evt in invocation.Events.WithCancellation(ct))
         {
+            if (evt.Kind == AgentEventKind.Finished && evt.EndedWhileWaiting)
+            {
+                endedWhileWaiting = true;
+            }
+
             await this.taskChannel.EmitAsync(workItemId, $"story.agent-{evt.Kind.ToString().ToLowerInvariant()}", new
             {
                 phase = phaseTag,
@@ -11802,6 +11887,8 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             throw new InvalidOperationException(
                 $"Agent {agentId} (team {team}) failed during phase '{phaseTag}': {failure}");
         }
+
+        return endedWhileWaiting;
     }
 
     // ── Engineer-target discovery (Phase 45 follow-up) ───────────────────────
