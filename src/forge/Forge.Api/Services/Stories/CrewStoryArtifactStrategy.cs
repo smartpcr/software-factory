@@ -6928,12 +6928,21 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         build and test gates. From the moment the declaration names a
         running job, a gate chain about to start waits for your jobs to end
         (for up to 45 minutes), but gate chains that already started keep
-        running. So start each such lane
-        from a runner script whose pid you declare, and have the runner
-        first wait until `{{MachineLaneSlot.StatusPath}}` lists no
-        `gates` (Forge rewrites it as gate chains start and end; a missing
-        file means none run), checking every 30 seconds for at most 45
-        minutes, and log how long it waited before it starts the lane.
+        running. Other stages' machine-holding lanes are not stopped either.
+        So start each such lane from a runner script whose pid you declare,
+        and have the runner first wait on `{{MachineLaneSlot.StatusPath}}`
+        (Forge rewrites it every 30 seconds and as gate chains start and
+        end; a missing file means nothing runs), checking every 30 seconds:
+        1. until its `lanes` list has an entry whose `workspace` is your
+           worktree (compare paths case-insensitively), for at most 2
+           minutes; then
+        2. until its `gates` list is empty and no `lanes` entry of another
+           workspace has a `since` earlier than your own entry's (without
+           your entry, every other entry counts), for at most 90 minutes.
+        Stages queue for the machine in the order they declared, so never
+        wait for an entry that declared after you. Log how long the runner
+        waited, and for whom, before it starts the lane, and leave room for
+        that wait in `maxMinutes`.
         """;
 
     /// <summary>

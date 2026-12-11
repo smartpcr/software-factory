@@ -55,6 +55,9 @@ public sealed class MachineLaneSlot
     private readonly Func<string, BackgroundWait?> readDeclaration;
     private readonly object statusLock = new();
     private string? statusPath;
+    private IReadOnlyList<LaneHolder> lanes = Array.Empty<LaneHolder>();
+    private Timer? refreshTimer;
+    private int refreshing;
 
     /// <summary>Initializes a new instance of the <see cref="MachineLaneSlot"/> class.</summary>
     /// <param name="statusPath">Where the running gate chains are published; null publishes nothing.</param>
@@ -67,9 +70,13 @@ public sealed class MachineLaneSlot
     }
 
     /// <summary>
-    /// Gets where this host publishes the gate chains it is running:
-    /// <c>%LOCALAPPDATA%\Forge\running-gates.json</c>. An agent's lane runner waits
-    /// until its <c>gates</c> list is empty before it starts.
+    /// Gets where this host publishes the gate chains it is running and the stages
+    /// holding the machine: <c>%LOCALAPPDATA%\Forge\running-gates.json</c>. An agent's
+    /// lane runner starts once its <c>gates</c> list is empty and no stage in its
+    /// <c>lanes</c> list declared before its own. Observed 2026-12-11: after a Forge
+    /// restart the opa-net stage 5.7 runner (12:10:34 AM) and the harness stage 1.4
+    /// runner (12:10:57 AM) started their Windows lanes side by side, because a
+    /// runner only waited for gate chains.
     /// </summary>
     public static string StatusPath { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Forge", "running-gates.json");
@@ -81,11 +88,56 @@ public sealed class MachineLaneSlot
     /// </summary>
     public static MachineLaneSlot Shared { get; } = new();
 
-    /// <summary>Publishes the running gate chains to <paramref name="path"/> from now on, starting with the current list.</summary>
-    public void PublishTo(string path)
+    /// <summary>
+    /// Publishes the running gate chains and the lane holders to <paramref name="path"/>
+    /// from now on, starting with the current lists. With <paramref name="refreshEvery"/>
+    /// the holders are read again on that period (<see cref="Refresh"/>), so a lane
+    /// runner sees a stage's declaration, and its end, without waiting for a gate.
+    /// </summary>
+    public void PublishTo(string path, TimeSpan? refreshEvery = null)
     {
         this.statusPath = path;
         this.Publish(DateTimeOffset.UtcNow);
+        if (refreshEvery is { } period && period > TimeSpan.Zero && this.refreshTimer is null)
+        {
+            static bool IsDone(BackgroundJob j) => BackgroundWait.IsDone(j, BackgroundWait.ProcessAlive, BackgroundWait.ReadLogTail);
+            this.refreshTimer = new Timer(
+                _ =>
+                {
+                    // One refresh at a time: a slow log read must not stack them up.
+                    if (Interlocked.Exchange(ref this.refreshing, 1) != 0) return;
+                    try
+                    {
+                        this.Refresh(IsDone, DateTimeOffset.UtcNow);
+                    }
+                    catch (Exception)
+                    {
+                        // Best-effort, like the file itself: the next tick tries again.
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref this.refreshing, 0);
+                    }
+                },
+                null,
+                TimeSpan.Zero,
+                period);
+        }
+    }
+
+    /// <summary>
+    /// Reads every tracked stage's declaration, drops the holders whose jobs ended
+    /// or whose limit passed, and publishes the holders left, oldest declaration first.
+    /// </summary>
+    public IReadOnlyList<LaneHolder> Refresh(Func<BackgroundJob, bool> isDone, DateTimeOffset now)
+    {
+        var all = this.OtherHolders(string.Empty, isDone, now)
+            .OrderBy(h => h.Since)
+            .ThenBy(h => h.WorkItemId, StringComparer.Ordinal)
+            .ToList();
+        this.lanes = all;
+        this.Publish(now);
+        return all;
     }
 
     /// <summary>
@@ -174,7 +226,7 @@ public sealed class MachineLaneSlot
 
             if (!string.Equals(id, workItemId, StringComparison.Ordinal))
             {
-                result.Add(new LaneHolder(id, wait.Reason, running));
+                result.Add(new LaneHolder(id, wait.Reason, running, wait.Workspace, wait.WrittenAt));
             }
         }
 
@@ -238,6 +290,7 @@ public sealed class MachineLaneSlot
                     updatedAt = now,
                     hostPid = Environment.ProcessId,
                     gates = this.RunningGateChains().Select(g => new { workItemId = g.WorkItemId, stage = g.Stage, startedAt = g.StartedAt }),
+                    lanes = this.lanes.Select(h => new { workItemId = h.WorkItemId, workspace = h.Workspace, since = h.Since, reason = h.Reason, running = h.Running }),
                 });
                 var temp = this.statusPath + ".tmp";
                 File.WriteAllText(temp, json);
@@ -275,7 +328,9 @@ public sealed record RunningGates(string WorkItemId, string Stage, DateTimeOffse
 /// <param name="WorkItemId">The holding workstream.</param>
 /// <param name="Reason">What its agent said the background work is.</param>
 /// <param name="Running">The declared jobs still running.</param>
-public sealed record LaneHolder(string WorkItemId, string Reason, IReadOnlyList<string> Running);
+/// <param name="Workspace">The worktree its declaration is in.</param>
+/// <param name="Since">When its declaration was written: lane runners queue in this order.</param>
+public sealed record LaneHolder(string WorkItemId, string Reason, IReadOnlyList<string> Running, string Workspace = "", DateTimeOffset Since = default);
 
 /// <summary>How a gate's wait for the lane slot ended.</summary>
 /// <param name="Waited">True when another stage held the slot and the gate waited.</param>

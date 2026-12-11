@@ -551,7 +551,7 @@ if (enableBackground) builder.Services.AddHostedService(sp => sp.GetRequiredServ
 // The machine-wide lane slot publishes the gate chains this host runs, so an
 // agent's lane runner can wait for them (MachineLaneSlot.StatusPath). Only the
 // real host publishes: a test host would overwrite the live file.
-if (enableBackground) Forge.Api.Services.Stories.MachineLaneSlot.Shared.PublishTo(Forge.Api.Services.Stories.MachineLaneSlot.StatusPath);
+if (enableBackground) Forge.Api.Services.Stories.MachineLaneSlot.Shared.PublishTo(Forge.Api.Services.Stories.MachineLaneSlot.StatusPath, TimeSpan.FromSeconds(30));
 // Phase 16.3 — auto-delegation hosted service (lead → crew, ≤10 s p95).
 builder.Services.AddSingleton<Forge.Api.Services.LeadAutoDispatcher>();
 if (enableBackground) builder.Services.AddHostedService(sp => sp.GetRequiredService<Forge.Api.Services.LeadAutoDispatcher>());

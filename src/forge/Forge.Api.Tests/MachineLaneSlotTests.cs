@@ -250,6 +250,52 @@ public sealed class MachineLaneSlotTests
         Assert.Empty(slot.OtherHolders("ws-1.4", _ => false, T0));
     }
 
+    [Fact]
+    public void Lane_Holders_Are_Published_Oldest_Declaration_First_Until_Their_Jobs_End()
+    {
+        // 2026-12-11: after a restart the opa-net stage 5.7 runner and the harness
+        // stage 1.4 runner started their Windows lanes 23 seconds apart, side by side.
+        var dir = Directory.CreateTempSubdirectory("laneslot-lanes-").FullName;
+        var path = Path.Combine(dir, "running-gates.json");
+        var declarations = new Dictionary<string, BackgroundWait?>
+        {
+            ["C:\\opa"] = BackgroundWait.Parse("""{"reason":"stage 5.7 evidence","holdsMachine":true,"jobs":[{"name":"runner","pid":1}]}""", "C:\\opa", T0, out _),
+            ["C:\\dsh"] = BackgroundWait.Parse("""{"reason":"stage 1.4 lanes","holdsMachine":true,"jobs":[{"name":"runner","pid":2}]}""", "C:\\dsh", T0.AddSeconds(23), out _),
+            ["C:\\lab"] = BackgroundWait.Parse("""{"reason":"remote lab","jobs":[{"name":"chain","pid":3}]}""", "C:\\lab", T0, out _),
+        };
+        try
+        {
+            var slot = new MachineLaneSlot(readDeclaration: ws => declarations[ws]);
+            slot.PublishTo(path);
+            slot.Track("ws-1.4", "C:\\dsh");
+            slot.Track("ws-5.7", "C:\\opa");
+            slot.Track("ws-7.4", "C:\\lab");
+            var ended = new HashSet<int>();
+            bool IsDone(BackgroundJob j) => ended.Contains(j.Pid ?? 0);
+
+            var lanes = slot.Refresh(IsDone, T0.AddMinutes(1));
+            Assert.Equal(new[] { "ws-5.7", "ws-1.4" }, lanes.Select(h => h.WorkItemId));
+            Assert.Equal(new[] { "ws-5.7|C:\\opa|" + T0.ToString("O"), "ws-1.4|C:\\dsh|" + T0.AddSeconds(23).ToString("O") }, LanesIn(path));
+
+            ended.Add(1);
+            Assert.Equal(new[] { "ws-1.4" }, slot.Refresh(IsDone, T0.AddMinutes(2)).Select(h => h.WorkItemId));
+            Assert.Equal(new[] { "ws-1.4|C:\\dsh|" + T0.AddSeconds(23).ToString("O") }, LanesIn(path));
+            Assert.Empty(GatesIn(path));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private static List<string> LanesIn(string path)
+    {
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+        return doc.RootElement.GetProperty("lanes").EnumerateArray()
+            .Select(g => g.GetProperty("workItemId").GetString() + "|" + g.GetProperty("workspace").GetString() + "|" + g.GetProperty("since").GetDateTimeOffset().ToString("O"))
+            .ToList();
+    }
+
     private static List<string> GatesIn(string path)
     {
         using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
