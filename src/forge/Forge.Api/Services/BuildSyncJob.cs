@@ -518,9 +518,129 @@ public sealed class BuildSyncJob : BackgroundService
             }
         }
 
-        // 5) Enqueue a build-fix row OR route to blocked.
+        // 5) No build-fix when nobody should act on the failure: the stage is
+        //    stalled, or every failed job also fails on the PR's base branch.
+        var skipReason = await this.FindBuildFixSkipReasonAsync(buildRow, stages, runner, repo, c, ct);
+        if (skipReason is not null)
+        {
+            this.logger.LogInformation(
+                "No build-fix for build {BuildId} (PR {PrId}, work item {WorkItemId}): {Reason}",
+                buildId, c.PrId, c.WorkItemId, skipReason.Detail);
+            await this.hub.Clients.All.SendAsync("task.build-fix-skipped",
+                new { workItemId = c.WorkItemId, prId = c.PrId, buildId, reason = skipReason.Code, detail = skipReason.Detail }, ct);
+            return;
+        }
+
+        // 6) Enqueue a build-fix row OR route to blocked.
         await this.RouteToQueueAsync(buildId, c.PrId, c.WorkItemId, runner.Provider, parsedAny, ct);
     }
+
+    /// <summary>
+    /// Why a failed PR build gets no build-fix run, or null when it should get
+    /// one. Observed 2026-12-11 on harness stage 6.2-e2e (PR opa-net#158): three
+    /// <c>e2e-compose</c> jobs failed, the same jobs failed on every recent main
+    /// run, and the stage was stalled waiting on the operator, yet a build-fix
+    /// was queued for it and ran against the stalled worktree.
+    /// <list type="bullet">
+    /// <item>A stalled stage waits on the operator; a build-fix would push to its
+    /// branch underneath the operator's Retry.</item>
+    /// <item>A job that also fails on the base branch is not this PR's failure,
+    /// and the PR's author cannot fix it on the PR's branch.</item>
+    /// </list>
+    /// </summary>
+    internal async Task<BuildFixSkip?> FindBuildFixSkipReasonAsync(
+        BuildRow build, IReadOnlyList<BuildStageSnapshot> failedStages, IBuildSyncRunner runner, RepoRow repo,
+        BuildSweepCandidate c, CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(c.WorkItemId)) return null;
+
+        string? baseBranch;
+        using (var scope = this.scopeFactory.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            if (await IsStageStalledAsync(db, c.WorkItemId, ct))
+            {
+                return new BuildFixSkip(
+                    "build-fix.stage_stalled",
+                    $"stage {c.WorkItemId} is stalled; the operator's Retry owns its next change");
+            }
+
+            baseBranch = await db.Prs.AsNoTracking()
+                .Where(p => p.Id == c.PrId)
+                .Select(p => p.Base)
+                .FirstOrDefaultAsync(ct);
+        }
+
+        var failedNames = failedStages
+            .Select(s => s.StageName)
+            .Where(n => !string.IsNullOrWhiteSpace(n))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        var baseRun = await FindSameFailuresOnBaseAsync(runner, repo, baseBranch, build, failedNames, this.logger, ct);
+        return baseRun is null
+            ? null
+            : new BuildFixSkip(
+                "build-fix.fails_on_base",
+                $"{string.Join(", ", failedNames)} also failed on {baseBranch} (run {baseRun.ProviderBuildId}, {baseRun.WebUrl})");
+    }
+
+    /// <summary>True when the work item is a workstream (stage) that is stalled.</summary>
+    internal static Task<bool> IsStageStalledAsync(ProductDbContext db, string workItemId, CancellationToken ct)
+        => db.Workstreams.AsNoTracking().AnyAsync(w => w.Id == workItemId && w.Status == "stalled", ct);
+
+    /// <summary>
+    /// The base branch's latest finished run of the same pipeline when it
+    /// failed every job in <paramref name="failedStageNames"/>; otherwise null.
+    /// Anything unknown (no base branch, no failed job names, no finished base
+    /// run, the provider call failing) returns null, so the build-fix runs.
+    /// </summary>
+    internal static async Task<BuildSyncSnapshot?> FindSameFailuresOnBaseAsync(
+        IBuildSyncRunner runner, RepoRow repo, string? baseBranch, BuildRow build,
+        IReadOnlyCollection<string> failedStageNames, ILogger? logger, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(baseBranch) || failedStageNames.Count == 0) return null;
+        if (string.Equals(baseBranch, build.Branch, StringComparison.Ordinal)) return null;
+
+        try
+        {
+            var runs = await runner.ListBuildsForBranchAsync(repo, baseBranch, ct);
+            var latest = LatestFinishedRun(runs, build.PipelineId, build.PipelineName, build.ProviderBuildId);
+            if (latest is null || latest.State is not ("failed" or "partially-succeeded")) return null;
+
+            var baseFailed = (await runner.FetchStageDetailAsync(repo, latest.ProviderBuildId, ct))
+                .Select(s => s.StageName)
+                .ToHashSet(StringComparer.Ordinal);
+            return failedStageNames.All(baseFailed.Contains) ? latest : null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger?.LogWarning(ex,
+                "Could not compare build {BuildId}'s failures with base branch {Base}; the build-fix runs.",
+                build.Id, baseBranch);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The most recent run of the same pipeline that reached a verdict
+    /// (succeeded, failed or partially succeeded). Cancelled and unfinished
+    /// runs say nothing about the jobs, so they are passed over.
+    /// </summary>
+    internal static BuildSyncSnapshot? LatestFinishedRun(
+        IEnumerable<BuildSyncSnapshot> runs, string? pipelineId, string? pipelineName, string excludeBuildId)
+    {
+        return runs
+            .Where(r => !string.Equals(r.ProviderBuildId, excludeBuildId, StringComparison.Ordinal))
+            .Where(r => !string.IsNullOrEmpty(pipelineId)
+                ? string.Equals(r.PipelineId, pipelineId, StringComparison.Ordinal)
+                : !string.IsNullOrEmpty(pipelineName) && string.Equals(r.PipelineName, pipelineName, StringComparison.Ordinal))
+            .Where(r => r.State is "succeeded" or "failed" or "partially-succeeded")
+            .OrderByDescending(r => r.StartedAt ?? string.Empty, StringComparer.Ordinal)
+            .FirstOrDefault();
+    }
+
+    /// <summary>Why a failed build gets no build-fix: a stable code and a readable detail.</summary>
+    internal sealed record BuildFixSkip(string Code, string Detail);
 
     private async Task RouteToQueueAsync(
         long buildId, string prId, string? workItemId, string provider, bool parsed, CancellationToken ct)
