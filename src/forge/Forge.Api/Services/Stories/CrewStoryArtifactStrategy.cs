@@ -5908,6 +5908,25 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         var workspace = await this.git.EnsureWorktreeAsync(repo, workstream.Branch, baseBranch, ct, worktreeSlug: worktreeSlug);
         var agentId = ParseAgentsList(workstream.AgentsJson).FirstOrDefault();
 
+        // Test the branch with the current base merged in, as the post-pass
+        // gate does (refreshBaseBeforePostPassGate). Without it the gate ran on
+        // the base the branch last saw: harness:IMPLEMENT-E2E-USING- stages H2
+        // and H4 (2026-12-10) timed out three times each on an E2E suite that
+        // main had already made opt-in, and stalled.
+        var baseMerged = await MergeBaseBeforePreMergeGateAsync(
+            this.git, repo, workstream.Id, workstream.Branch, baseBranch, this.logger, ct);
+        if (baseMerged is not null)
+        {
+            await this.taskChannel.EmitAsync(workstream.Id, "task.gate.base-refresh", new
+            {
+                iter = 0,
+                stage = "pre-merge",
+                branch = workstream.Branch,
+                baseBranch,
+                merged = baseMerged,
+            }, ct: ct);
+        }
+
         // The same chain, commands and budgets as the impl path's post-pass
         // gate (ProduceWorkstreamChangesAsync), on the branch as it will merge.
         var failure = await this.RunGateChainAsync(
@@ -5955,6 +5974,54 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             FailuresOutsideChange = outside,
             FailedTestDirs = failedDirs,
         };
+    }
+
+    /// <summary>
+    /// Merges the current <c>origin/{baseBranch}</c> into the workstream's
+    /// branch before its pre-merge gates run, and pushes the merge, so the
+    /// gates test what the PR will merge. A clean merge only
+    /// (<c>force: false</c>): a real conflict aborts the merge and the gates
+    /// run on the branch as it is, as the post-pass gate does. A git error is
+    /// logged and treated as a failed merge, so a broken fetch cannot keep
+    /// the gates from running.
+    /// </summary>
+    /// <param name="git">The git operations.</param>
+    /// <param name="repo">The workstream's repo; null when it has none.</param>
+    /// <param name="workstreamId">The workstream, for the log.</param>
+    /// <param name="branch">The workstream's branch.</param>
+    /// <param name="baseBranch">The branch the PR merges into.</param>
+    /// <param name="logger">Optional logger.</param>
+    /// <param name="ct">Cancellation.</param>
+    /// <returns>
+    /// True when the branch holds the current base (merged now, or already);
+    /// false when the merge conflicted or failed; null when there is no repo,
+    /// branch or base to merge.
+    /// </returns>
+    internal static async Task<bool?> MergeBaseBeforePreMergeGateAsync(
+        IStoryGitOps git,
+        RepoRow? repo,
+        string workstreamId,
+        string? branch,
+        string? baseBranch,
+        ILogger? logger,
+        CancellationToken ct)
+    {
+        if (repo is null || string.IsNullOrWhiteSpace(branch) || string.IsNullOrWhiteSpace(baseBranch))
+        {
+            return null;
+        }
+
+        try
+        {
+            return await git.MergeUpstreamIntoBranchAsync(repo, branch, baseBranch, force: false, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger?.LogWarning(ex,
+                "Pre-merge base merge failed for {WsId} (branch {Branch} <- {Base}); the gates run on the branch as it is.",
+                workstreamId, branch, baseBranch);
+            return false;
+        }
     }
 
     /// <summary>
