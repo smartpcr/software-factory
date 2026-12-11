@@ -6927,7 +6927,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         A machine-holding lane shares this machine with other stages'
         build and test gates. From the moment the declaration names a
         running job, a gate chain about to start waits for your jobs to end
-        (for up to 45 minutes), but gate chains that already started keep
+        (for up to 180 minutes), but gate chains that already started keep
         running. Other stages' machine-holding lanes are not stopped either.
         So start each such lane from a runner script whose pid you declare,
         and have the runner first wait on `{{MachineLaneSlot.StatusPath}}`
@@ -6938,7 +6938,8 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
            minutes; then
         2. until its `gates` list is empty and no `lanes` entry of another
            workspace has a `since` earlier than your own entry's (without
-           your entry, every other entry counts), for at most 90 minutes.
+           your entry, every other entry counts), for at most 180 minutes,
+           since a Windows lane alone runs for over two hours.
         Stages queue for the machine in the order they declared, so never
         wait for an entry that declared after you. Log how long the runner
         waited, and for whom, before it starts the lane, and leave room for
@@ -12409,8 +12410,12 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// the machine-wide lane slot, and its own gates wait for those lanes, until the
     /// declaration's limit (<c>Forge:LaneSlot:HoldOwnGates=false</c> lets them run
     /// beside the lanes). Then, while another stage holds the slot, wait for its lanes
-    /// to end, for at most <c>Forge:LaneSlot:MaxGateWaitMinutes</c> (default 45), then
+    /// to end, for at most <c>Forge:LaneSlot:MaxGateWaitMinutes</c> (default 180), then
     /// run anyway. <c>Forge:LaneSlot:Enabled=false</c> turns both waits off.
+    /// <para>The default was 45 minutes until 2026-12-11. A Windows harness-gate lane
+    /// runs for about 143 minutes, so a gate chain gave up waiting part-way through
+    /// another stage's lane and ran beside it, which is the load that fails the
+    /// lane's load-sensitive tests.</para>
     /// <para>harness:DSH-M5 stage 1.4 (2026-12-10): its own build and test gates ran
     /// 5:44-6:16 AM Pacific beside its Windows lane's test gate on the same commit, and
     /// both failed in load-sensitive tests. The lanes run every gate on that commit
@@ -12432,7 +12437,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             if (this.LaneSlot.ClaimFromWorkspace(workItemId, workspace, IsDone, DateTimeOffset.UtcNow)) return;
         }
 
-        var maxWait = TimeSpan.FromMinutes(Math.Max(0, this.config.GetValue<double?>("Forge:LaneSlot:MaxGateWaitMinutes") ?? 45));
+        var maxWait = TimeSpan.FromMinutes(Math.Max(0, this.config.GetValue<double?>("Forge:LaneSlot:MaxGateWaitMinutes") ?? 180));
         var outcome = await this.LaneSlot.WaitForOthersAsync(
             workItemId,
             IsDone,
