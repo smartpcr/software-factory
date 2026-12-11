@@ -53,8 +53,8 @@ public sealed class MachineLaneSlot
     private readonly ConcurrentDictionary<string, string> workspaces = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, RunningGates> gates = new(StringComparer.Ordinal);
     private readonly Func<string, BackgroundWait?> readDeclaration;
-    private readonly string? statusPath;
     private readonly object statusLock = new();
+    private string? statusPath;
 
     /// <summary>Initializes a new instance of the <see cref="MachineLaneSlot"/> class.</summary>
     /// <param name="statusPath">Where the running gate chains are published; null publishes nothing.</param>
@@ -74,8 +74,19 @@ public sealed class MachineLaneSlot
     public static string StatusPath { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Forge", "running-gates.json");
 
-    /// <summary>Gets the slot every stage on this Forge host shares.</summary>
-    public static MachineLaneSlot Shared { get; } = new(StatusPath);
+    /// <summary>
+    /// Gets the slot every stage on this Forge host shares. It publishes nothing
+    /// until the host calls <see cref="PublishTo"/>, so a test process that builds
+    /// a strategy never overwrites the running host's status file.
+    /// </summary>
+    public static MachineLaneSlot Shared { get; } = new();
+
+    /// <summary>Publishes the running gate chains to <paramref name="path"/> from now on, starting with the current list.</summary>
+    public void PublishTo(string path)
+    {
+        this.statusPath = path;
+        this.Publish(DateTimeOffset.UtcNow);
+    }
 
     /// <summary>
     /// Remembers that <paramref name="workItemId"/> works in <paramref name="workspace"/>,

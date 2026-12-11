@@ -548,6 +548,10 @@ builder.Services.AddSingleton<Forge.Api.Realtime.TaskChannel>();
 // Phase 16.8 — worktree change feed (one FileSystemWatcher per active workstream).
 builder.Services.AddSingleton<Forge.Api.Services.WorktreeChangeFeed>();
 if (enableBackground) builder.Services.AddHostedService(sp => sp.GetRequiredService<Forge.Api.Services.WorktreeChangeFeed>());
+// The machine-wide lane slot publishes the gate chains this host runs, so an
+// agent's lane runner can wait for them (MachineLaneSlot.StatusPath). Only the
+// real host publishes: a test host would overwrite the live file.
+if (enableBackground) Forge.Api.Services.Stories.MachineLaneSlot.Shared.PublishTo(Forge.Api.Services.Stories.MachineLaneSlot.StatusPath);
 // Phase 16.3 — auto-delegation hosted service (lead → crew, ≤10 s p95).
 builder.Services.AddSingleton<Forge.Api.Services.LeadAutoDispatcher>();
 if (enableBackground) builder.Services.AddHostedService(sp => sp.GetRequiredService<Forge.Api.Services.LeadAutoDispatcher>());

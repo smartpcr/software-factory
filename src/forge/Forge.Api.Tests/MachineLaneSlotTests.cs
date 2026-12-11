@@ -204,7 +204,12 @@ public sealed class MachineLaneSlotTests
         var path = Path.Combine(dir, "Forge", "running-gates.json");
         try
         {
-            var slot = new MachineLaneSlot(path);
+            // Silent until the host turns publishing on, so a test process never
+            // overwrites the running host's file.
+            var slot = new MachineLaneSlot();
+            slot.EnterGates("ws-early", "iter-1", T0).Dispose();
+            Assert.False(File.Exists(path));
+            slot.PublishTo(path);
             Assert.Empty(GatesIn(path));
 
             var opa = slot.EnterGates("ws-opa-h4", "post-pass", T0);
