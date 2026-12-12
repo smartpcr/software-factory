@@ -2277,6 +2277,74 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             runTestsElevated: runTestsElevated);
 
     /// <summary>
+    /// Saves a finished generator turn with the worktree's content tree
+    /// (<see cref="GeneratorCheckpoint"/>). Best-effort: a failure only means a
+    /// restart before the evaluator runs the generator again.
+    /// </summary>
+    private async Task SaveGeneratorCheckpointAsync(
+        string workItemId, string workspace, GeneratorCheckpoint.State state, CancellationToken ct)
+    {
+        try
+        {
+            var tree = await WorktreeContentTree.TreeAsync(workspace, ct);
+            if (tree is null)
+            {
+                return;
+            }
+
+            using var scope = this.scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            await GeneratorCheckpoint.SaveAsync(db, workItemId, state with { Tree = tree }, DateTimeOffset.UtcNow, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            this.logger?.LogWarning(ex,
+                "{WorkItemId} iter {Iter}: could not save the generator checkpoint; a restart before the evaluator re-runs the generator.",
+                workItemId, state.Iter);
+        }
+    }
+
+    /// <summary>
+    /// The saved generator turn for <paramref name="iter"/> when one may be
+    /// graded instead of running the generator (<see cref="GeneratorCheckpoint"/>),
+    /// with a <see cref="GeneratorCheckpoint.ReplayedKind"/> event; otherwise null.
+    /// </summary>
+    private async Task<GeneratorCheckpoint.Saved?> TryReplayGeneratorCheckpointAsync(
+        string workItemId, string workspace, int iter, string genAgentId, string crewId, CancellationToken ct)
+    {
+        try
+        {
+            GeneratorCheckpoint.Saved? saved;
+            using (var scope = this.scopeFactory.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+                saved = await GeneratorCheckpoint.FindAsync(db, workItemId, iter, genAgentId, DateTimeOffset.UtcNow, ct);
+            }
+
+            if (saved is null || !await GeneratorCheckpoint.WorktreeMatchesAsync(workspace, saved.State.Tree!, ct))
+            {
+                return null;
+            }
+
+            await this.taskChannel.EmitAsync(workItemId, GeneratorCheckpoint.ReplayedKind, new
+            {
+                iter,
+                savedAt = saved.At,
+                costUsd = saved.State.Output.CostUsd,
+                note = "This iteration's generator turn finished before Forge.Api stopped, and the worktree still holds its work, so the turn is graded instead of run again.",
+            }, agentId: genAgentId, crewId: crewId, ct: ct);
+            return saved;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            this.logger?.LogWarning(ex,
+                "{WorkItemId} iter {Iter}: could not read the generator checkpoint; running the generator.",
+                workItemId, iter);
+            return null;
+        }
+    }
+
+    /// <summary>
     /// True, after a <c>task.gate.skipped-records-only</c> event, when everything
     /// changed in <paramref name="workspace"/> since <paramref name="lastGreenSha"/>
     /// (the HEAD the last green per-iter chain ran on) is a record:
@@ -9064,7 +9132,19 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 }
             }
 
-            var baseMergeNote = iter > 1 && !string.IsNullOrWhiteSpace(iterationBaseBranch)
+            // A turn that finished, committed and passed its gates before a
+            // Forge.Api restart is graded, not run again. Checked before the
+            // base merge, which would move the worktree off the turn's content.
+            if (isImplPhase && await this.TryReplayGeneratorCheckpointAsync(workItemId, workspace, iter, genAgentId, crew.Id, iterCt) is { } replay)
+            {
+                lastGateFailure = null;
+                consecutiveGateFailure = 0;
+                lastGreenGateSha = replay.State.LastGreenGateSha;
+                steeringReadAt = replay.State.SteeringReadAt;
+                return replay.State.Output with { Replayed = true };
+            }
+
+            var baseMergeNote =iter > 1 && !string.IsNullOrWhiteSpace(iterationBaseBranch)
                 ? await this.MergeBaseAtIterationStartAsync(workItemId, workspace, iterationBaseBranch!, iter, genAgentId, crew.Id, iterCt)
                 : null;
 
@@ -10477,7 +10557,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 // changedCount == -1 → inconclusive, leave counter as-is.
             }
 
-            return new GeneratorRunOutput(
+            var genRun = new GeneratorRunOutput(
                 output.ToString(),
                 cost,
                 inTok,
@@ -10494,6 +10574,17 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 ReasoningText: reasoningTextFinal ?? (reasoningSb.Length > 0 ? reasoningSb.ToString() : null),
                     Model: genContext.Model,
                     Provider: genContext.Backend.ToString().ToLowerInvariant());
+
+            // A finished turn whose gates did not fail is saved before its
+            // evaluator runs, so a restart grades it instead of re-running it.
+            // A failed gate is not saved: its failure lives only in this run.
+            if (isImplPhase && failureReason is null && lastGateFailure is null)
+            {
+                await this.SaveGeneratorCheckpointAsync(
+                    workItemId, workspace, new GeneratorCheckpoint.State(iter, genAgentId, Tree: null, lastGreenGateSha, steeringReadAt, genRun), iterCt);
+            }
+
+            return genRun;
             }
             finally
             {

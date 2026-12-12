@@ -234,7 +234,14 @@ public sealed record GeneratorRunOutput(
     /// (test fakes); the ledger then stores an empty string.
     /// </summary>
     string? Model = null,
-    string? Provider = null);
+    string? Provider = null,
+    /// <summary>
+    /// True when this output is a turn an earlier Forge.Api process ran and
+    /// saved before its evaluator (<see cref="Stories.GeneratorCheckpoint"/>).
+    /// Its cost already went to the usage ledger when it ran, so the loop
+    /// does not write it again; the deliverable row still carries it.
+    /// </summary>
+    bool Replayed = false);
 
 /// <summary>
 /// Phase 65 — per-iter commit snapshot captured by the producer right
@@ -1288,7 +1295,12 @@ public sealed class DeliverableLoop : IDeliverableLoop
 
             // (a) generator
             var gen = await request.Generator(iter, iterPrelude, ct);
-            await this.WriteUsageAsync(request.WorkItemId, request.GeneratorAgentId, request.CrewId, "generator", gen.CostUsd, gen.InputTokens, gen.OutputTokens, gen.TurnSamplesJson, gen.CacheReadTokens, gen.CacheWriteTokens, gen.ReasoningTokens, gen.ConversationTokens, gen.Model, gen.Provider, ct);
+
+            // A replayed turn's usage was written by the process that ran it.
+            if (!gen.Replayed)
+            {
+                await this.WriteUsageAsync(request.WorkItemId, request.GeneratorAgentId, request.CrewId, "generator", gen.CostUsd, gen.InputTokens, gen.OutputTokens, gen.TurnSamplesJson, gen.CacheReadTokens, gen.CacheWriteTokens, gen.ReasoningTokens, gen.ConversationTokens, gen.Model, gen.Provider, ct);
+            }
 
             // 2026-05-13 root-cause fix — when the underlying agent
             // invocation aborted (per-task max-turns cap, hard timeout,
