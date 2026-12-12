@@ -8994,6 +8994,10 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // so a stale failure doesn't haunt the prompt forever once the
         // agent fixes it.
         GateFailure? lastGateFailure = null;
+        // Why Forge ignored the generator's .forge/waiting.json last turn (it did
+        // not parse, or named no usable job), shown at the top of the next prompt
+        // so the agent can fix the declaration. Null when there is nothing to say.
+        string? waitingDeclarationNote = null;
         // The HEAD the last green per-iter gate chain ran on, in this run. An
         // iteration whose changes since it are only records skips its gates
         // (RecordsOnlyGateSkip); null until a chain passes, and after a failure.
@@ -9190,8 +9194,11 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             var priorNotesBlock = await ReadPriorIterNotesAsync(workspace, iterCt);
             var hasPriorNotes = !string.IsNullOrEmpty(priorNotesBlock);
 
+            var waitingNote = waitingDeclarationNote;
+            waitingDeclarationNote = null;
+
             if (string.IsNullOrEmpty(decisionPinsBlock) && !hasPriorNotes && !hasGateFeedback && !hasEvalFeedback
-                && string.IsNullOrEmpty(baseMergeNote))
+                && string.IsNullOrEmpty(baseMergeNote) && string.IsNullOrEmpty(waitingNote))
             {
                 iterPrompt = generatorPrompt;
             }
@@ -9211,6 +9218,11 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 if (!string.IsNullOrEmpty(baseMergeNote))
                 {
                     sb.AppendLine(baseMergeNote);
+                    sb.AppendLine();
+                }
+                if (!string.IsNullOrEmpty(waitingNote))
+                {
+                    sb.AppendLine(waitingNote);
                     sb.AppendLine();
                 }
                 if (hasPriorNotes)
@@ -10057,6 +10069,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             // agent that has stopped producing diffs. Only fires for
             // `impl:` phaseTags; plan/decompose/qa/review-fix workspaces
             // aren't git worktrees.
+            var backgroundHoldChecked = false;
             if (isImplPhase)
             {
                 int changedCount;
@@ -10083,9 +10096,19 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 // work, not stuck: it neither extends nor resets the streak.
                 // Nor does a turn that declared background work still running
                 // in .forge/waiting.json: Forge holds the next iteration until
-                // that work ends (see BackgroundWait).
-                if (changedCount == 0 && !endedWhileWaiting
-                    && !await this.HoldOnDeclaredBackgroundWorkAsync(workItemId, iter, workspace, genAgentId, crew.Id, iterCt))
+                // that work ends (see BackgroundWait). Every other turn is held
+                // after its commit, before the evaluator (below).
+                var heldOnZeroChange = false;
+                if (BackgroundHoldPointFor(changedCount, endedWhileWaiting) == BackgroundHoldPoint.ZeroChange)
+                {
+                    backgroundHoldChecked = true;
+                    var zeroChangeHold = await this.HoldOnDeclaredBackgroundWorkAsync(
+                        workItemId, iter, workspace, genAgentId, crew.Id, changedNothing: true, iterCt);
+                    heldOnZeroChange = zeroChangeHold.Held;
+                    waitingDeclarationNote = zeroChangeHold.AgentNote;
+                }
+
+                if (changedCount == 0 && !endedWhileWaiting && !heldOnZeroChange)
                 {
                     consecutiveNoChange++;
                     await this.taskChannel.EmitAsync(workItemId, "task.no-progress.detected", new
@@ -10555,6 +10578,22 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     }
                 }
                 // changedCount == -1 → inconclusive, leave counter as-is.
+            }
+
+            // A turn that changed files, or that the wait-only guard or its budget
+            // ended, may still have started work it declared in .forge/waiting.json
+            // (a full E2E run, a lane). Hold here, after the iteration's commit and
+            // before the evaluator, until that work ends: an evaluator that grades
+            // while the run is still writing its evidence sees no evidence, and its
+            // own test runs collide with the running one (file locks, load).
+            // harness:IMPLEMENT-E2E-USING stage 3.7-e2e, 2026-12-12: iterations 1-3
+            // each started a ~60-minute full E2E run that outlived the turn, and
+            // each was graded 78 while the run was still going.
+            if (isImplPhase && !backgroundHoldChecked)
+            {
+                var evaluatorHold = await this.HoldOnDeclaredBackgroundWorkAsync(
+                    workItemId, iter, workspace, genAgentId, crew.Id, changedNothing: false, iterCt);
+                waitingDeclarationNote = evaluatorHold.AgentNote;
             }
 
             var genRun = new GeneratorRunOutput(
@@ -12746,39 +12785,92 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         }, agentId: agentId, crewId: crewId, ct: ct);
     }
 
+    /// <summary>Where a generator turn's declared background work is held.</summary>
+    internal enum BackgroundHoldPoint
+    {
+        /// <summary>
+        /// The turn changed no file and was not ended by the wait-only guard: the
+        /// hold decides whether the turn counts toward the no-progress stall.
+        /// </summary>
+        ZeroChange,
+
+        /// <summary>
+        /// Every other turn: held after the iteration's commit, before the
+        /// evaluator grades it.
+        /// </summary>
+        BeforeEvaluator,
+    }
+
     /// <summary>
-    /// For a turn that changed no file: when the generator declared background
-    /// work in <c>.forge/waiting.json</c> that is still running, hold here (no
-    /// agent runs) until it ends, and return true so the turn does not count
-    /// toward the zero-change stall. Returns false (the turn counts) when there
-    /// is no declaration, it does not parse, every job is already done, or the
-    /// hold reaches the declared limit.
+    /// Where the turn's declared background work is held. Every impl turn is held
+    /// at exactly one point, so a declaration still running when the turn ends is
+    /// never graded mid-run. <paramref name="changedCount"/> is -1 when git status
+    /// could not be read.
     /// </summary>
-    private async Task<bool> HoldOnDeclaredBackgroundWorkAsync(
-        string workItemId, int iter, string workspace, string? agentId, string crewId, CancellationToken ct)
+    internal static BackgroundHoldPoint BackgroundHoldPointFor(int changedCount, bool endedWhileWaiting)
+        => changedCount == 0 && !endedWhileWaiting ? BackgroundHoldPoint.ZeroChange : BackgroundHoldPoint.BeforeEvaluator;
+
+    /// <summary>
+    /// The note shown at the top of the generator's next prompt when Forge ignored
+    /// its <c>.forge/waiting.json</c>. Without it the agent never learns why its
+    /// declared run did not hold the iteration (2026-12-12: two declarations named
+    /// their jobs under <c>waiting</c> and <c>waitingFor</c>, not <c>jobs</c>).
+    /// </summary>
+    internal static string BuildInvalidWaitingNote(string error, bool changedNothing)
+    {
+        var consequence = changedNothing
+            ? "so your last turn counted toward the no-progress stop"
+            : "so the evaluator graded your last iteration without waiting for that work";
+        return $"""
+            ## Forge ignored your {BackgroundWait.RelativePath}
+            It did not parse: {error}. Forge held nothing, {consequence}. If you start
+            work that outlives your turn again, declare it with the schema in "Waiting
+            on long background work": top-level `reason`, optional `maxMinutes` and
+            `holdsMachine`, and a non-empty `jobs` array whose entries have `name` and a
+            `pid` or a `log` with `doneWhen`.
+            """;
+    }
+
+    /// <summary>Outcome of <see cref="HoldOnDeclaredBackgroundWorkAsync"/>.</summary>
+    /// <param name="Held">True when declared work was running and ended before the limit.</param>
+    /// <param name="AgentNote">The note for the generator's next prompt, or null.</param>
+    private readonly record struct BackgroundHoldResult(bool Held, string? AgentNote);
+
+    /// <summary>
+    /// When the generator declared background work in <c>.forge/waiting.json</c>
+    /// that is still running, hold here (no agent runs) until it ends.
+    /// <para>For a turn that changed no file (<paramref name="changedNothing"/>),
+    /// <c>Held</c> = true means the turn does not count toward the zero-change
+    /// stall. For every other turn the hold keeps the evaluator from grading the
+    /// iteration while that work still runs. Nothing is held when there is no
+    /// declaration, it does not parse (the result then carries a note for the
+    /// agent), every job is already done, or the declared limit has passed.</para>
+    /// </summary>
+    private async Task<BackgroundHoldResult> HoldOnDeclaredBackgroundWorkAsync(
+        string workItemId, int iter, string workspace, string? agentId, string crewId, bool changedNothing, CancellationToken ct)
     {
         var wait = BackgroundWait.Read(workspace, out var error);
         if (wait is null)
         {
-            if (error is not null)
-            {
-                await this.taskChannel.EmitAsync(workItemId, "task.waiting.invalid", new
-                {
-                    iter,
-                    error,
-                    note = $"{BackgroundWait.RelativePath} was ignored, so this turn counts toward the no-progress stall.",
-                }, agentId: agentId, crewId: crewId, ct: ct);
-            }
+            if (error is null) return new BackgroundHoldResult(false, null);
 
-            return false;
+            await this.taskChannel.EmitAsync(workItemId, "task.waiting.invalid", new
+            {
+                iter,
+                error,
+                note = changedNothing
+                    ? $"{BackgroundWait.RelativePath} was ignored, so this turn counts toward the no-progress stall."
+                    : $"{BackgroundWait.RelativePath} was ignored, so the evaluator grades this iteration without waiting.",
+            }, agentId: agentId, crewId: crewId, ct: ct);
+            return new BackgroundHoldResult(false, BuildInvalidWaitingNote(error, changedNothing));
         }
 
         bool IsDone(BackgroundJob j) => BackgroundWait.IsDone(j, BackgroundWait.ProcessAlive, BackgroundWait.ReadLogTail);
         var running = wait.Jobs.Where(j => !IsDone(j)).Select(j => j.Name).ToList();
         if (running.Count == 0 || DateTimeOffset.UtcNow >= wait.Deadline)
         {
-            // Stale: the agent ended a turn with nothing running and nothing changed.
-            return false;
+            // Stale: nothing declared is still running, or the limit passed.
+            return new BackgroundHoldResult(false, null);
         }
 
         // The held lanes also hold the machine: other stages' gates wait for them.
@@ -12790,7 +12882,10 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             reason = wait.Reason,
             running,
             deadline = wait.Deadline,
-            note = "The agent changed nothing and is waiting on background work it declared, so Forge holds the next iteration until that work ends.",
+            beforeEvaluator = !changedNothing,
+            note = changedNothing
+                ? "The agent changed nothing and is waiting on background work it declared, so Forge holds the next iteration until that work ends."
+                : "The agent's turn ended while background work it declared is still running, so Forge holds the evaluator until that work ends.",
         }, agentId: agentId, crewId: crewId, ct: ct);
 
         var outcome = await this.HoldReportingProgressAsync(workItemId, iter, wait, IsDone, agentId, crewId, ct);
@@ -12806,7 +12901,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         this.logger?.LogInformation(
             "Background wait for {WorkItem} iter {Iter} ended after {Waited:g} (timed out: {TimedOut}).",
             workItemId, iter, outcome.Waited, outcome.TimedOut);
-        return !outcome.TimedOut;
+        return new BackgroundHoldResult(!outcome.TimedOut, null);
     }
 
     /// archived working-notes history so the next iter's prompt sees
