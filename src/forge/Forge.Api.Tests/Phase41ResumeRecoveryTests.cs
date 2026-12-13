@@ -7,6 +7,7 @@
 namespace Forge.Api.Tests;
 
 using System.Net.Http.Json;
+using Forge.Api.Endpoints;
 using Forge.Api.Persistence;
 using Forge.Api.Services.Stories;
 using Forge.Api.Tests.Infrastructure;
@@ -168,8 +169,82 @@ public class Phase41ResumeRecoveryTests
         Assert.Empty(ours);
     }
 
+    /// <summary>
+    /// A Resume or Retry from the story view starts its drive in the background, where
+    /// the request's product is gone by the time most of the drive runs. The drive must
+    /// open the story's product DB anyway: a Retry of harness:IMPLEMENT-E2E-USING
+    /// implementation-plan.md (2026-12-12 21:35) opened the control DB, replayed a stale
+    /// pass it found there, and left the stage's plan revision stopped.
+    /// </summary>
+    [Fact]
+    public async Task ResumeStartedWithoutAProduct_RunsUnderTheStorysProduct()
+    {
+        DeterministicStoryArtifactStrategy.Reset();
+        var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot DI */ }
+
+        const string storyId = "p:WI-41010";
+        const string spawnId = "spawn-p-WI-41010";
+        await SeedStoryAndSpawnAsync(f, storyId, spawnId);
+        Assert.Null(ProductDbContextFactory.CurrentAsyncLocalSlug);
+
+        var scopes = f.Services.GetRequiredService<IServiceScopeFactory>();
+        var strategy = f.Services.GetRequiredService<IStoryArtifactStrategy>();
+        await Task.Run(() => StoriesEndpoints.RunResumeWithCleanupAsync(
+            scopes, strategy, spawnId, storyId, "architecture", CancellationToken.None));
+
+        Assert.True(DeterministicStoryArtifactStrategy.ResumedUnderSlug.TryGetValue($"{spawnId}:architecture", out var slug),
+            "The resume did not reach the strategy.");
+        Assert.Equal("p", slug);
+    }
+
+    /// <summary>
+    /// Boot recovery reads every product's DB, where markers were left for months while
+    /// it read only the control DB: on spawns that finished or were paused, and under a
+    /// workstream id that is not a plan doc. Re-firing those would restart work nobody
+    /// waits for, so they are left (and logged); only a plan doc of an active spawn runs.
+    /// </summary>
+    [Fact]
+    public async Task BootRecovery_ResumesOnlyPlanDocsOfActiveSpawns()
+    {
+        DeterministicStoryArtifactStrategy.Reset();
+        var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot DI */ }
+
+        await SeedStoryAndSpawnAsync(f, "WI-41011", "spawn-WI-41011", StorySpawnPhases.Done);
+        await SeedStoryAndSpawnAsync(f, "WI-41012", "spawn-WI-41012", StorySpawnPhases.Paused);
+        await SeedStoryAndSpawnAsync(f, "WI-41013", "spawn-WI-41013");
+        using (var scope = f.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            (await db.StorySpawns.FirstAsync(s => s.Id == "spawn-WI-41011")).ResumePendingJson = "[\"architecture\"]";
+            (await db.StorySpawns.FirstAsync(s => s.Id == "spawn-WI-41012")).ResumePendingJson = "[\"tech-spec\"]";
+            (await db.StorySpawns.FirstAsync(s => s.Id == "spawn-WI-41013")).ResumePendingJson = "[\"ws-wi-41013-stage\",\"architecture\"]";
+            await db.SaveChangesAsync();
+        }
+
+        var recovery = f.Services.GetRequiredService<StoryResumeRecoveryService>();
+        await recovery.SweepAsync(awaitCompletion: true, CancellationToken.None);
+
+        var ours = DeterministicStoryArtifactStrategy.Resumed.Keys
+            .Where(k => k.StartsWith("spawn-WI-4101", StringComparison.Ordinal))
+            .ToList();
+        Assert.Equal(new[] { "spawn-WI-41013:architecture" }, ours);
+
+        using (var scope = f.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            var markers = await db.StorySpawns.AsNoTracking()
+                .Where(s => s.Id.StartsWith("spawn-WI-4101"))
+                .ToDictionaryAsync(s => s.Id, s => s.ResumePendingJson);
+            Assert.Equal("[\"architecture\"]", markers["spawn-WI-41011"]);
+            Assert.Equal("[\"tech-spec\"]", markers["spawn-WI-41012"]);
+            Assert.Equal("[\"ws-wi-41013-stage\"]", markers["spawn-WI-41013"]);
+        }
+    }
+
     private static async Task SeedStoryAndSpawnAsync(
-        ForgeWebApplicationFactory f, string storyId, string spawnId)
+        ForgeWebApplicationFactory f, string storyId, string spawnId, string phase = StorySpawnPhases.Implement)
     {
         await f.SeedProductAsync();
         using var scope = f.Services.CreateScope();
@@ -194,7 +269,7 @@ public class Phase41ResumeRecoveryTests
                 StoryTitle = $"story {storyId}",
                 StoryDescription = "test",
                 StoryPoints = 5,
-                Phase = StorySpawnPhases.Implement,
+                Phase = phase,
                 CreatedAt = DateTimeOffset.UtcNow,
                 UpdatedAt = DateTimeOffset.UtcNow,
             });

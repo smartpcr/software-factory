@@ -183,6 +183,7 @@ public sealed class DeterministicStoryArtifactStrategy : IStoryArtifactStrategy
         // and clear it before the next setup.
         var bucket = $"{spawn.Id}:{key}";
         Resumed.AddOrUpdate(bucket, 1, (_, n) => n + 1);
+        ResumedUnderSlug[bucket] = ProductDbContextFactory.CurrentAsyncLocalSlug;
         // Phase 50 follow-up — record whether Restart vs ordinary Resume
         // invoked the strategy, so RestartBehaviorTests can assert that
         // POST /spawn/artifacts/{key}/restart actually plumbs the flag
@@ -243,10 +244,18 @@ public sealed class DeterministicStoryArtifactStrategy : IStoryArtifactStrategy
     /// </summary>
     public static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> ResumedWithRestartFromScratch = new();
 
+    /// <summary>
+    /// Test hook — the product slug each <see cref="ResumeSingleArtifactAsync"/> ran
+    /// under, keyed like <see cref="Resumed"/>: the slug the drive's DB scopes open.
+    /// Cleared by <see cref="Reset"/>.
+    /// </summary>
+    public static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string?> ResumedUnderSlug = new();
+
     public static void Reset()
     {
         Resumed.Clear();
         ResumedWithRestartFromScratch.Clear();
+        ResumedUnderSlug.Clear();
     }
 
     public Task<IReadOnlyList<DecompositionWorkstream>> ProduceDecompositionAsync(

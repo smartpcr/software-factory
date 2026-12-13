@@ -2908,6 +2908,13 @@ public static class StoriesEndpoints
         CancellationToken ct,
         bool restartFromScratch = false)
     {
+        // Every scope below opens the story's product DB only under its slug. Started by
+        // an HTTP handler, this runs after the request ended, when the request's slug is
+        // gone, so it opened the control DB instead: a Retry of harness:IMPLEMENT-E2E-USING
+        // implementation-plan.md (2026-12-12 21:35) replayed a stale pass it found there,
+        // ran nothing, and left the doc's resume marker set.
+        var slug = ProductSlugExtractor.FromStoryId(storyId);
+        using var slugScope = slug is null ? null : ProductDbContextFactory.PushAsyncLocalSlug(slug);
         try
         {
             using var scope = scopeFactory.CreateScope();

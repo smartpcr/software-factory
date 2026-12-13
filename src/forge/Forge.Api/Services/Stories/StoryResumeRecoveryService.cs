@@ -60,6 +60,77 @@ public sealed class StoryResumeRecoveryService : IHostedService
     /// </summary>
     public async Task SweepAsync(bool awaitCompletion, CancellationToken ct)
     {
+        // Each product's spawns live in its own {slug}.db, which a scope opens only under
+        // that product's slug; with none pushed it opens the control DB. This sweep read only
+        // that one, so it never found a product spawn's marker: the restart at 2026-12-12
+        // 18:47 ended iteration 88 of harness:IMPLEMENT-E2E-USING implementation-plan.md,
+        // and nothing resumed it although its marker was set. Read the control DB as before,
+        // then every product's.
+        var sources = new List<string?> { null };
+        using (var scope = this.scopeFactory.CreateScope())
+        {
+            var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
+            sources.AddRange(await control.Products.AsNoTracking()
+                .Where(p => p.Slug != null && p.Slug != string.Empty)
+                .Select(p => p.Slug!)
+                .ToListAsync(ct));
+        }
+
+        var pending = new List<(string SpawnId, string StoryId, string Key)>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var source in sources)
+        {
+            using var slugScope = source is null ? null : ProductDbContextFactory.PushAsyncLocalSlug(source);
+            foreach (var item in await this.CollectPendingAsync(ct))
+            {
+                if (seen.Add($"{item.SpawnId}\n{item.Key}"))
+                {
+                    pending.Add(item);
+                }
+            }
+        }
+
+        if (pending.Count == 0) return;
+        this.logger.LogInformation(
+            "Boot recovery: re-firing {Count} pending plan-doc Resume task(s).",
+            pending.Count);
+
+        var tasks = new List<Task>(pending.Count);
+        foreach (var (spawnId, storyId, key) in pending)
+        {
+            tasks.Add(Task.Run(async () =>
+            {
+                // Phase 73 — push the product slug onto the AsyncLocal
+                // stack BEFORE opening the resume DI scope so the
+                // strategy's ProductDbContext resolves against the
+                // correct per-product DB file (and not the
+                // CreateUnscoped() control-DB fallback). Slug derived
+                // from the story-id convention `{slug}:{STORY_KEY}`.
+                // Null slug (legacy story-id without colon) falls
+                // through to the unscoped path identically to the
+                // pre-Phase-73 behaviour.
+                using var slugScope = ProductDbContextFactory.PushAsyncLocalSlug(
+                    ProductSlugExtractor.FromStoryId(storyId));
+                using var scope = this.scopeFactory.CreateScope();
+                var strategy = scope.ServiceProvider.GetRequiredService<IStoryArtifactStrategy>();
+                await StoriesEndpoints.RunResumeWithCleanupAsync(
+                    this.scopeFactory, strategy, spawnId, storyId, key, CancellationToken.None);
+            }, ct));
+        }
+
+        if (awaitCompletion) await Task.WhenAll(tasks);
+    }
+
+    /// <summary>
+    /// The Resume markers to re-fire in the DB the ambient product slug opens. Clears the
+    /// markers of docs whose PR merged (Phase 68). Leaves, with a warning, the markers of
+    /// spawns that are done, paused or being deleted, and keys that are not plan docs:
+    /// once the sweep read the product DBs it found such markers left for months
+    /// (code-intelligence ENABLE-MCP and PR-INGESTER, done since June; local HTTP-MEMORY,
+    /// paused since May), and re-firing them would restart work nobody is waiting for.
+    /// </summary>
+    private async Task<List<(string SpawnId, string StoryId, string Key)>> CollectPendingAsync(CancellationToken ct)
+    {
         List<(string SpawnId, string StoryId, string Key)> pending;
         List<(string SpawnId, string Key, string PrId)> skippedMerged;
         using (var scope = this.scopeFactory.CreateScope())
@@ -75,6 +146,15 @@ public sealed class StoryResumeRecoveryService : IHostedService
             {
                 foreach (var key in StoriesEndpoints.ParseResumePending(row.ResumePendingJson))
                 {
+                    if (row.Phase is StorySpawnPhases.Done or StorySpawnPhases.Paused or StorySpawnPhases.Deleting
+                        || !PlanDocStateHelpers.PlanDocFileName.ContainsKey(key.ToLowerInvariant()))
+                    {
+                        this.logger.LogWarning(
+                            "Boot recovery: leaving the Resume marker {Key} of spawn {SpawnId} (phase {Phase}): only a plan doc of an active spawn is resumed.",
+                            key, row.Id, row.Phase);
+                        continue;
+                    }
+
                     // Phase 68 — skip merged plan-doc keys.
                     if (PlanDocStateHelpers.IsSequentialMode(row)
                         && PlanDocStateHelpers.PlanDocFileName.ContainsKey(key.ToLowerInvariant()))
@@ -126,34 +206,6 @@ public sealed class StoryResumeRecoveryService : IHostedService
             }
         }
 
-        if (pending.Count == 0) return;
-        this.logger.LogInformation(
-            "Boot recovery: re-firing {Count} pending plan-doc Resume task(s).",
-            pending.Count);
-
-        var tasks = new List<Task>(pending.Count);
-        foreach (var (spawnId, storyId, key) in pending)
-        {
-            tasks.Add(Task.Run(async () =>
-            {
-                // Phase 73 — push the product slug onto the AsyncLocal
-                // stack BEFORE opening the resume DI scope so the
-                // strategy's ProductDbContext resolves against the
-                // correct per-product DB file (and not the
-                // CreateUnscoped() control-DB fallback). Slug derived
-                // from the story-id convention `{slug}:{STORY_KEY}`.
-                // Null slug (legacy story-id without colon) falls
-                // through to the unscoped path identically to the
-                // pre-Phase-73 behaviour.
-                using var slugScope = ProductDbContextFactory.PushAsyncLocalSlug(
-                    ProductSlugExtractor.FromStoryId(storyId));
-                using var scope = this.scopeFactory.CreateScope();
-                var strategy = scope.ServiceProvider.GetRequiredService<IStoryArtifactStrategy>();
-                await StoriesEndpoints.RunResumeWithCleanupAsync(
-                    this.scopeFactory, strategy, spawnId, storyId, key, CancellationToken.None);
-            }, ct));
-        }
-
-        if (awaitCompletion) await Task.WhenAll(tasks);
+        return pending;
     }
 }

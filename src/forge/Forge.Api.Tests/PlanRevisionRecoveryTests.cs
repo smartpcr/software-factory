@@ -330,6 +330,56 @@ public sealed class PlanRevisionRecoveryTests
         Assert.Equal("""[["TZ","CL"]]""", SloppyReassignmentReconciler.AppendPriorPair("not json", "TZ", "CL"));
     }
 
+    /// <summary>
+    /// The restart at 2026-12-12 18:47 stopped iteration 88 of harness:IMPLEMENT-E2E-USING's
+    /// revised plan, whose PR was open and whose last row was parked on a question answered
+    /// a minute before. The orchestrator only waited on a doc with an open PR, so the stages
+    /// that needed the plan waited too. A revision that stopped short starts again; one that
+    /// is running, has a resume marker, waits for an answer or was stalled does not.
+    /// </summary>
+    [Fact]
+    public async Task A_Revision_A_Restart_Stopped_Is_Started_Again_But_Not_One_That_Waits()
+    {
+        using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot */ }
+        using var scope = f.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        const string SpawnId = "spawn-WI-stopped-short";
+        var docId = PlanGaps.DocWorkItemId(SpawnId);
+        var spawn = new StorySpawnRow { Id = SpawnId, StoryId = "WI-stopped-short", Phase = StorySpawnPhases.Implement };
+        var now = DateTimeOffset.UtcNow;
+        db.DeliverableQuestions.Add(new DeliverableQuestionRow
+        {
+            WorkItemId = docId, ExternalId = "escalation", Iter = 87, Kind = "choice", Text = "Which path?", CreatedAt = now,
+        });
+        await db.SaveChangesAsync();
+
+        var iterating = Deliverable(docId, 86, 88, "iterate", now);
+        var parked = Deliverable(docId, 87, 88, "stalled-questions", now);
+        Assert.True(await StorySpawnOrchestrator.RevisionStoppedShortAsync(db, spawn, docId, iterating, default));
+        Assert.False(await StorySpawnOrchestrator.RevisionStoppedShortAsync(db, spawn, docId, parked, default));
+        Assert.False(await StorySpawnOrchestrator.RevisionStoppedShortAsync(db, spawn, docId, Deliverable(docId, 87, 60, "stalled", now), default));
+        Assert.False(await StorySpawnOrchestrator.RevisionStoppedShortAsync(db, spawn, docId, Deliverable(docId, 87, 60, "sloppy", now), default));
+
+        var question = await db.DeliverableQuestions.SingleAsync(q => q.WorkItemId == docId);
+        question.Answer = "A";
+        question.AnsweredAt = now;
+        question.AnsweredBy = OpenQuestionAutoAnswer.Actor;
+        await db.SaveChangesAsync();
+        Assert.True(await StorySpawnOrchestrator.RevisionStoppedShortAsync(db, spawn, docId, parked, default));
+
+        spawn.ResumePendingJson = """["implementation-plan"]""";
+        Assert.False(await StorySpawnOrchestrator.RevisionStoppedShortAsync(db, spawn, docId, parked, default));
+        spawn.ResumePendingJson = null;
+
+        using (DeliverableLoop.TryReserveWorkItem(docId))
+        {
+            Assert.False(await StorySpawnOrchestrator.RevisionStoppedShortAsync(db, spawn, docId, iterating, default));
+        }
+
+        Assert.True(await StorySpawnOrchestrator.RevisionStoppedShortAsync(db, spawn, docId, iterating, default));
+    }
+
     [Fact]
     public void A_Plan_Doc_On_A_Workstream_Route_Is_Authorized_As_Its_Work_Item()
     {

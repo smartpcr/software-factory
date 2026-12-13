@@ -1804,39 +1804,7 @@ public sealed class StorySpawnOrchestrator
 
         if (entry.PrId is null)
         {
-            // A revision whose generator keeps failing before it can work waits
-            // between attempts instead of retrying (and spending an iteration) on
-            // every tick (PlanRevisionBackoff).
-            var docRows = await db.Deliverables.AsNoTracking()
-                .Where(d => d.WorkItemId == docId)
-                .Select(d => new DeliverableRow
-                {
-                    Iter = d.Iter,
-                    Verdict = d.Verdict,
-                    FailureKind = d.FailureKind,
-                    FailureReason = d.FailureReason,
-                    CreatedAt = d.CreatedAt,
-                })
-                .ToListAsync(ct);
-            var (failures, retryAt, lastReason) = PlanRevisionBackoff.Compute(docRows);
-            if (retryAt is { } holdUntil && DateTimeOffset.UtcNow < holdUntil)
-            {
-                var hold = PlanRevisionBackoff.HoldNote(failures, holdUntil, lastReason);
-                if (!string.Equals(fresh.LastError, hold, StringComparison.Ordinal))
-                {
-                    await PersistLastErrorAsync(control, db, spawn.Id, hold, hub, ct);
-                }
-
-                return false;
-            }
-
-            if (!this.StartWorkstreamRun(docId, "plan revision", () => this.RunPlanRevisionAsync(spawn.Id, docBranch, hub), out var wait))
-            {
-                return false;
-            }
-
-            await wait;
-            return true;
+            return await this.StartPlanRevisionRunAsync(control, db, hub, spawn, fresh, docId, docBranch, ct);
         }
 
         var pr = await db.Prs.AsNoTracking().FirstOrDefaultAsync(p => p.Id == entry.PrId, ct);
@@ -1871,8 +1839,11 @@ public sealed class StorySpawnOrchestrator
 
         if (!passed)
         {
-            // Still iterating, or parked on the operator's answers (the answer resumes it).
-            return false;
+            // Still iterating, or parked on the operator's answers (the answer resumes it),
+            // unless a restart stopped the run (RevisionStoppedShortAsync).
+            return latest is not null
+                && await RevisionStoppedShortAsync(db, fresh, docId, latest, ct)
+                && await this.StartPlanRevisionRunAsync(control, db, hub, spawn, fresh, docId, docBranch, ct);
         }
 
         // A revision that asks the operator something waits for the answer before it
@@ -2023,6 +1994,79 @@ public sealed class StorySpawnOrchestrator
         wi.ExecutionStatus = ExecutionStatuses.PendingReassign;
         wi.UpdatedAt = DateTimeOffset.UtcNow;
         await db.SaveChangesAsync(ct);
+    }
+
+    /// <summary>
+    /// True when the revision of the implementation plan <paramref name="docId"/>, whose PR
+    /// is open and whose <paramref name="latest"/> row did not pass, stopped without
+    /// finishing: no run holds the doc, no resume marker hands it to boot recovery, and
+    /// its last row iterates or was parked on questions that are all answered now. Such a
+    /// run has nothing else to start it again: a revision started by the orchestrator
+    /// leaves no resume marker, and once its PR is open the orchestrator only waited.
+    /// The restart at 2026-12-12 18:47 stopped harness:IMPLEMENT-E2E-USING iteration 88
+    /// this way. A row the evaluator stalled or found sloppy stays for the operator.
+    /// </summary>
+    internal static async Task<bool> RevisionStoppedShortAsync(
+        ProductDbContext db, StorySpawnRow spawn, string docId, DeliverableRow latest, CancellationToken ct)
+    {
+        if (DeliverableLoop.IsWorkItemInFlight(docId)
+            || Forge.Api.Endpoints.StoriesEndpoints.ParseResumePending(spawn.ResumePendingJson)
+                .Contains("implementation-plan", StringComparer.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (string.Equals(latest.Verdict, "iterate", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return string.Equals(latest.Verdict, "stalled-questions", StringComparison.OrdinalIgnoreCase)
+            && (await PlanGaps.UnansweredQuestionsAsync(db, docId, latest.Iter, ct)).Count == 0;
+    }
+
+    /// <summary>
+    /// Starts a run of the implementation plan's revision unless one is running or its
+    /// generator's recent failures hold it back. True when a run started (and, outside
+    /// detached mode, finished).
+    /// </summary>
+    private async Task<bool> StartPlanRevisionRunAsync(
+        ControlDbContext control, ProductDbContext db, IHubContext<ForgeHub>? hub,
+        StorySpawnRow spawn, StorySpawnRow fresh, string docId, string docBranch, CancellationToken ct)
+    {
+        // A revision whose generator keeps failing before it can work waits
+        // between attempts instead of retrying (and spending an iteration) on
+        // every tick (PlanRevisionBackoff).
+        var docRows = await db.Deliverables.AsNoTracking()
+            .Where(d => d.WorkItemId == docId)
+            .Select(d => new DeliverableRow
+            {
+                Iter = d.Iter,
+                Verdict = d.Verdict,
+                FailureKind = d.FailureKind,
+                FailureReason = d.FailureReason,
+                CreatedAt = d.CreatedAt,
+            })
+            .ToListAsync(ct);
+        var (failures, retryAt, lastReason) = PlanRevisionBackoff.Compute(docRows);
+        if (retryAt is { } holdUntil && DateTimeOffset.UtcNow < holdUntil)
+        {
+            var hold = PlanRevisionBackoff.HoldNote(failures, holdUntil, lastReason);
+            if (!string.Equals(fresh.LastError, hold, StringComparison.Ordinal))
+            {
+                await PersistLastErrorAsync(control, db, spawn.Id, hold, hub, ct);
+            }
+
+            return false;
+        }
+
+        if (!this.StartWorkstreamRun(docId, "plan revision", () => this.RunPlanRevisionAsync(spawn.Id, docBranch, hub), out var wait))
+        {
+            return false;
+        }
+
+        await wait;
+        return true;
     }
 
     /// <summary>One run of the implementation plan's revision, in a scope of its own.</summary>
