@@ -1320,6 +1320,17 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // another stage is about to start waits for this chain to end first.
         using var runningGates = this.LaneSlot.EnterGates(workItemId, stagePrefix, DateTimeOffset.UtcNow);
 
+        // A chain that reaches its end records how long it took, so a stage whose
+        // gates are light runs them beside another stage's lanes (GateChainHistory).
+        var chainClock = System.Diagnostics.Stopwatch.StartNew();
+        Task RecordChainTimeAsync(string outcome) => this.taskChannel.EmitAsync(workItemId, GateChainHistory.TimedKind, new
+        {
+            stage = stagePrefix,
+            iter,
+            outcome,
+            durationSec = Math.Round(chainClock.Elapsed.TotalSeconds, 3),
+        }, agentId: agentId, crewId: crewId, ct: ct);
+
         // init → restore prologue, prepended to each gate stage's command
         // so they share one cmd.exe session (empty = direct exec).
         var sessionSetup = BuildSessionSetup(initCommand, restoreCommand);
@@ -1519,6 +1530,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 reason = "no test command resolved (set repo.TestCommand to enable)",
                 workspace,
             }, agentId: agentId, crewId: crewId, ct: ct);
+            await RecordChainTimeAsync("no-test-command");
         }
         else
         {
@@ -2165,6 +2177,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         logRelPath = t.LogRelPath,
                         trxRelPaths = t.TrxRelPaths,
                     }, agentId: agentId, crewId: crewId, ct: ct);
+                    await RecordChainTimeAsync("test-failed");
                     return new GateFailure("test", effectiveTestCommand, t);
                 }
 
@@ -2188,6 +2201,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     logRelPath = t.LogRelPath,
                     trxRelPaths = t.TrxRelPaths,
                 }, agentId: agentId, crewId: crewId, ct: ct);
+                await RecordChainTimeAsync("passed");
                 // Phase 59.9 — prune older test logs after a green
                 // gate. Quality and build prune in their own
                 // branches; doing it here keeps the .forge/logs
@@ -12634,6 +12648,9 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// beside the lanes). Then, while another stage holds the slot, wait for its lanes
     /// to end, for at most <c>Forge:LaneSlot:MaxGateWaitMinutes</c> (default 180), then
     /// run anyway. <c>Forge:LaneSlot:Enabled=false</c> turns both waits off.
+    /// <para>A stage whose last 3 recorded gate chains each took no longer than
+    /// <c>Forge:LaneSlot:LightGateChainSeconds</c> (default 60; 0 turns this off) does
+    /// not wait for another stage's lanes (<see cref="GateChainHistory"/>).</para>
     /// <para>The default was 45 minutes until 2026-12-11. A Windows harness-gate lane
     /// runs for about 143 minutes, so a gate chain gave up waiting part-way through
     /// another stage's lane and ran beside it, which is the load that fails the
@@ -12644,7 +12661,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// anyway, and the agent waits for them before its next real turn, so holding the
     /// gates until the lanes end costs no time and takes the stage's own load off them.</para>
     /// </summary>
-    private async Task WaitForOtherStagesLanesAsync(
+    internal async Task WaitForOtherStagesLanesAsync(
         string workItemId, string workspace, int iter, string stagePrefix, string? agentId, string? crewId, CancellationToken ct)
     {
         if (!(this.config.GetValue<bool?>("Forge:LaneSlot:Enabled") ?? true)) return;
@@ -12660,6 +12677,29 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         }
 
         var maxWait = TimeSpan.FromMinutes(Math.Max(0, this.config.GetValue<double?>("Forge:LaneSlot:MaxGateWaitMinutes") ?? 180));
+
+        // A stage whose recent chains all finished within the light limit adds no
+        // load that matters to another stage's lanes, so its gates run now.
+        var lightLimit = TimeSpan.FromSeconds(Math.Max(0,
+            this.config.GetValue<double?>("Forge:LaneSlot:LightGateChainSeconds") ?? GateChainHistory.DefaultLightSeconds));
+        if (lightLimit > TimeSpan.Zero
+            && this.LaneSlot.OtherHolders(workItemId, IsDone, DateTimeOffset.UtcNow) is { Count: > 0 } holding
+            && await this.LongestRecentGateChainAsync(workItemId, ct) is { } recent
+            && GateChainHistory.IsLight(recent.Longest, lightLimit))
+        {
+            await this.taskChannel.EmitAsync(workItemId, GateChainHistory.LanesWaitSkippedKind, new
+            {
+                stage = stagePrefix,
+                iter,
+                holders = holding.Select(h => new { workItemId = h.WorkItemId, reason = h.Reason, running = h.Running }),
+                longestRecentChainSec = Math.Round(recent.Longest.TotalSeconds, 3),
+                recentChains = recent.Count,
+                lightLimitSec = lightLimit.TotalSeconds,
+                note = "Another stage is running its declared lanes, but this stage's recent gate chains each took no longer than the light limit, so its gates run now instead of waiting.",
+            }, agentId: agentId, crewId: crewId, ct: ct);
+            return;
+        }
+
         var outcome = await this.LaneSlot.WaitForOthersAsync(
             workItemId,
             IsDone,
@@ -12686,6 +12726,27 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             stillHolding = outcome.StillHolding.Select(h => h.WorkItemId),
             waitedSeconds = (long)outcome.Duration.TotalSeconds,
         }, agentId: agentId, crewId: crewId, ct: ct);
+    }
+
+    /// <summary>
+    /// The longest of <paramref name="workItemId"/>'s recent gate chains
+    /// (<see cref="GateChainHistory"/>), or null when unknown, so the gates wait.
+    /// </summary>
+    private async Task<(TimeSpan Longest, int Count)?> LongestRecentGateChainAsync(string workItemId, CancellationToken ct)
+    {
+        try
+        {
+            using var scope = this.scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+            return await GateChainHistory.LongestRecentAsync(db, workItemId, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            this.logger?.LogWarning(ex,
+                "{WorkItemId}: could not read its recent gate chain times; its gates wait for other stages' lanes.",
+                workItemId);
+            return null;
+        }
     }
 
     /// <summary>
