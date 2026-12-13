@@ -1904,7 +1904,8 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
                         // started in the background still run. Checked before
                         // the inactivity gap, which would otherwise fail the
                         // finished work as a dead transport. Abort the turn
-                        // (background processes keep running) and finish the
+                        // (detached processes keep running; the turn's async
+                        // shells stop with it) and finish the
                         // invocation normally so the iteration is graded.
                         if (answeredGuard.ShouldEnd(now, out var quiet))
                         {
@@ -2082,14 +2083,20 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
         // Checked first: the abort can surface as a session error, and a
         // hard timeout racing either guard must not discard the work either.
         // Neither is a failure here — the turn was ended on purpose.
+        // Aborting the turn also stops the shells the agent started in it with
+        // mode "async": on 2026-12-12 an hci:HUB-E2E stage 8.4 Pester
+        // run in one stopped writing its log at 5:46:15 AM, the moment this guard
+        // ended the turn, while a build the agent had started with Start-Process
+        // ran on to 5:58. So the note names what survives.
+        const string survivors = " Processes started detached (Start-Process) keep running; shells started with mode \"async\" "
+            + "ended with this turn, along with what ran in them. In the next iteration, read the detached processes' output "
+            + "from the log files they write, and start again, detached, any job whose log stopped before its last line.";
         var waitEndNote = endedWhileWaiting
             ? $"\n\n[Forge] This iteration was ended after {waitedBeforeEnd.TotalMinutes:0} min in which the agent only waited on "
-                + "background work. Background processes keep running. In the next iteration, read their output from the log "
-                + "files they write instead of waiting inside the iteration."
+                + "background work." + survivors + " Do not wait inside the iteration."
             : endedAfterAnswer
                 ? $"\n\n[Forge] The agent finished its answer, but shell commands it started in the background were still "
-                    + $"running {quietBeforeEnd.TotalMinutes:0} min later, so Forge ended the turn. Background processes keep "
-                    + "running. In the next iteration, read their output from the log files they write."
+                    + $"running {quietBeforeEnd.TotalMinutes:0} min later, so Forge ended the turn." + survivors
                 : null;
         if (waitEndNote is not null)
         {

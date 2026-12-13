@@ -47,6 +47,21 @@ public sealed class BackgroundWait
     /// <summary>The longest limit a declaration may ask for.</summary>
     public static readonly TimeSpan MaxLimit = TimeSpan.FromHours(3);
 
+    /// <summary>
+    /// How long the log of a job without a pid may stay unchanged before the job
+    /// counts as ended. Forge cannot see such a job's process, so only its log
+    /// tells it the job is alive.
+    /// <para>
+    /// Observed 2026-12-12 on hci:HUB-E2E stage 8.4: the agent ran a Pester suite
+    /// in an async shell of its turn and declared it by log alone. Forge ended the
+    /// turn at 5:46:16 AM, the shell died with it (the log's last write was
+    /// 5:46:15), and the suite's done line never came. Forge held the stage, and
+    /// the machine lane, until the declaration's 90-minute limit at 7:06 AM, while
+    /// the opa-net stage 4.7-e2e full E2E run queued behind it from 6:22 AM.
+    /// </para>
+    /// </summary>
+    public static readonly TimeSpan QuietLogLimit = TimeSpan.FromMinutes(20);
+
     /// <summary>The most of a job's log read when matching its done pattern.</summary>
     private const int MaxLogTailBytes = 1 << 20;
 
@@ -172,7 +187,7 @@ public sealed class BackgroundWait
             foreach (var j in jobsEl.EnumerateArray())
             {
                 index++;
-                var job = ParseJob(j, index, workspace, out error);
+                var job = ParseJob(j, index, workspace, writtenAt, out error);
                 if (job is null) return null;
                 jobs.Add(job);
             }
@@ -183,12 +198,20 @@ public sealed class BackgroundWait
     }
 
     /// <summary>
-    /// True when <paramref name="job"/> has finished: its process is gone, or its
-    /// log has a line matching its done pattern.
+    /// True when <paramref name="job"/> has finished: its process is gone, its log
+    /// has a line matching its done pattern, or, with <paramref name="logWrittenAt"/>
+    /// and <paramref name="now"/>, it has no pid and its log went quiet
+    /// (<see cref="LogWentQuiet"/>).
     /// </summary>
-    public static bool IsDone(BackgroundJob job, Func<int, bool> processAlive, Func<string, string?> readLogTail)
+    public static bool IsDone(
+        BackgroundJob job,
+        Func<int, bool> processAlive,
+        Func<string, string?> readLogTail,
+        Func<string, DateTimeOffset?>? logWrittenAt = null,
+        DateTimeOffset? now = null)
     {
         if (job.Pid is int pid && !processAlive(pid)) return true;
+        if (logWrittenAt is not null && now is { } at && LogWentQuiet(job, logWrittenAt, at)) return true;
         if (job.Log is not null && job.DoneWhen is not null)
         {
             var text = readLogTail(job.Log);
@@ -208,6 +231,60 @@ public sealed class BackgroundWait
 
         return false;
     }
+
+    /// <summary>
+    /// <see cref="IsDone(BackgroundJob, Func{int, bool}, Func{string, string?}, Func{string, DateTimeOffset?}?, DateTimeOffset?)"/>
+    /// against this machine's processes and files, now.
+    /// </summary>
+    public static bool IsDoneNow(BackgroundJob job) => IsDone(job, ProcessAlive, ReadLogTail, LogWrittenAt, DateTimeOffset.UtcNow);
+
+    /// <summary>
+    /// True when <paramref name="job"/> has no pid and its log has not changed for
+    /// <see cref="QuietLogLimit"/>, counted from its last write or from when it was
+    /// declared, whichever is later. A log that does not exist yet counts from the
+    /// declaration. A job with a pid never goes quiet: its process says whether it runs.
+    /// </summary>
+    public static bool LogWentQuiet(BackgroundJob job, Func<string, DateTimeOffset?> logWrittenAt, DateTimeOffset now)
+    {
+        if (job.Pid is not null || job.Log is null) return false;
+        var written = logWrittenAt(job.Log);
+        DateTimeOffset? since = job.DeclaredAt == default ? written : written is { } w && w > job.DeclaredAt ? w : job.DeclaredAt;
+        return since is { } s && now - s >= QuietLogLimit;
+    }
+
+    /// <summary>
+    /// When <paramref name="path"/> was last written, read through an open handle so a
+    /// log another process still holds open reports its latest write; null when it
+    /// does not exist or cannot be opened.
+    /// </summary>
+    public static DateTimeOffset? LogWrittenAt(string path)
+    {
+        try
+        {
+            using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return new DateTimeOffset(File.GetLastWriteTimeUtc(handle), TimeSpan.Zero);
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The jobs of <paramref name="wait"/> that count as ended only because their log
+    /// went quiet: no pid, no done line. Their process most likely died before
+    /// finishing, so the agent is told to check them.
+    /// </summary>
+    public static IReadOnlyList<string> EndedQuietly(
+        BackgroundWait wait, Func<string, string?> readLogTail, Func<string, DateTimeOffset?> logWrittenAt, DateTimeOffset now) =>
+        wait.Jobs
+            .Where(j => LogWentQuiet(j, logWrittenAt, now) && !IsDone(j, _ => true, readLogTail))
+            .Select(j => j.Name)
+            .ToList();
 
     /// <summary>
     /// What a running job's log says it is doing: the latest line matching its
@@ -328,7 +405,7 @@ public sealed class BackgroundWait
         }
     }
 
-    private static BackgroundJob? ParseJob(JsonElement j, int index, string workspace, out string? error)
+    private static BackgroundJob? ParseJob(JsonElement j, int index, string workspace, DateTimeOffset declaredAt, out string? error)
     {
         error = null;
         if (j.ValueKind != JsonValueKind.Object)
@@ -396,7 +473,7 @@ public sealed class BackgroundWait
             return null;
         }
 
-        return new BackgroundJob(name, pid, log, doneWhen, stepWhen);
+        return new BackgroundJob(name, pid, log, doneWhen, stepWhen, declaredAt);
     }
 
     private static Regex? Pattern(string name, string field, string pattern, RegexOptions options, out string? error)
@@ -427,7 +504,8 @@ public sealed class BackgroundWait
 /// <param name="Log">A log the job writes: with <paramref name="DoneWhen"/>, or alone beside a pid to report progress.</param>
 /// <param name="DoneWhen">A line pattern in <paramref name="Log"/> that marks the job done.</param>
 /// <param name="StepWhen">A line pattern in <paramref name="Log"/> whose latest match names the job's current step.</param>
-public sealed record BackgroundJob(string Name, int? Pid, string? Log, Regex? DoneWhen, Regex? StepWhen = null);
+/// <param name="DeclaredAt">When the declaration naming it was written; a job without a pid goes quiet from here at the earliest.</param>
+public sealed record BackgroundJob(string Name, int? Pid, string? Log, Regex? DoneWhen, Regex? StepWhen = null, DateTimeOffset DeclaredAt = default);
 
 /// <summary>What a running job's log says it is doing.</summary>
 /// <param name="Step">The latest line matching the job's step pattern, if it has one and a line matched.</param>

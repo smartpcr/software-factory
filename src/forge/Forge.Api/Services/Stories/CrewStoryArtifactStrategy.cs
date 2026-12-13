@@ -7055,9 +7055,14 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
           ]
         }
         ```
+        Start each job detached, for example with `Start-Process -PassThru`,
+        and declare that process's `pid`: a shell you start with mode
+        "async" ends when your turn ends, and so does whatever runs in it.
         A job is done when its Windows `pid` has exited, or when its `log`
         (absolute, or relative to the worktree) has a line matching the
-        `doneWhen` regex. Always name the job's `log`, beside its `pid` too:
+        `doneWhen` regex. A job declared without a `pid` also counts as
+        ended once its `log` has not changed for {{(int)BackgroundWait.QuietLogLimit.TotalMinutes}}
+        minutes. Always name the job's `log`, beside its `pid` too:
         while you wait, Forge reports its last line, and the latest line
         matching the optional `stepWhen` regex as its current step, so the
         operator sees what it is doing. Forge then holds the next iteration until every
@@ -12644,7 +12649,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     {
         if (!(this.config.GetValue<bool?>("Forge:LaneSlot:Enabled") ?? true)) return;
 
-        static bool IsDone(BackgroundJob j) => BackgroundWait.IsDone(j, BackgroundWait.ProcessAlive, BackgroundWait.ReadLogTail);
+        static bool IsDone(BackgroundJob j) => BackgroundWait.IsDoneNow(j);
         if (this.LaneSlot.ClaimFromWorkspace(workItemId, workspace, IsDone, DateTimeOffset.UtcNow))
         {
             if (!(this.config.GetValue<bool?>("Forge:LaneSlot:HoldOwnGates") ?? true)) return;
@@ -12865,12 +12870,12 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             return new BackgroundHoldResult(false, BuildInvalidWaitingNote(error, changedNothing));
         }
 
-        bool IsDone(BackgroundJob j) => BackgroundWait.IsDone(j, BackgroundWait.ProcessAlive, BackgroundWait.ReadLogTail);
+        static bool IsDone(BackgroundJob j) => BackgroundWait.IsDoneNow(j);
         var running = wait.Jobs.Where(j => !IsDone(j)).Select(j => j.Name).ToList();
         if (running.Count == 0 || DateTimeOffset.UtcNow >= wait.Deadline)
         {
             // Stale: nothing declared is still running, or the limit passed.
-            return new BackgroundHoldResult(false, null);
+            return new BackgroundHoldResult(false, BuildQuietJobsNote(wait));
         }
 
         // The held lanes also hold the machine: other stages' gates wait for them.
@@ -12889,19 +12894,45 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         }, agentId: agentId, crewId: crewId, ct: ct);
 
         var outcome = await this.HoldReportingProgressAsync(workItemId, iter, wait, IsDone, agentId, crewId, ct);
+        var endedQuietly = BackgroundWait.EndedQuietly(wait, BackgroundWait.ReadLogTail, BackgroundWait.LogWrittenAt, DateTimeOffset.UtcNow);
 
         await this.taskChannel.EmitAsync(workItemId, "task.waiting.finished", new
         {
             iter,
             timedOut = outcome.TimedOut,
             stillRunning = outcome.Pending,
+            endedQuietly,
             waitedSeconds = (long)outcome.Waited.TotalSeconds,
         }, agentId: agentId, crewId: crewId, ct: ct);
 
         this.logger?.LogInformation(
-            "Background wait for {WorkItem} iter {Iter} ended after {Waited:g} (timed out: {TimedOut}).",
-            workItemId, iter, outcome.Waited, outcome.TimedOut);
-        return new BackgroundHoldResult(!outcome.TimedOut, null);
+            "Background wait for {WorkItem} iter {Iter} ended after {Waited:g} (timed out: {TimedOut}; ended quietly: {Quiet}).",
+            workItemId, iter, outcome.Waited, outcome.TimedOut, string.Join(", ", endedQuietly));
+        return new BackgroundHoldResult(!outcome.TimedOut, BuildQuietJobsNote(endedQuietly));
+    }
+
+    /// <summary>The note for the agent when some of its declared jobs ended only by a quiet log; null when none did.</summary>
+    private static string? BuildQuietJobsNote(BackgroundWait wait) =>
+        BuildQuietJobsNote(BackgroundWait.EndedQuietly(wait, BackgroundWait.ReadLogTail, BackgroundWait.LogWrittenAt, DateTimeOffset.UtcNow));
+
+    /// <summary>
+    /// The note shown at the top of the generator's next prompt when Forge counted
+    /// declared jobs as ended because their log stopped changing without its
+    /// <c>doneWhen</c> line (<see cref="BackgroundWait.QuietLogLimit"/>). The job most
+    /// likely died with the agent's turn, so its result is missing, not failed.
+    /// </summary>
+    internal static string? BuildQuietJobsNote(IReadOnlyList<string> endedQuietly)
+    {
+        if (endedQuietly.Count == 0) return null;
+        return $"""
+            ## Declared jobs that stopped without finishing
+            {string.Join(", ", endedQuietly.Select(n => $"`{n}`"))}: the log of each stopped changing for
+            {BackgroundWait.QuietLogLimit.TotalMinutes:0} minutes without a line matching its `doneWhen`, so
+            Forge stopped waiting for it. It most likely died with your turn: a shell you start with
+            mode "async" ends when your turn ends. Its result is missing, not failed. If you still need it,
+            start it again detached (`Start-Process -PassThru`) and declare that process's `pid`;
+            otherwise delete `{BackgroundWait.RelativePath}`.
+            """;
     }
 
     /// archived working-notes history so the next iter's prompt sees

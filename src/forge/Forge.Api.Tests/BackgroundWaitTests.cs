@@ -143,6 +143,107 @@ public sealed class BackgroundWaitTests
         Assert.EndsWith("…", noStep.LastLine);
     }
 
+    /// <summary>
+    /// hci:HUB-E2E stage 8.4, 2026-12-12: a Pester run declared by log alone died with
+    /// the agent's turn at 5:46 AM and held its stage and the machine lane until the
+    /// 90-minute limit. Its log going quiet now ends it.
+    /// </summary>
+    [Fact]
+    public void IsDone_AJobWithoutAPidEndsWhenItsLogGoesQuiet()
+    {
+        var declaredAt = T0;
+        var job = BackgroundWait.Parse(
+            """{"holdsMachine":true,"jobs":[{"name":"Stage65/66 patch Pester","log":"C:\\p.log","doneWhen":"^RESULT "}]}""",
+            Workspace, declaredAt, out _)!.Jobs[0];
+        var lastWrite = T0.AddMinutes(10);
+        bool At(DateTimeOffset now) => BackgroundWait.IsDone(job, _ => true, _ => "[+] a test\n", _ => lastWrite, now);
+
+        Assert.Equal(declaredAt, job.DeclaredAt);
+        Assert.False(At(lastWrite + BackgroundWait.QuietLogLimit - TimeSpan.FromSeconds(1)));
+        Assert.True(At(lastWrite + BackgroundWait.QuietLogLimit));
+
+        // Without the clock and the write time, the old rule: only the done line ends it.
+        Assert.False(BackgroundWait.IsDone(job, _ => true, _ => "[+] a test\n"));
+    }
+
+    [Fact]
+    public void LogWentQuiet_CountsFromTheDeclarationWhenTheLogIsOlderOrMissing()
+    {
+        var job = BackgroundWait.Parse(
+            """{"jobs":[{"name":"lane","log":"C:\\l.log","doneWhen":"^exit"}]}""", Workspace, T0, out _)!.Jobs[0];
+        var quietAt = T0 + BackgroundWait.QuietLogLimit;
+
+        // A log left from an earlier run, or one the job has not created yet.
+        Assert.False(BackgroundWait.LogWentQuiet(job, _ => T0.AddHours(-2), quietAt.AddSeconds(-1)));
+        Assert.True(BackgroundWait.LogWentQuiet(job, _ => T0.AddHours(-2), quietAt));
+        Assert.False(BackgroundWait.LogWentQuiet(job, _ => null, quietAt.AddSeconds(-1)));
+        Assert.True(BackgroundWait.LogWentQuiet(job, _ => null, quietAt));
+    }
+
+    [Fact]
+    public void LogWentQuiet_NeverForAJobWithAPid()
+    {
+        // The opa-net full E2E runner: a pid, and a log that can sit unchanged through a long nested build.
+        var job = BackgroundWait.Parse(
+            """{"jobs":[{"name":"e2e-full","pid":55652,"log":"C:\\e.log","doneWhen":"^exit: \\d+"}]}""", Workspace, T0, out _)!.Jobs[0];
+        var muchLater = T0.AddHours(2);
+
+        Assert.False(BackgroundWait.LogWentQuiet(job, _ => T0, muchLater));
+        Assert.False(BackgroundWait.IsDone(job, _ => true, _ => "runner: attempt 1\n", _ => T0, muchLater));
+    }
+
+    [Fact]
+    public void EndedQuietly_NamesOnlyTheQuietJobsWithoutTheirDoneLine()
+    {
+        var wait = BackgroundWait.Parse(
+            """
+            {"jobs":[
+              {"name":"build","pid":60716,"log":"C:\\b.log","doneWhen":"^done"},
+              {"name":"pester","log":"C:\\p.log","doneWhen":"^RESULT "},
+              {"name":"finished","log":"C:\\f.log","doneWhen":"^RESULT "},
+              {"name":"still writing","log":"C:\\w.log","doneWhen":"^RESULT "}]}
+            """,
+            Workspace, T0, out _)!;
+        var now = T0.AddHours(1);
+        string? Tail(string log) => log == "C:\\f.log" ? "RESULT passed=38\n" : "[+] a test\n";
+        DateTimeOffset? Written(string log) => log == "C:\\w.log" ? now.AddMinutes(-1) : T0.AddMinutes(10);
+
+        Assert.Equal(new[] { "pester" }, BackgroundWait.EndedQuietly(wait, Tail, Written, now));
+        Assert.Contains("`pester`", CrewStoryArtifactStrategy.BuildQuietJobsNote(new[] { "pester" }));
+        Assert.Contains("Start-Process -PassThru", CrewStoryArtifactStrategy.BuildQuietJobsNote(new[] { "pester" }));
+        Assert.Null(CrewStoryArtifactStrategy.BuildQuietJobsNote(Array.Empty<string>()));
+    }
+
+    [Fact]
+    public void LogWrittenAt_ReadsALogAnotherProcessHoldsOpen()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"bgwait-{Guid.NewGuid():N}.log");
+        try
+        {
+            using (var writer = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite))
+            {
+                writer.WriteByte(1);
+                writer.Flush();
+                Assert.NotNull(BackgroundWait.LogWrittenAt(path));
+            }
+
+            Assert.Null(BackgroundWait.LogWrittenAt(path + ".missing"));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void TheBriefTellsTheAgentToDetachAndAboutTheQuietLimit()
+    {
+        var words = string.Join(' ', CrewStoryArtifactStrategy.BackgroundWaitSection.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        Assert.Contains("Start-Process -PassThru", words);
+        Assert.Contains("shell you start with mode \"async\" ends when your turn ends", words);
+        Assert.Contains($"has not changed for {(int)BackgroundWait.QuietLogLimit.TotalMinutes} minutes", words);
+    }
+
     [Fact]
     public async Task HoldAsync_AReportedPollCountsAsTheHeartbeat()
     {

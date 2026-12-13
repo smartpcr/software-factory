@@ -100,7 +100,7 @@ public sealed class MachineLaneSlot
         this.Publish(DateTimeOffset.UtcNow);
         if (refreshEvery is { } period && period > TimeSpan.Zero && this.refreshTimer is null)
         {
-            static bool IsDone(BackgroundJob j) => BackgroundWait.IsDone(j, BackgroundWait.ProcessAlive, BackgroundWait.ReadLogTail);
+            static bool IsDone(BackgroundJob j) => BackgroundWait.IsDoneNow(j);
             this.refreshTimer = new Timer(
                 _ =>
                 {
