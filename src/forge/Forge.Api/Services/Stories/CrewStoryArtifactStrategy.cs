@@ -8999,6 +8999,13 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // which failure mode hit. Any iter where all gate stages pass
         // resets the counter.
         var consecutiveGateFailure = 0;
+        // Of those, the build and quality failures in a row, which is the count
+        // that stops the stage. The chain runs build, quality, test, so a test
+        // failure means the other two passed in that iteration and ends the run
+        // of them. harness:DSH-M5 stage 4.2, 2026-12-14: two red test gates and
+        // then one red vet gate stalled the stage as "3 consecutive failed
+        // iterations" of the build gate, which had failed once.
+        var consecutiveHardGateFailure = 0;
         // Phase 56 (was Phase 49 follow-up) -- when ANY per-iter gate
         // stage (build/quality/test) fails we capture the failure so
         // the NEXT iteration's generator prompt can quote the actual
@@ -9057,7 +9064,8 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             await this.taskChannel.EmitAsync(
                 workItemId,
                 GateFailureRecord.CarriedKind,
-                GateFailureRecord.From(failure.Stage, failure.Command, failure.Iter, failure.PostPass, failure.Result, consecutiveGateFailure, postPassRecoveryAttempts),
+                GateFailureRecord.From(failure.Stage, failure.Command, failure.Iter, failure.PostPass, failure.Result, consecutiveGateFailure, postPassRecoveryAttempts)
+                    with { ConsecutiveHardGateFailure = consecutiveHardGateFailure },
                 agentId: genAgentId,
                 crewId: crew.Id,
                 ct: c);
@@ -9093,6 +9101,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     if (!outstanding.RetriedSince)
                     {
                         consecutiveGateFailure = kept.ConsecutiveGateFailure;
+                        consecutiveHardGateFailure = kept.ConsecutiveHardGateFailure;
                         postPassRecoveryAttempts = kept.PostPassRecoveryAttempts;
                     }
 
@@ -9107,6 +9116,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         timedOut = kept.TimedOut,
                         countsRestored = !outstanding.RetriedSince,
                         consecutiveGateFailure,
+                        consecutiveHardGateFailure,
                         postPassRecoveryAttempts,
                     }, agentId: genAgentId, crewId: crew.Id, ct: ct);
                 }
@@ -9245,6 +9255,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             {
                 await ClearGateFailureAsync(iter, iterCt);
                 consecutiveGateFailure = 0;
+                consecutiveHardGateFailure = 0;
                 lastGreenGateSha = replay.State.LastGreenGateSha;
                 steeringReadAt = replay.State.SteeringReadAt;
                 return replay.State.Output with { Replayed = true };
@@ -9447,7 +9458,12 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     sb.AppendLine("```");
                     sb.AppendLine();
                     sb.AppendLine(GateFeedbackPrompt.AttemptLine(
-                        stage, gf.PostPass, consecutiveGateFailure, BuildFailThreshold, postPassRecoveryAttempts, MaxRecoveryAttempts));
+                        stage,
+                        gf.PostPass,
+                        GateFailureStreak.StopsTheStage(stage) ? consecutiveHardGateFailure : consecutiveGateFailure,
+                        BuildFailThreshold,
+                        postPassRecoveryAttempts,
+                        MaxRecoveryAttempts));
                     sb.AppendLine();
                     sb.AppendLine("How to fix:");
                     foreach (var line in fixHints)
@@ -10559,6 +10575,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     if (perIterFailure is not null)
                     {
                         consecutiveGateFailure++;
+                        consecutiveHardGateFailure = GateFailureStreak.Next(consecutiveHardGateFailure, perIterFailure.Stage);
                         // Capture the failure so iter N+1's
                         // GeneratorDelegate can prepend it to the
                         // prompt. Cleared back to null on the next
@@ -10573,6 +10590,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                             gateStage = perIterFailure.Stage,
                             iter,
                             consecutiveGateFailure,
+                            consecutiveHardGateFailure,
                             threshold = BuildFailThreshold,
                             exitCode = perIterFailure.Result.ExitCode,
                             errorCount = perIterFailure.Result.ErrorCount,
@@ -10716,7 +10734,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                                 }, agentId: genAgentId, crewId: crew.Id, ct: iterCt);
                             }
                         }
-                        else if (consecutiveGateFailure >= BuildFailThreshold)
+                        else if (consecutiveHardGateFailure >= BuildFailThreshold)
                         {
                             // #3 — INHERITED vs OWNED. Extract the failing test
                             // files from the gate output; if NONE of them are in
@@ -10733,6 +10751,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                                 gateStage = perIterFailure.Stage,
                                 iter,
                                 consecutiveGateFailure,
+                                consecutiveHardGateFailure,
                                 threshold = BuildFailThreshold,
                                 inherited = inheritedGate,
                                 failingFiles = inheritedFailingList,
@@ -10740,7 +10759,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
 
                             throw new BuildFailedException(
                                 $"Engineer's diff failed `{perIterFailure.Command}` ({perIterFailure.Stage} gate) in "
-                                + $"{consecutiveGateFailure} consecutive iterations (through iter {iter}, exit "
+                                + $"{consecutiveHardGateFailure} consecutive iterations (through iter {iter}, exit "
                                 + $"{perIterFailure.Result.ExitCode}, {perIterFailure.Result.ErrorCount} error(s)). "
                                 + $"Aborting gen/eval loop; operator must Restart to retry.\n\n{perIterFailure.Result.ErrorSummary}")
                             {
@@ -10749,7 +10768,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                                 WarningCount = perIterFailure.Result.WarningCount,
                                 ErrorSummary = perIterFailure.Result.ErrorSummary,
                                 TrippedByConsecutiveIters = true,
-                                ConsecutiveBrokenIters = consecutiveGateFailure,
+                                ConsecutiveBrokenIters = consecutiveHardGateFailure,
                                 LastIteration = iter,
                                 Stage = perIterFailure.Stage,
                                 Command = perIterFailure.Command,
@@ -10765,6 +10784,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         // Reset the streak and clear the carry-forward
                         // failure so iter N+1 doesn't see stale output.
                         consecutiveGateFailure = 0;
+                        consecutiveHardGateFailure = 0;
                         await ClearGateFailureAsync(iter, iterCt);
                     }
                 }

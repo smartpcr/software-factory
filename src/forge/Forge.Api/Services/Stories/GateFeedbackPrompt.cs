@@ -114,7 +114,9 @@ public static class GateFeedbackPrompt
 
     /// <summary>
     /// How many more failures of this kind the stage takes. A post-pass failure counts
-    /// rejected passes; a per-iteration one counts failed iterations in a row.
+    /// rejected passes; a per-iteration one counts failed iterations in a row: for a
+    /// build or quality failure, the build and quality failures in a row, which is
+    /// the count that stops the stage (<see cref="GateFailureStreak"/>).
     /// </summary>
     public static string AttemptLine(string stage, bool postPass, int consecutive, int threshold, int recoveryAttempts, int maxRecovery)
     {
@@ -127,7 +129,7 @@ public static class GateFeedbackPrompt
 
         return stage == "test"
             ? $"Iterations in a row with a red gate: {consecutive}. A red test gate does not stop the stage, but no pass is accepted while it is red."
-            : $"Iterations in a row with a red gate: {consecutive} of {threshold}. At {threshold} the stage stalls for the operator.";
+            : $"Iterations in a row with a red build or quality gate: {consecutive} of {threshold}. At {threshold} the stage stalls for the operator. A red test gate is not counted.";
     }
 
     /// <summary>The facts of a test gate stopped at its limit, for the generator's gate-failure block.</summary>

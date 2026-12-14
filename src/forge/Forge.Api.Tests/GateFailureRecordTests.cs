@@ -113,6 +113,22 @@ public sealed class GateFailureRecordTests
     }
 
     [Fact]
+    public void The_Count_That_Stops_The_Stage_Round_Trips_And_Is_Zero_In_An_Older_Record()
+    {
+        var record = GateFailureRecord.From("build", "cargo build", 4, false, TimedOut with { TimedOut = false, ExitCode = 101 }, 3, 0)
+            with { ConsecutiveHardGateFailure = 1 };
+        var json = JsonSerializer.Serialize(record);
+
+        Assert.Equal(1, GateFailureRecord.Parse(json)!.ConsecutiveHardGateFailure);
+        Assert.Equal(3, GateFailureRecord.Parse(json)!.ConsecutiveGateFailure);
+
+        var older = json.Replace("\"ConsecutiveHardGateFailure\":1", "\"Unused\":1", StringComparison.Ordinal);
+        Assert.NotEqual(json, older);
+        Assert.Equal(0, GateFailureRecord.Parse(older)!.ConsecutiveHardGateFailure);
+        Assert.Equal(3, GateFailureRecord.Parse(older)!.ConsecutiveGateFailure);
+    }
+
+    [Fact]
     public void Carried_And_Cleared_Events_Are_Kept_From_Eviction()
     {
         Assert.Contains(GateFailureRecord.CarriedKind, Forge.Api.Realtime.TaskChannel.NeverEvictKinds);

@@ -69,6 +69,13 @@ public sealed record GateFailureRecord(
 
     private static readonly JsonSerializerOptions ReadOptions = new() { PropertyNameCaseInsensitive = true };
 
+    /// <summary>
+    /// Of <see cref="ConsecutiveGateFailure"/>, the build and quality failures in a
+    /// row when it was recorded: the count that stops the stage
+    /// (<see cref="GateFailureStreak"/>). 0 in a record written before the loop kept it.
+    /// </summary>
+    public int ConsecutiveHardGateFailure { get; init; }
+
     /// <summary>The record of <paramref name="result"/> with the loop's counts at the time.</summary>
     public static GateFailureRecord From(
         string stage, string command, int iter, bool postPass, StoryBuildResult result, int consecutiveGateFailure, int postPassRecoveryAttempts) =>

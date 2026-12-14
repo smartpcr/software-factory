@@ -147,7 +147,7 @@ public sealed class GateFeedbackPromptTests
     public void AttemptLine_Counts_Failed_Iterations_For_A_Per_Iteration_Failure()
     {
         Assert.Contains(
-            "Iterations in a row with a red gate: 2 of 3. At 3 the stage stalls",
+            "Iterations in a row with a red build or quality gate: 2 of 3. At 3 the stage stalls",
             GateFeedbackPrompt.AttemptLine("quality", postPass: false, consecutive: 2, threshold: 3, recoveryAttempts: 0, maxRecovery: 3));
         Assert.Contains(
             "does not stop the stage",
