@@ -102,7 +102,7 @@ public static class GateTimeoutReport
     }
 
     /// <summary>The workstream's <c>StallReason</c> for a test gate stopped at its time limit.</summary>
-    public static string StallReason(string commandSuffix, TimeSpan duration, int iteration, IReadOnlyList<string> unfinished)
+    public static string StallReason(string commandSuffix, TimeSpan duration, int iteration, IReadOnlyList<string> unfinished, int timedOutIterations = 1)
     {
         var where = unfinished.Count switch
         {
@@ -110,6 +110,14 @@ public static class GateTimeoutReport
             1 => $"Still running when it was stopped: {unfinished[0]}; every other test project finished.",
             _ => $"Still running when it was stopped: {string.Join(", ", unfinished)}; every other test project finished.",
         };
+        if (timedOutIterations > 1)
+        {
+            return $"Test gate timed out{commandSuffix} in {timedOutIterations} iterations in a row: the last was stopped after "
+                + $"{duration.TotalMinutes:F1} min in iter {iteration}. {where} The engineer was sent each timeout and the run "
+                + "still did not finish within the limit, so the stage stalled. Check the gate log for those tests, then fix "
+                + "or exclude a hanging test, raise TestTimeoutSec, or Retry if the machine was busy with other gates.";
+        }
+
         return $"Test gate timed out{commandSuffix}: stopped after {duration.TotalMinutes:F1} min in iter {iteration}. "
             + $"{where} A hung or too-slow test fails the same way on every retry, so the stage stalled at once. "
             + "Check the gate log for those tests, then fix or exclude a hanging test, raise TestTimeoutSec, "

@@ -76,6 +76,13 @@ public sealed record GateFailureRecord(
     /// </summary>
     public int ConsecutiveHardGateFailure { get; init; }
 
+    /// <summary>
+    /// The iterations in a row whose per-iteration test gate was stopped at its time
+    /// limit when it was recorded (<see cref="GateFailureStreak.NextTestTimeouts"/>).
+    /// 0 in a record written before the loop kept it.
+    /// </summary>
+    public int ConsecutiveTestTimeouts { get; init; }
+
     /// <summary>The record of <paramref name="result"/> with the loop's counts at the time.</summary>
     public static GateFailureRecord From(
         string stage, string command, int iter, bool postPass, StoryBuildResult result, int consecutiveGateFailure, int postPassRecoveryAttempts) =>

@@ -35,4 +35,19 @@ public static class GateFailureStreak
     /// </summary>
     public static int Next(int current, string? failedStage) =>
         StopsTheStage(failedStage) ? Math.Max(0, current) + 1 : 0;
+
+    /// <summary>
+    /// The iterations in a row whose test gate was stopped at its time limit, after
+    /// an iteration whose chain failed at <paramref name="failedStage"/>. A test gate
+    /// that finished (red or green), or did not run because build or quality failed,
+    /// ends the run of them.
+    ///
+    /// <para>A timed-out test gate stopped the stage at once, before the engineer was
+    /// told. hci:HUB-E2E-PORT stage 7.4-e2e, 2026-12-14: told of the same timeout
+    /// after a pass, the engineer made a 37-minute suite run in under 5 minutes in one
+    /// iteration. A timeout now goes to the engineer like any red test gate, and
+    /// stops the stage only after this many iterations in a row.</para>
+    /// </summary>
+    public static int NextTestTimeouts(int current, string? failedStage, bool timedOut) =>
+        !StopsTheStage(failedStage) && timedOut ? Math.Max(0, current) + 1 : 0;
 }

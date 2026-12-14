@@ -9006,6 +9006,10 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // then one red vet gate stalled the stage as "3 consecutive failed
         // iterations" of the build gate, which had failed once.
         var consecutiveHardGateFailure = 0;
+        // Iterations in a row whose test gate was stopped at its time limit:
+        // the count at which a timed-out test gate stops the stage
+        // (GateFailureStreak.NextTestTimeouts).
+        var consecutiveTestTimeout = 0;
         // Phase 56 (was Phase 49 follow-up) -- when ANY per-iter gate
         // stage (build/quality/test) fails we capture the failure so
         // the NEXT iteration's generator prompt can quote the actual
@@ -9065,7 +9069,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 workItemId,
                 GateFailureRecord.CarriedKind,
                 GateFailureRecord.From(failure.Stage, failure.Command, failure.Iter, failure.PostPass, failure.Result, consecutiveGateFailure, postPassRecoveryAttempts)
-                    with { ConsecutiveHardGateFailure = consecutiveHardGateFailure },
+                    with { ConsecutiveHardGateFailure = consecutiveHardGateFailure, ConsecutiveTestTimeouts = consecutiveTestTimeout },
                 agentId: genAgentId,
                 crewId: crew.Id,
                 ct: c);
@@ -9102,6 +9106,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     {
                         consecutiveGateFailure = kept.ConsecutiveGateFailure;
                         consecutiveHardGateFailure = kept.ConsecutiveHardGateFailure;
+                        consecutiveTestTimeout = kept.ConsecutiveTestTimeouts;
                         postPassRecoveryAttempts = kept.PostPassRecoveryAttempts;
                     }
 
@@ -9117,6 +9122,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         countsRestored = !outstanding.RetriedSince,
                         consecutiveGateFailure,
                         consecutiveHardGateFailure,
+                        consecutiveTestTimeout,
                         postPassRecoveryAttempts,
                     }, agentId: genAgentId, crewId: crew.Id, ct: ct);
                 }
@@ -9256,6 +9262,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 await ClearGateFailureAsync(iter, iterCt);
                 consecutiveGateFailure = 0;
                 consecutiveHardGateFailure = 0;
+                consecutiveTestTimeout = 0;
                 lastGreenGateSha = replay.State.LastGreenGateSha;
                 steeringReadAt = replay.State.SteeringReadAt;
                 return replay.State.Output with { Replayed = true };
@@ -9463,7 +9470,8 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         GateFailureStreak.StopsTheStage(stage) ? consecutiveHardGateFailure : consecutiveGateFailure,
                         BuildFailThreshold,
                         postPassRecoveryAttempts,
-                        MaxRecoveryAttempts));
+                        MaxRecoveryAttempts,
+                        testTimedOut ? consecutiveTestTimeout : 0));
                     sb.AppendLine();
                     sb.AppendLine("How to fix:");
                     foreach (var line in fixHints)
@@ -10576,6 +10584,8 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     {
                         consecutiveGateFailure++;
                         consecutiveHardGateFailure = GateFailureStreak.Next(consecutiveHardGateFailure, perIterFailure.Stage);
+                        consecutiveTestTimeout = GateFailureStreak.NextTestTimeouts(
+                            consecutiveTestTimeout, perIterFailure.Stage, perIterFailure.Result.TimedOut);
                         // Capture the failure so iter N+1's
                         // GeneratorDelegate can prepend it to the
                         // prompt. Cleared back to null on the next
@@ -10658,18 +10668,19 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                             };
                         }
 
-                        // 2026-05-25 — a TEST-gate TIMEOUT (distinct from a
-                        // normal assertion failure) means the suite is too
-                        // large/slow or hung for the gate budget; re-running
-                        // the same command next iter just burns another full
-                        // timeout + generator iter ($$$). Stall IMMEDIATELY for
-                        // operator triage instead of waiting for
-                        // BuildFailThreshold consecutive timeouts. Observed on
-                        // local:UPDATE-HISTORY-IN-CL stage-1.1: with impacted-
-                        // only off, the gate ran the whole build.proj suite
-                        // (OnlineDiscoveryTests needs real online-discovery
-                        // infra) and timed out at 15 min every iter.
-                        if (perIterFailure.Stage == "test" && perIterFailure.Result.TimedOut)
+                        // A TEST-gate TIMEOUT goes to the engineer like any red
+                        // test gate (lastGateFailure, with the timeout hints in
+                        // GateFeedbackPrompt) and stops the stage only after
+                        // BuildFailThreshold iterations in a row whose test gate
+                        // timed out. It stopped the stage at once (2026-05-25,
+                        // local:UPDATE-HISTORY-IN-CL stage-1.1: a whole-suite gate
+                        // needing online infra timed out at 15 min every iter), so
+                        // the engineer never learned of it. hci:HUB-E2E-PORT
+                        // 7.4-e2e, 2026-12-14: told of the same timeout after a
+                        // pass, the engineer brought a 37-minute suite under 5
+                        // minutes in one iteration. A gate the engineer cannot
+                        // bring within its limit still stalls, three tries later.
+                        if (consecutiveTestTimeout >= BuildFailThreshold)
                         {
                             await this.taskChannel.EmitAsync(workItemId, "task.gate-failed.aborted", new
                             {
@@ -10677,14 +10688,16 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                                 gateStage = perIterFailure.Stage,
                                 iter,
                                 reason = "test-gate-timeout",
+                                consecutiveTestTimeout,
+                                threshold = BuildFailThreshold,
                                 durationSec = perIterFailure.Result.Duration.TotalSeconds,
                                 command = perIterFailure.Command,
                             }, agentId: genAgentId, crewId: crew.Id, ct: iterCt);
 
                             throw new BuildFailedException(
-                                $"Test gate `{perIterFailure.Command}` TIMED OUT after "
-                                + $"{perIterFailure.Result.Duration.TotalMinutes:F1} min (iter {iter}). The suite is "
-                                + "too large/slow or hung for the gate budget — re-running won't help, so stalling "
+                                $"Test gate `{perIterFailure.Command}` TIMED OUT in {consecutiveTestTimeout} iterations in a row "
+                                + $"(the last after {perIterFailure.Result.Duration.TotalMinutes:F1} min, iter {iter}). The engineer "
+                                + "was sent each timeout and the suite still does not finish within the gate budget, so stalling "
                                 + "for operator triage. Fix: enable impacted-only on the repo, raise TestTimeoutSec, "
                                 + $"or exclude the infra-dependent tests.\n\n{perIterFailure.Result.ErrorSummary}")
                             {
@@ -10692,8 +10705,8 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                                 ErrorCount = perIterFailure.Result.ErrorCount,
                                 WarningCount = perIterFailure.Result.WarningCount,
                                 ErrorSummary = perIterFailure.Result.ErrorSummary,
-                                TrippedByConsecutiveIters = false,
-                                ConsecutiveBrokenIters = consecutiveGateFailure,
+                                TrippedByConsecutiveIters = true,
+                                ConsecutiveBrokenIters = consecutiveTestTimeout,
                                 LastIteration = iter,
                                 Stage = perIterFailure.Stage,
                                 Command = perIterFailure.Command,
@@ -10711,8 +10724,8 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         // the generator via lastGateFailure and the evaluator still
                         // forces correctness=0, so the diff never reaches a pass/PR while
                         // tests are red — and the normal MaxIter / budget caps are the
-                        // backstop. (Host-init + test-TIMEOUT above keep their own
-                        // terminal handling: the toolchain produced no real test signal.)
+                        // backstop. (Host-init above stops at once: the toolchain never
+                        // ran. A test TIMEOUT stops after three in a row, above.)
                         if (consecutiveGateFailure >= BuildFailThreshold && perIterFailure.Stage == "test")
                         {
                             // Emit once, on the crossing, so the operator can see the ws
@@ -10785,6 +10798,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         // failure so iter N+1 doesn't see stale output.
                         consecutiveGateFailure = 0;
                         consecutiveHardGateFailure = 0;
+                        consecutiveTestTimeout = 0;
                         await ClearGateFailureAsync(iter, iterCt);
                     }
                 }

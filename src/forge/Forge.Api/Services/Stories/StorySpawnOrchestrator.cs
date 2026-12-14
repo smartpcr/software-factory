@@ -3512,7 +3512,7 @@ public sealed class StorySpawnOrchestrator
                             + "defect. Triage: clear leaked build processes / restart Forge.Api, THEN Restart the "
                             + "workstream — a Restart alone will not help."
                         : bfe.TimedOut
-                        ? GateTimeoutReport.StallReason(commandSuffix, bfe.GateDuration, bfe.LastIteration, bfe.UnfinishedTestAssemblies)
+                        ? GateTimeoutReport.StallReason(commandSuffix, bfe.GateDuration, bfe.LastIteration, bfe.UnfinishedTestAssemblies, bfe.ConsecutiveBrokenIters)
                         : bfe.TrippedByConsecutiveIters
                             ? $"Gate failed ({stageLabel}){commandSuffix}: {bfe.ConsecutiveBrokenIters} consecutive "
                                 + $"failed iterations (through iter {bfe.LastIteration}, exit {bfe.ExitCode}, "

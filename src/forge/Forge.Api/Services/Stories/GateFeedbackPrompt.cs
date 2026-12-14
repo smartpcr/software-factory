@@ -118,8 +118,13 @@ public static class GateFeedbackPrompt
     /// build or quality failure, the build and quality failures in a row, which is
     /// the count that stops the stage (<see cref="GateFailureStreak"/>).
     /// </summary>
-    public static string AttemptLine(string stage, bool postPass, int consecutive, int threshold, int recoveryAttempts, int maxRecovery)
+    public static string AttemptLine(string stage, bool postPass, int consecutive, int threshold, int recoveryAttempts, int maxRecovery, int testTimeoutsInARow = 0)
     {
+        if (!postPass && stage == "test" && testTimeoutsInARow > 0)
+        {
+            return $"Iterations in a row whose test gate was stopped at its time limit: {testTimeoutsInARow} of {threshold}. At {threshold} the stage stalls for the operator. A test gate that finishes, even red, does not stop the stage.";
+        }
+
         if (postPass)
         {
             return stage == "test"
