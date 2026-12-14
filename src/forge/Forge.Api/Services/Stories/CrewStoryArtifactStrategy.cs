@@ -9039,6 +9039,12 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         var postPassRecoveryAttempts = 0;
         const int MaxRecoveryAttempts = 3;
         var isImplPhase = phaseTag.StartsWith("impl:", StringComparison.Ordinal);
+        var isQaE2ePhase = phaseTag.StartsWith("qa-e2e:", StringComparison.Ordinal);
+        // A pass is gated (OnPassValidate below) when the stage has a gate command.
+        var onPassGated = (isImplPhase || isQaE2ePhase)
+            && (!string.IsNullOrWhiteSpace(buildCommand)
+                || qualityCommands is { Count: > 0 }
+                || !string.IsNullOrWhiteSpace(testCommand));
         // The stage's brief, searched for plan-question ids whose answers the
         // stage must see (BuildPlanQuestionAnswersBlockAsync).
         var planReferenceText = generatorPrompt + "\n" + evaluatorPrompt;
@@ -9279,7 +9285,22 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     // name + the "how to fix" footer vary per stage.
                     var gf = lastGateFailure!;
                     var stage = gf.Stage;
-                    var (banner, gateNoun, fixHints) = stage switch
+                    // A test gate stopped at its time limit has no failing
+                    // assertion to read: the run as a whole must fit the limit.
+                    // hci:HUB-E2E-PORT 7.4-e2e (2026-12-14): a 37-minute suite
+                    // against an 8-minute gate was sent "the runner names the
+                    // failing test and the assertion that fired".
+                    var testTimedOut = stage == "test" && gf.Result.TimedOut;
+                    var testLimit = testTimeout ?? StoryBuildRunner.DefaultTimeout;
+                    var timeoutTests = testTimedOut
+                        ? GateFeedbackPrompt.ReadTimeoutTests(gf.Result.ErrorSummary, gf.Result.LogPath)
+                        : null;
+                    var (banner, gateNoun, fixHints) = testTimedOut
+                        ? (
+                            "║  TEST GATE TIMED OUT -- FIX THIS FIRST                        ║",
+                            $"DID NOT FINISH WITHIN THE TEST GATE'S TIME LIMIT OF {GateFeedbackPrompt.LimitText(testLimit).ToUpperInvariant()}",
+                            GateFeedbackPrompt.TimeoutFixHints(gf.Command, testLimit).ToArray())
+                        : stage switch
                     {
                         "quality" => (
                             "║  QUALITY GATE FAILURE FROM PRIOR ITERATION -- FIX THIS FIRST  ║",
@@ -9319,7 +9340,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     sb.AppendLine(banner);
                     sb.AppendLine("╚══════════════════════════════════════════════════════════════╝");
                     sb.AppendLine();
-                    sb.AppendLine($"Your iteration {iter - 1} diff {gateNoun}.");
+                    sb.AppendLine(GateFeedbackPrompt.Origin(stage, gateNoun, gf.Iter, gf.PostPass, iter));
                     sb.AppendLine($"  stage    : {stage}");
                     sb.AppendLine($"  command  : {gf.Command}");
                     sb.AppendLine($"  exit code: {bf.ExitCode}");
@@ -9327,7 +9348,18 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     sb.AppendLine($"  warnings : {bf.WarningCount}");
                     sb.AppendLine($"  duration : {bf.Duration.TotalSeconds:F2}s{(bf.TimedOut ? " (TIMED OUT)" : "")}");
                     sb.AppendLine();
-                    sb.AppendLine("GATE ERROR OUTPUT (verbatim from the command -- fix EVERY error):");
+                    if (timeoutTests is not null)
+                    {
+                        var ranTwice = bf.ErrorSummary?.StartsWith("(Second run.", StringComparison.Ordinal) == true;
+                        foreach (var line in GateFeedbackPrompt.TimeoutFacts(testLimit, ranTwice, timeoutTests))
+                        {
+                            sb.AppendLine(line);
+                        }
+                        sb.AppendLine();
+                    }
+                    sb.AppendLine(testTimedOut
+                        ? "GATE OUTPUT (verbatim from the command, up to where it was stopped):"
+                        : "GATE ERROR OUTPUT (verbatim from the command -- fix EVERY error):");
                     sb.AppendLine("```");
                     // Cap at ~6000 chars so the prompt stays under most
                     // model context windows even after the rest of the
@@ -9342,7 +9374,8 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     sb.AppendLine(summary);
                     sb.AppendLine("```");
                     sb.AppendLine();
-                    sb.AppendLine($"Three consecutive failed-gate iterations (across build/quality/test) will trip the gate threshold and stall the workstream. You are currently {consecutiveGateFailure} of {BuildFailThreshold}.");
+                    sb.AppendLine(GateFeedbackPrompt.AttemptLine(
+                        stage, gf.PostPass, consecutiveGateFailure, BuildFailThreshold, postPassRecoveryAttempts, MaxRecoveryAttempts));
                     sb.AppendLine();
                     sb.AppendLine("How to fix:");
                     foreach (var line in fixHints)
@@ -10460,7 +10493,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         // all-green iter below so the agent only sees
                         // CURRENT gate state, not a stale failure from
                         // a fix it already shipped.
-                        lastGateFailure = perIterFailure;
+                        lastGateFailure = perIterFailure with { Iter = iter };
 
                         await this.taskChannel.EmitAsync(workItemId, "task.gate-failed.detected", new
                         {
@@ -10995,6 +11028,34 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     gatePassAttached,
                 }, agentId: evalAgentId, crewId: evalCrewId, ct: iterCt);
             }
+            else if (isQaE2ePhase && onPassGated)
+            {
+                // A qa-e2e stage runs no per-iteration gate: its test gate runs
+                // only after this evaluator passes. Told nothing of it, the
+                // evaluator passed a suite it had itself timed at 37 minutes
+                // against an 8-minute gate (hci:HUB-E2E-PORT 7.4-e2e,
+                // 2026-12-14). Say what the pass must still clear, and the last
+                // time that gate rejected one.
+                var testLimit = testTimeout ?? StoryBuildRunner.DefaultTimeout;
+                var gf = lastGateFailure;
+                var timeoutTests = gf is { Stage: "test", Result.TimedOut: true }
+                    ? GateFeedbackPrompt.ReadTimeoutTests(gf.Result.ErrorSummary, gf.Result.LogPath)
+                    : null;
+                diffHeader = GateFeedbackPrompt.EvaluatorGateNote(
+                    testCommand, testLimit, gf?.Stage, gf?.Command, gf?.Result, gf?.Iter ?? 0, iter, timeoutTests);
+                if (diffHeader is not null)
+                {
+                    await this.taskChannel.EmitAsync(workItemId, "task.eval.gate-note-injected", new
+                    {
+                        iter,
+                        testCommand,
+                        limitSec = testLimit.TotalSeconds,
+                        lastFailureIter = gf?.Iter,
+                        lastFailureStage = gf?.Stage,
+                        lastFailureTimedOut = gf?.Result.TimedOut,
+                    }, agentId: evalAgentId, crewId: evalCrewId, ct: iterCt);
+                }
+            }
 
             // 2026-06-03 — deterministic anti-gaming guard. The generator may
             // have self-produced files in the operator-only
@@ -11425,10 +11486,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             // harness:DSH-M5 stage 1.3-e2e (2026-12-08) passed at 100 with four
             // of its five scenarios failing.
             Func<int, CancellationToken, Task<string?>>? onPassValidate = null;
-            if ((isImplPhase || phaseTag.StartsWith("qa-e2e:", StringComparison.Ordinal)) &&
-                (!string.IsNullOrWhiteSpace(buildCommand)
-                 || (qualityCommands is { Count: > 0 })
-                 || !string.IsNullOrWhiteSpace(testCommand)))
+            if (onPassGated)
             {
                 onPassValidate = async (validIter, validCt) =>
                 {
@@ -11490,6 +11548,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         // Also clear lastGateFailure so any subsequent
                         // operations on this loop (none today, but
                         // future hooks) don't see stale state.
+                        lastGateFailure = null;
                         return null;
                     }
 
@@ -11606,10 +11665,11 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
 
                     // Seed lastGateFailure so the GeneratorDelegate's
                     // prompt-prepend on the NEXT iter sees the failing
-                    // gate as if it had tripped per-iter. The per-iter
-                    // gate on the next iter will overwrite this once
-                    // the agent produces a new diff.
-                    lastGateFailure = failure;
+                    // gate. In an impl stage the per-iter gate on the next
+                    // iter overwrites it once the agent produces a new diff;
+                    // a qa-e2e stage has no per-iter gate, so it stands until
+                    // the next pass is gated, and says which iteration it is from.
+                    lastGateFailure = failure with { Iter = validIter, PostPass = true };
 
                     return BuildGateRejectionNote(failure, postPassRecoveryAttempts, MaxRecoveryAttempts);
                 };
@@ -13397,7 +13457,14 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// <param name="Stage">One of <c>"build"</c>, <c>"quality"</c>, <c>"test"</c>.</param>
     /// <param name="Command">Exact command that ran (e.g. <c>cargo fmt --check --all</c>).</param>
     /// <param name="Result">Underlying runner result with exit code, error counts, and error summary.</param>
-    private sealed record GateFailure(string Stage, string Command, StoryBuildResult Result);
+    private sealed record GateFailure(string Stage, string Command, StoryBuildResult Result)
+    {
+        /// <summary>The iteration whose code the gate ran on; 0 until the loop records it.</summary>
+        public int Iter { get; init; }
+
+        /// <summary>True when the gate ran after the evaluator passed (post-pass), not per iteration.</summary>
+        public bool PostPass { get; init; }
+    }
 }
 
 /// <summary>
