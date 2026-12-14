@@ -93,11 +93,16 @@ export function E2eGherkinPane({ workstreamId }: { workstreamId: string }) {
     setError(null);
     setLoading(true);
     setFilter(null);
+    // A refresh waits for the previous load: overlapping loads queue their git reads on
+    // the same clone, so each makes the other slower.
+    let inFlight = false;
     const load = () => {
+      if (inFlight) return;
+      inFlight = true;
       forgeApi.getWorkstreamE2e(workstreamId)
         .then((v) => { if (!cancelled) { setView(v); setError(null); } })
         .catch((e: unknown) => { if (!cancelled) setError(e instanceof Error ? e.message : String(e)); })
-        .finally(() => { if (!cancelled) setLoading(false); });
+        .finally(() => { inFlight = false; if (!cancelled) setLoading(false); });
     };
     load();
     const t = window.setInterval(load, REFRESH_MS);

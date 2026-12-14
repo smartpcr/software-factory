@@ -650,21 +650,52 @@ public sealed class RealStoryGitOps : IStoryGitOps
         return commits;
     }
 
-    public async Task<IReadOnlyList<string>?> ListFilesAsync(RepoRow? repo, string branch, CancellationToken ct = default)
+    public async Task<string?> ResolveTreeAsync(RepoRow? repo, string gitRef, CancellationToken ct = default)
     {
         var root = ResolveCloneRoot(repo);
-        await this.RunGitCaptureAsync(root, ct, "fetch", "origin", branch);
-        var (code, stdout, _) = await this.RunGitCaptureAsync(root, ct, "ls-tree", "-r", "--name-only", $"origin/{branch}");
+        var (code, stdout, _) = await this.RunGitCaptureAsync(root, ct, "rev-parse", "--verify", "--quiet", gitRef + "^{tree}");
+        var sha = stdout.Trim();
+        return code == 0 && sha.Length > 0 ? sha : null;
+    }
+
+    public async Task<IReadOnlyList<string>?> ListTreeFilesAsync(RepoRow? repo, string tree, CancellationToken ct = default)
+    {
+        var root = ResolveCloneRoot(repo);
+        var (code, stdout, _) = await this.RunGitCaptureAsync(root, ct, "ls-tree", "-r", "--name-only", tree);
         return code == 0
             ? stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             : null;
+    }
+
+    public async Task<IReadOnlyList<string>?> GrepTreeFilesAsync(RepoRow? repo, string tree, string text, string extension, CancellationToken ct = default)
+    {
+        var root = ResolveCloneRoot(repo);
+
+        // One process for the whole tree. git grep exits 1 when nothing matches, and prints
+        // each hit as "{tree}:{path}".
+        var (code, stdout, _) = await this.RunGitCaptureAsync(
+            root, ct, "grep", "-l", "-F", "-e", text, tree, "--", $":(icase)*{extension}");
+        if (code == 1)
+        {
+            return Array.Empty<string>();
+        }
+
+        if (code != 0)
+        {
+            return null;
+        }
+
+        var prefix = tree + ":";
+        return stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(l => l.StartsWith(prefix, StringComparison.Ordinal) ? l[prefix.Length..] : l)
+            .ToList();
     }
 
     public async Task<string?> ReadFileAtCommitAsync(RepoRow? repo, string commit, string filePath, CancellationToken ct = default)
     {
         var root = ResolveCloneRoot(repo);
 
-        // A file at a full commit sha never changes, so it is read once per process.
+        // A file at a full commit or tree sha never changes, so it is read once per process.
         var immutable = commit.Length == 40 && commit.All(Uri.IsHexDigit);
         var key = $"{root}|{commit}|{filePath}";
         if (immutable && fileAtCommitCache.TryGetValue(key, out var cached))

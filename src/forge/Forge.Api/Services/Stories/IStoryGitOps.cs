@@ -97,16 +97,30 @@ public interface IStoryGitOps
     Task<IReadOnlyList<FileCommit>> ListFileCommitsAsync(RepoRow? repo, string branch, string filePath, int max, CancellationToken ct = default);
 
     /// <summary>
-    /// Reads a file as it was at <paramref name="commit"/> (a sha, or a ref such as
-    /// <c>origin/{branch}</c> after <see cref="ListFilesAsync"/> fetched it); null when it did not exist there.
+    /// Reads a file as it was at <paramref name="commit"/> (a commit or tree sha from
+    /// <see cref="ResolveTreeAsync"/>, or a ref such as <c>origin/{branch}</c>); null when it
+    /// did not exist there.
     /// </summary>
     Task<string?> ReadFileAtCommitAsync(RepoRow? repo, string commit, string filePath, CancellationToken ct = default);
 
     /// <summary>
-    /// Fetches <paramref name="branch"/> and lists the paths in <c>origin/{branch}</c>'s tree;
-    /// null when the branch is not on origin. The E2E view finds a stage's <c>.feature</c> file with it.
+    /// The sha of the tree <paramref name="gitRef"/> (such as <c>origin/main</c>) points at, read
+    /// from the clone's own refs without a fetch; null when the clone has no such ref. A tree sha
+    /// names fixed content, so a reader can cache what it found in that tree under it. The E2E
+    /// view reads a stage's <c>.feature</c> file this way: the clone's <c>origin/</c> refs are
+    /// current because the agents push from it and the orchestrator fetches the base branch.
     /// </summary>
-    Task<IReadOnlyList<string>?> ListFilesAsync(RepoRow? repo, string branch, CancellationToken ct = default);
+    Task<string?> ResolveTreeAsync(RepoRow? repo, string gitRef, CancellationToken ct = default);
+
+    /// <summary>The paths in tree <paramref name="tree"/> (from <see cref="ResolveTreeAsync"/>); null on a git error.</summary>
+    Task<IReadOnlyList<string>?> ListTreeFilesAsync(RepoRow? repo, string tree, CancellationToken ct = default);
+
+    /// <summary>
+    /// The paths in tree <paramref name="tree"/> ending in <paramref name="extension"/> (any case)
+    /// whose content contains <paramref name="text"/> as written, in one <c>git grep</c>; empty
+    /// when none does, null on a git error.
+    /// </summary>
+    Task<IReadOnlyList<string>?> GrepTreeFilesAsync(RepoRow? repo, string tree, string text, string extension, CancellationToken ct = default);
 
     /// <summary>Merges <paramref name="branch"/> into <paramref name="baseBranch"/>; tests just copy the tree.</summary>
     Task MergeAsync(RepoRow? repo, string branch, string baseBranch, CancellationToken ct = default);

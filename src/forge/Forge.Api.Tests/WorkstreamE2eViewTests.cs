@@ -538,85 +538,20 @@ public class WorkstreamE2eViewTests
     {
         using var f = new ForgeWebApplicationFactory();
         using var client = f.CreateClient();
-        const string stage = "phase-lab-readiness/stage-stamp-probes";
-        const string implId = "ws-e2e-view-impl";
-        const string e2eId = "ws-e2e-view-impl-e2e";
 
-        using (var scope = f.Services.CreateScope())
+        // Named after neither {phase}_{stage}: found by its @phase- / @stage- tags.
+        await SeedStageAsync(f, new Dictionary<string, string>
         {
-            var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
-            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
-            var git = scope.ServiceProvider.GetRequiredService<IStoryGitOps>();
-            var product = await control.Products.FirstAsync();
-            var repo = new RepoRow
-            {
-                Id = "repo-e2e-view",
-                ProductId = product.Id,
-                Kind = "local",
-                RemoteUrl = "file://e2e-view",
-                DisplayName = "e2e-view",
-                DefaultBranch = "main",
-                CloneRoot = Path.Combine(Path.GetTempPath(), $"e2e-view-{Guid.NewGuid():N}"),
-            };
-            db.Repos.Add(repo);
-            db.WorkItems.Add(new WorkItemRow
-            {
-                Id = "WI-e2e-view",
-                Provider = "ado",
-                Track = "dev",
-                Type = "feature",
-                State = "active",
-                Title = "e2e view",
-                Priority = "med",
-                CreatedAt = DateTimeOffset.UtcNow,
-                UpdatedAt = DateTimeOffset.UtcNow,
-            });
-            db.StorySpawns.Add(new StorySpawnRow
-            {
-                Id = "spawn-e2e-view",
-                StoryId = "WI-e2e-view",
-                StoryTitle = "e2e view",
-                Phase = StorySpawnPhases.Implement,
-                PlanBranch = "story/WI-e2e-view/plan",
-                BaseBranch = "main",
-                DecompositionApproved = true,
-                RepoId = repo.Id,
-                CreatedAt = DateTimeOffset.UtcNow,
-                UpdatedAt = DateTimeOffset.UtcNow,
-                StoryPoints = 3,
-            });
-            db.Workstreams.Add(Ws(implId, stage, WorkstreamCategories.Impl, repo.Id));
-            db.Workstreams.Add(Ws(e2eId, stage + CrewStoryArtifactStrategy.QaE2eAnchorSuffix, WorkstreamCategories.QaE2e, repo.Id));
-            db.TaskTranscriptEvents.Add(Event(e2eId, "task.toolcall", new { role = "evaluator", toolCallId = "c1", toolPayload = JsonSerializer.Serialize(new { command = "cargo test --features e2e" }) }));
-            db.TaskTranscriptEvents.Add(Event(e2eId, "task.toolresult", new
-            {
-                role = "evaluator",
-                toolCallId = "c1",
-                toolPayload = JsonSerializer.Serialize(new
-                {
-                    content = "test e2e::leftover_counter_is_read_only ... ok\n"
-                        + "test e2e::rr0304_baseline_recorded_and_stable ... ignored, lab-only\n"
-                        + "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.10s",
-                }),
-            }));
-            await control.SaveChangesAsync();
-            await db.SaveChangesAsync();
+            ["tests/e2e/other.feature"] = OtherFeature,
+            ["tests/e2e/stamp.feature"] = Feature,
+        }, branchE2e: false);
 
-            // Named after neither {phase}_{stage}: found by its @phase- / @stage- tags.
-            await git.EnsureBranchAsync(repo, "main", "main", default);
-            await git.CommitFilesAsync(repo, "main", "seed", new Dictionary<string, string>
-            {
-                ["tests/e2e/other.feature"] = "@phase-other @stage-stamp-probes\nFeature: Other\n  Scenario: x\n    Given y\n",
-                ["tests/e2e/stamp.feature"] = Feature,
-            }, "seed feature", default);
-        }
-
-        var resp = await client.GetAsync($"/api/workstreams/{implId}/e2e");
+        var resp = await client.GetAsync($"/api/workstreams/{ImplId}/e2e");
 
         Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
         using var json = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
         var root = json.RootElement;
-        Assert.Equal(e2eId, root.GetProperty("e2eWorkstreamId").GetString());
+        Assert.Equal(E2eId, root.GetProperty("e2eWorkstreamId").GetString());
         Assert.Equal("origin/main", root.GetProperty("sourceRef").GetString());
         var feature = Assert.Single(root.GetProperty("features").EnumerateArray());
         Assert.Equal("tests/e2e/stamp.feature", feature.GetProperty("path").GetString());
@@ -634,6 +569,158 @@ public class WorkstreamE2eViewTests
         var run = Assert.Single(root.GetProperty("runs").EnumerateArray());
         Assert.Equal("cargo test --features e2e", run.GetProperty("command").GetString());
         Assert.Equal("evaluator", run.GetProperty("role").GetString());
+    }
+
+    [Fact]
+    public async Task Endpoint_refresh_with_no_new_commit_only_resolves_the_branch_and_a_new_commit_is_read()
+    {
+        using var f = new ForgeWebApplicationFactory();
+        using var client = f.CreateClient();
+        var (git, repo) = await SeedStageAsync(f, new Dictionary<string, string>
+        {
+            ["tests/e2e/other.feature"] = OtherFeature,
+            ["tests/e2e/stamp.feature"] = Feature,
+        }, branchE2e: true);
+
+        // First load searches the E2E branch's tree: resolve, ls-tree, grep, and a read
+        // of each of the two files that mention the stage tag. Found there, so main is not read.
+        var before = git.TreeReads;
+        var first = await GetTitlesAsync(client);
+        Assert.Equal(5, git.TreeReads - before);
+        Assert.Equal("origin/" + E2eBranch, first.SourceRef);
+        Assert.Contains("leftover counter is read-only", first.Titles);
+
+        // Nothing new on the branch: only the branch is resolved, and the view is the same.
+        before = git.TreeReads;
+        var second = await GetTitlesAsync(client);
+        Assert.Equal(1, git.TreeReads - before);
+        Assert.Equal(first.Titles, second.Titles);
+
+        // A commit gives the branch a new tree, which is searched again.
+        await git.CommitFilesAsync(repo, E2eBranch, "e2e", new Dictionary<string, string>
+        {
+            ["tests/e2e/stamp.feature"] = Feature.Replace("leftover counter is read-only", "leftover counter stays read-only", StringComparison.Ordinal),
+        }, "rename scenario", default);
+        var third = await GetTitlesAsync(client);
+        Assert.Contains("leftover counter stays read-only", third.Titles);
+        Assert.DoesNotContain("leftover counter is read-only", third.Titles);
+    }
+
+    [Fact]
+    public async Task Endpoint_does_not_search_the_base_branch_again_when_it_has_the_e2e_branch_tree()
+    {
+        using var f = new ForgeWebApplicationFactory();
+        using var client = f.CreateClient();
+
+        // No feature for this stage yet; other.feature has the stage tag but not the phase tag.
+        var (git, _) = await SeedStageAsync(f, new Dictionary<string, string>
+        {
+            ["tests/e2e/other.feature"] = OtherFeature,
+        }, branchE2e: true);
+
+        var before = git.TreeReads;
+        var view = await GetTitlesAsync(client);
+
+        // E2E branch: resolve, ls-tree, grep, read other.feature. Main: resolve only, same tree.
+        Assert.Equal(5, git.TreeReads - before);
+        Assert.Empty(view.Titles);
+        Assert.Equal("origin/main", view.SourceRef);
+    }
+
+    private const string StageAnchor = "phase-lab-readiness/stage-stamp-probes";
+    private const string ImplId = "ws-e2e-view-impl";
+    private const string E2eId = "ws-e2e-view-impl-e2e";
+    private const string E2eBranch = "ws/" + E2eId;
+    private const string OtherFeature = "@phase-other @stage-stamp-probes\nFeature: Other\n  Scenario: x\n    Given y\n";
+
+    /// <summary>
+    /// A stage with an impl and an E2E workstream, one recorded E2E run, and
+    /// <paramref name="mainFiles"/> on main; with <paramref name="branchE2e"/> the E2E branch
+    /// is cut from main, so both have the same tree.
+    /// </summary>
+    private static async Task<(InMemoryStoryGitOps Git, RepoRow Repo)> SeedStageAsync(
+        ForgeWebApplicationFactory f, IReadOnlyDictionary<string, string> mainFiles, bool branchE2e)
+    {
+        using var scope = f.Services.CreateScope();
+        var control = scope.ServiceProvider.GetRequiredService<ControlDbContext>();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        var git = (InMemoryStoryGitOps)scope.ServiceProvider.GetRequiredService<IStoryGitOps>();
+        var product = await control.Products.FirstAsync();
+        var repo = new RepoRow
+        {
+            Id = "repo-e2e-view",
+            ProductId = product.Id,
+            Kind = "local",
+            RemoteUrl = "file://e2e-view",
+            DisplayName = "e2e-view",
+            DefaultBranch = "main",
+            CloneRoot = Path.Combine(Path.GetTempPath(), $"e2e-view-{Guid.NewGuid():N}"),
+        };
+        db.Repos.Add(repo);
+        db.WorkItems.Add(new WorkItemRow
+        {
+            Id = "WI-e2e-view",
+            Provider = "ado",
+            Track = "dev",
+            Type = "feature",
+            State = "active",
+            Title = "e2e view",
+            Priority = "med",
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow,
+        });
+        db.StorySpawns.Add(new StorySpawnRow
+        {
+            Id = "spawn-e2e-view",
+            StoryId = "WI-e2e-view",
+            StoryTitle = "e2e view",
+            Phase = StorySpawnPhases.Implement,
+            PlanBranch = "story/WI-e2e-view/plan",
+            BaseBranch = "main",
+            DecompositionApproved = true,
+            RepoId = repo.Id,
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow,
+            StoryPoints = 3,
+        });
+        db.Workstreams.Add(Ws(ImplId, StageAnchor, WorkstreamCategories.Impl, repo.Id));
+        db.Workstreams.Add(Ws(E2eId, StageAnchor + CrewStoryArtifactStrategy.QaE2eAnchorSuffix, WorkstreamCategories.QaE2e, repo.Id));
+        db.TaskTranscriptEvents.Add(Event(E2eId, "task.toolcall", new { role = "evaluator", toolCallId = "c1", toolPayload = JsonSerializer.Serialize(new { command = "cargo test --features e2e" }) }));
+        db.TaskTranscriptEvents.Add(Event(E2eId, "task.toolresult", new
+        {
+            role = "evaluator",
+            toolCallId = "c1",
+            toolPayload = JsonSerializer.Serialize(new
+            {
+                content = "test e2e::leftover_counter_is_read_only ... ok\n"
+                    + "test e2e::rr0304_baseline_recorded_and_stable ... ignored, lab-only\n"
+                    + "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.10s",
+            }),
+        }));
+        await control.SaveChangesAsync();
+        await db.SaveChangesAsync();
+
+        await git.EnsureBranchAsync(repo, "main", "main", default);
+        await git.CommitFilesAsync(repo, "main", "seed", new Dictionary<string, string>(mainFiles), "seed feature", default);
+        if (branchE2e)
+        {
+            await git.EnsureBranchAsync(repo, E2eBranch, "main", default);
+        }
+
+        return (git, repo);
+    }
+
+    private static async Task<(string? SourceRef, List<string> Titles)> GetTitlesAsync(HttpClient client)
+    {
+        var resp = await client.GetAsync($"/api/workstreams/{ImplId}/e2e");
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        using var json = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        var root = json.RootElement;
+        var titles = root.GetProperty("features").EnumerateArray()
+            .SelectMany(x => x.GetProperty("scenarios").EnumerateArray())
+            .Select(x => x.GetProperty("title").GetString()!)
+            .ToList();
+        return (root.GetProperty("sourceRef").GetString(), titles);
     }
 
     private static WorkstreamE2eView.RecordedRun Recorded(long id, DateTimeOffset at, string role, string output) =>

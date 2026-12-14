@@ -6,6 +6,7 @@
 
 namespace Forge.Api.Services.Stories.E2e;
 
+using System.Collections.Concurrent;
 using System.Text.Json;
 using Forge.Api.Persistence;
 using Microsoft.EntityFrameworkCore;
@@ -33,6 +34,11 @@ public static class WorkstreamE2eView
     private const int MaxFeatureScan = 300;
     private const int MaxHistory = 12;
     private const int MinLooseWords = 3;
+    private const int FeatureCacheLimit = 512;
+
+    // "{clone}|{tree sha}|{stage anchor}" -> the stage's feature files in that tree. A tree sha
+    // names fixed content, so an entry never goes stale; the cache is only emptied when full.
+    private static readonly ConcurrentDictionary<string, IReadOnlyList<(string Path, string Text)>> featureCache = new(StringComparer.Ordinal);
 
     /// <summary>A step; <paramref name="DurationMs"/> only when the runner timed the step itself.</summary>
     public sealed record StepView(
@@ -432,20 +438,36 @@ public static class WorkstreamE2eView
             ?? live.FirstOrDefault();
     }
 
+    /// <summary>
+    /// Finds the stage's feature files on the E2E branch, else on the base branch. Reads the
+    /// clone's own <c>origin/</c> refs and fetches nothing: the E2E agents push from this
+    /// clone, which moves <c>origin/{e2e branch}</c>, and the orchestrator fetches the base
+    /// branch. Each branch resolves to a tree sha, and what a tree holds for a stage is
+    /// cached under that sha, so a refresh with nothing new costs one <c>rev-parse</c> per
+    /// branch. A branch whose tree was already searched is not searched again.
+    /// </summary>
+    /// <remarks>
+    /// Every git call on a clone waits its turn behind the orchestrator's (one at a time per
+    /// clone, <see cref="Forge.Api.Services.Git.SharedRepoGitGate"/>), so the number of calls
+    /// sets how long the tab takes. The search used to fetch each branch and run one
+    /// <c>git show</c> per <c>.feature</c> file on every refresh: about 126 calls for a stage
+    /// with no feature yet in a repo of 61 features (hci:HUB-E2E-PORT stage 7.4, 2026-12-14:
+    /// 10 to more than 30 seconds a load). Now a tree not searched before takes an
+    /// <c>ls-tree</c>, one <c>git grep</c> when no file has the stage's name, and a read per match.
+    /// </remarks>
     private static async Task<(string? Ref, List<(string Path, string Text)> Files)> FindFeaturesAsync(
         IStoryGitOps git, RepoRow? repo, string stageAnchor, string? e2eBranch, string baseBranch, CancellationToken ct)
     {
-        var expected = ExpectedFileName(stageAnchor);
-        var phaseTag = "@" + PhaseTag(stageAnchor);
-        var stageTag = "@" + StageTag(stageAnchor);
         string? lastRef = null;
+        var searched = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var branch in new[] { e2eBranch, baseBranch }.Where(b => !string.IsNullOrEmpty(b)).Distinct(StringComparer.Ordinal))
         {
-            IReadOnlyList<string>? tree;
+            var gitRef = $"origin/{branch}";
+            string? tree;
             try
             {
-                tree = await git.ListFilesAsync(repo, branch!, ct);
+                tree = await git.ResolveTreeAsync(repo, gitRef, ct);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -457,38 +479,92 @@ public static class WorkstreamE2eView
                 continue;
             }
 
-            lastRef = $"origin/{branch}";
-            var features = tree.Where(p => p.EndsWith(".feature", StringComparison.OrdinalIgnoreCase)).ToList();
-            var found = new List<(string, string)>();
-
-            // By name first, then by the phase and stage tags.
-            foreach (var path in features.Where(p => Path.GetFileNameWithoutExtension(p).Equals(expected, StringComparison.OrdinalIgnoreCase)))
+            lastRef = gitRef;
+            if (!searched.Add(tree))
             {
-                if (await git.ReadFileAtCommitAsync(repo, lastRef, path, ct) is { } text)
+                continue;
+            }
+
+            var key = $"{repo?.CloneRoot ?? repo?.Id}|{tree}|{stageAnchor}";
+            if (!featureCache.TryGetValue(key, out var found))
+            {
+                found = await SearchTreeAsync(git, repo, tree, stageAnchor, ct);
+                if (found is null)
+                {
+                    // A git error: try the next branch, and search this tree again next time.
+                    continue;
+                }
+
+                if (featureCache.Count >= FeatureCacheLimit)
+                {
+                    featureCache.Clear();
+                }
+
+                featureCache[key] = found;
+            }
+
+            if (found.Count > 0)
+            {
+                return (gitRef, found.ToList());
+            }
+        }
+
+        return (lastRef, new List<(string, string)>());
+    }
+
+    /// <summary>The stage's feature files in <paramref name="tree"/>: by name, else by its phase and stage tags; null on a git error.</summary>
+    private static async Task<IReadOnlyList<(string Path, string Text)>?> SearchTreeAsync(
+        IStoryGitOps git, RepoRow? repo, string tree, string stageAnchor, CancellationToken ct)
+    {
+        var expected = ExpectedFileName(stageAnchor);
+        var phaseTag = "@" + PhaseTag(stageAnchor);
+        var stageTag = "@" + StageTag(stageAnchor);
+        try
+        {
+            var paths = await git.ListTreeFilesAsync(repo, tree, ct);
+            if (paths is null)
+            {
+                return null;
+            }
+
+            var found = new List<(string, string)>();
+            foreach (var path in paths.Where(p => p.EndsWith(".feature", StringComparison.OrdinalIgnoreCase)
+                && Path.GetFileNameWithoutExtension(p).Equals(expected, StringComparison.OrdinalIgnoreCase)))
+            {
+                if (await git.ReadFileAtCommitAsync(repo, tree, path, ct) is { } text)
                 {
                     found.Add((path, text));
                 }
             }
 
-            if (found.Count == 0)
+            if (found.Count > 0)
             {
-                foreach (var path in features.Take(MaxFeatureScan))
+                return found;
+            }
+
+            // git grep finds the files that mention the stage tag; HasTag then checks both
+            // tags as whole words (@stage-a must not match @stage-ab).
+            var tagged = await git.GrepTreeFilesAsync(repo, tree, stageTag, ".feature", ct);
+            if (tagged is null)
+            {
+                return null;
+            }
+
+            foreach (var path in tagged.Take(MaxFeatureScan))
+            {
+                if (await git.ReadFileAtCommitAsync(repo, tree, path, ct) is { } text
+                    && HasTag(text, stageTag) && HasTag(text, phaseTag))
                 {
-                    if (await git.ReadFileAtCommitAsync(repo, lastRef, path, ct) is { } text
-                        && HasTag(text, stageTag) && HasTag(text, phaseTag))
-                    {
-                        found.Add((path, text));
-                    }
+                    found.Add((path, text));
                 }
             }
 
-            if (found.Count > 0)
-            {
-                return (lastRef, found);
-            }
+            return found;
         }
-
-        return (lastRef, new List<(string, string)>());
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return null;
+        }
     }
 
     private static bool HasTag(string text, string tag)

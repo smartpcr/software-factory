@@ -42,6 +42,7 @@ public sealed class InMemoryStoryGitOps : IStoryGitOps
     // commit's tree, for ListFileCommitsAsync / ReadFileAtCommitAsync.
     private readonly ConcurrentDictionary<string, List<FileCommitSnapshot>> history = new();
     private readonly ConcurrentDictionary<string, IReadOnlyDictionary<string, string>> commitTrees = new();
+    private int treeReads;
 
     public Task EnsureBranchAsync(RepoRow? repo, string branch, string baseBranch, CancellationToken ct = default)
     {
@@ -143,6 +144,7 @@ public sealed class InMemoryStoryGitOps : IStoryGitOps
 
     public Task<string?> ReadFileAtCommitAsync(RepoRow? repo, string commit, string filePath, CancellationToken ct = default)
     {
+        Interlocked.Increment(ref this.treeReads);
         if (commit.StartsWith("origin/", StringComparison.Ordinal))
         {
             return this.ReadFileAsync(repo, commit["origin/".Length..], filePath, ct);
@@ -151,14 +153,40 @@ public sealed class InMemoryStoryGitOps : IStoryGitOps
         return Task.FromResult(this.commitTrees.TryGetValue(commit, out var tree) && tree.TryGetValue(filePath, out var text) ? text : null);
     }
 
-    public Task<IReadOnlyList<string>?> ListFilesAsync(RepoRow? repo, string branch, CancellationToken ct = default)
+    /// <summary>Calls to <see cref="ResolveTreeAsync"/>, <see cref="ListTreeFilesAsync"/>, <see cref="GrepTreeFilesAsync"/> and <see cref="ReadFileAtCommitAsync"/>, so tests can count the reads a view makes.</summary>
+    public int TreeReads => this.treeReads;
+
+    public Task<string?> ResolveTreeAsync(RepoRow? repo, string gitRef, CancellationToken ct = default)
     {
+        Interlocked.Increment(ref this.treeReads);
+        var branch = gitRef.StartsWith("origin/", StringComparison.Ordinal) ? gitRef["origin/".Length..] : gitRef;
         foreach (var t in this.ReadCandidates(repo, branch))
         {
-            return Task.FromResult<IReadOnlyList<string>?>(t.Keys.ToList());
+            // The tree's own hash, so the same content resolves to the same tree on any branch.
+            var sha = ShaOf(t);
+            this.commitTrees[sha] = new Dictionary<string, string>(t, StringComparer.Ordinal);
+            return Task.FromResult<string?>(sha);
         }
 
-        return Task.FromResult<IReadOnlyList<string>?>(null);
+        return Task.FromResult<string?>(null);
+    }
+
+    public Task<IReadOnlyList<string>?> ListTreeFilesAsync(RepoRow? repo, string tree, CancellationToken ct = default)
+    {
+        Interlocked.Increment(ref this.treeReads);
+        return Task.FromResult<IReadOnlyList<string>?>(
+            this.commitTrees.TryGetValue(tree, out var t) ? t.Keys.ToList() : null);
+    }
+
+    public Task<IReadOnlyList<string>?> GrepTreeFilesAsync(RepoRow? repo, string tree, string text, string extension, CancellationToken ct = default)
+    {
+        Interlocked.Increment(ref this.treeReads);
+        return Task.FromResult<IReadOnlyList<string>?>(
+            this.commitTrees.TryGetValue(tree, out var t)
+                ? t.Where(kv => kv.Key.EndsWith(extension, StringComparison.OrdinalIgnoreCase) && kv.Value.Contains(text, StringComparison.Ordinal))
+                    .Select(kv => kv.Key)
+                    .ToList()
+                : null);
     }
 
     private sealed record FileCommitSnapshot(string Sha, string Subject, IReadOnlyDictionary<string, string> Tree);
