@@ -9045,6 +9045,78 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             && (!string.IsNullOrWhiteSpace(buildCommand)
                 || qualityCommands is { Count: > 0 }
                 || !string.IsNullOrWhiteSpace(testCommand));
+
+        // The carried gate failure is kept on the stage's transcript
+        // (GateFailureRecord), so a run of this loop started after a Forge.Api
+        // restart takes it back, and its counts unless the operator clicked Retry
+        // since. hci:HUB-E2E-PORT 7.4-e2e, 2026-12-14: after the 2:27 PM restart
+        // iteration 3 was told of no failure, and its rejected passes were back at 0.
+        async Task CarryGateFailureAsync(GateFailure failure, CancellationToken c)
+        {
+            lastGateFailure = failure;
+            await this.taskChannel.EmitAsync(
+                workItemId,
+                GateFailureRecord.CarriedKind,
+                GateFailureRecord.From(failure.Stage, failure.Command, failure.Iter, failure.PostPass, failure.Result, consecutiveGateFailure, postPassRecoveryAttempts),
+                agentId: genAgentId,
+                crewId: crew.Id,
+                ct: c);
+        }
+
+        async Task ClearGateFailureAsync(int atIter, CancellationToken c)
+        {
+            if (lastGateFailure is null)
+            {
+                return;
+            }
+
+            var cleared = lastGateFailure;
+            lastGateFailure = null;
+            await this.taskChannel.EmitAsync(workItemId, GateFailureRecord.ClearedKind, new
+            {
+                iter = atIter,
+                stage = cleared.Stage,
+                failedIter = cleared.Iter,
+            }, agentId: genAgentId, crewId: crew.Id, ct: c);
+        }
+
+        if (onPassGated)
+        {
+            try
+            {
+                using var restoreScope = this.scopeFactory.CreateScope();
+                var outstanding = await GateFailureRecord.FindOutstandingAsync(
+                    restoreScope.ServiceProvider.GetRequiredService<ProductDbContext>(), workItemId, ct);
+                if (outstanding is { Failure: var kept })
+                {
+                    lastGateFailure = new GateFailure(kept.Stage, kept.Command, kept.ToResult()) { Iter = kept.Iter, PostPass = kept.PostPass };
+                    if (!outstanding.RetriedSince)
+                    {
+                        consecutiveGateFailure = kept.ConsecutiveGateFailure;
+                        postPassRecoveryAttempts = kept.PostPassRecoveryAttempts;
+                    }
+
+                    // A failed gate leaves no green chain to rely on.
+                    gatePassLookedUp = true;
+                    await this.taskChannel.EmitAsync(workItemId, "task.gate.failure-restored", new
+                    {
+                        stage = kept.Stage,
+                        command = kept.Command,
+                        failedIter = kept.Iter,
+                        postPass = kept.PostPass,
+                        timedOut = kept.TimedOut,
+                        countsRestored = !outstanding.RetriedSince,
+                        consecutiveGateFailure,
+                        postPassRecoveryAttempts,
+                    }, agentId: genAgentId, crewId: crew.Id, ct: ct);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                this.logger?.LogWarning(ex, "{WorkItemId}: could not read the carried gate failure; starting without it.", workItemId);
+            }
+        }
+
         // The stage's brief, searched for plan-question ids whose answers the
         // stage must see (BuildPlanQuestionAnswersBlockAsync).
         var planReferenceText = generatorPrompt + "\n" + evaluatorPrompt;
@@ -9171,7 +9243,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             // base merge, which would move the worktree off the turn's content.
             if (isImplPhase && await this.TryReplayGeneratorCheckpointAsync(workItemId, workspace, iter, genAgentId, crew.Id, iterCt) is { } replay)
             {
-                lastGateFailure = null;
+                await ClearGateFailureAsync(iter, iterCt);
                 consecutiveGateFailure = 0;
                 lastGreenGateSha = replay.State.LastGreenGateSha;
                 steeringReadAt = replay.State.SteeringReadAt;
@@ -10493,7 +10565,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         // all-green iter below so the agent only sees
                         // CURRENT gate state, not a stale failure from
                         // a fix it already shipped.
-                        lastGateFailure = perIterFailure with { Iter = iter };
+                        await CarryGateFailureAsync(perIterFailure with { Iter = iter }, iterCt);
 
                         await this.taskChannel.EmitAsync(workItemId, "task.gate-failed.detected", new
                         {
@@ -10693,7 +10765,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         // Reset the streak and clear the carry-forward
                         // failure so iter N+1 doesn't see stale output.
                         consecutiveGateFailure = 0;
-                        lastGateFailure = null;
+                        await ClearGateFailureAsync(iter, iterCt);
                     }
                 }
                 // changedCount == -1 → inconclusive, leave counter as-is.
@@ -11548,7 +11620,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         // Also clear lastGateFailure so any subsequent
                         // operations on this loop (none today, but
                         // future hooks) don't see stale state.
-                        lastGateFailure = null;
+                        await ClearGateFailureAsync(validIter, validCt);
                         return null;
                     }
 
@@ -11669,7 +11741,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     // iter overwrites it once the agent produces a new diff;
                     // a qa-e2e stage has no per-iter gate, so it stands until
                     // the next pass is gated, and says which iteration it is from.
-                    lastGateFailure = failure with { Iter = validIter, PostPass = true };
+                    await CarryGateFailureAsync(failure with { Iter = validIter, PostPass = true }, validCt);
 
                     return BuildGateRejectionNote(failure, postPassRecoveryAttempts, MaxRecoveryAttempts);
                 };

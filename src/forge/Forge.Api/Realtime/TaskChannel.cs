@@ -89,6 +89,10 @@ public sealed class TaskChannel
         // The operator's Retry: the pre-merge gate counts its failures in a row
         // from the later of the last pass and the last Retry.
         "task.operator.retry",
+        // The gate failure a gen/eval loop carries into its next iteration, and
+        // its clearing: a new run of the loop (after a restart) takes the failure
+        // back from these (GateFailureRecord), so neither may be evicted.
+        "task.gate.failure-carried", "task.gate.failure-cleared",
     };
 
     /// <summary>
