@@ -16,7 +16,8 @@ using System.Text.RegularExpressions;
 /// <c>## Plan Gaps</c> heading and Forge reopens the plan to settle it.
 ///
 /// <para>An agent that writes <c>## Open Questions</c> out of habit is reporting
-/// the same thing, so those count as gaps too.</para>
+/// the same thing, so those count as gaps too. Each such bullet is kept whole, so
+/// the question keeps the sentence that says what it is about.</para>
 ///
 /// <para>A step the plan already names as the operator's (renew a lab reservation,
 /// land a patch in another repository) that simply has not been done is not a plan
@@ -81,9 +82,11 @@ public static class PlanGapExtractor
             if (seen.Add(gap)) gaps.Add(gap);
         }
 
-        foreach (var question in OpenQuestionsExtractor.Extract(generatorText))
+        // An Open Questions bullet is kept whole: cut down to its question
+        // sentence it can read "Is that acceptable?" with nothing to refer to.
+        foreach (var question in OpenQuestionsExtractor.ExtractWithContext(generatorText))
         {
-            var text = Clean(question.Text);
+            var text = Clean(question);
             if (text.Length > 0 && seen.Add(text)) gaps.Add(text);
         }
 

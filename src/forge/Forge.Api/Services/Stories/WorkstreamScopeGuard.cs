@@ -412,6 +412,54 @@ public static class WorkstreamScopeGuard
         bestPriorScore >= OffTaskHealthyScoreSuppress || latestScopeDim >= OffTaskEvaluatorScopeSuppress;
 
     /// <summary>
+    /// The files of an iteration's changed list that the stage's branch itself
+    /// changes against its base branch (<paramref name="branchChanges"/>). The
+    /// iteration's list is taken against the stage's own remote branch. Until the
+    /// stage's first push, that branch can sit far behind the base the worktree
+    /// was just brought up to, and the list then holds every file the base gained
+    /// in between (harness:DSH-M5 stage 4.2, 2026-12-13: 293 files counted, 8 of
+    /// them the agent's, and 279 called off-task). An empty
+    /// <paramref name="branchChanges"/> means the stage's own changes are not
+    /// known, so the list is returned as it is.
+    /// </summary>
+    public static IReadOnlyList<string> OwnChanges(
+        IReadOnlyList<string> changedFiles, IReadOnlyCollection<string>? branchChanges)
+    {
+        if (branchChanges is null || branchChanges.Count == 0)
+        {
+            return changedFiles;
+        }
+
+        var own = new HashSet<string>(branchChanges.Select(Normalize), StringComparer.OrdinalIgnoreCase);
+        return changedFiles.Where(f => own.Contains(Normalize(f))).ToList();
+
+        static string Normalize(string path) => path.Replace('\\', '/').Trim().Trim('/');
+    }
+
+    /// <summary>
+    /// The declared scope, widened by the areas of the files the evaluator's
+    /// latest notes name (<paramref name="reviewerNamedPaths"/>). A generator that
+    /// edits the files its reviewer told it to fix is on task, whatever the plan's
+    /// target list says: the guard is there to stop work nobody asked for
+    /// (harness:DSH-M5 stage 4.2, 2026-12-13: the notes asked for fixes in
+    /// <c>internal/boot/builtin</c> and <c>internal/boot/profile</c>, the declared
+    /// scope was <c>internal/llm/provider</c>, and the next iteration was stopped
+    /// for making them). An unknown scope stays unknown, so the guard stays off.
+    /// </summary>
+    public static IReadOnlySet<string> WithReviewerNamedFiles(
+        IReadOnlySet<string> scopeKeys, IEnumerable<string>? reviewerNamedPaths)
+    {
+        if (scopeKeys.Count == 0 || reviewerNamedPaths is null)
+        {
+            return scopeKeys;
+        }
+
+        var widened = new HashSet<string>(scopeKeys, StringComparer.OrdinalIgnoreCase);
+        widened.UnionWith(ScopeKeysFromTargets(reviewerNamedPaths));
+        return widened;
+    }
+
+    /// <summary>
     /// The evaluator's <c>scope</c> dimension (0..10) from a deliverable's
     /// <c>DimsJson</c>, or null when absent or malformed.
     /// </summary>

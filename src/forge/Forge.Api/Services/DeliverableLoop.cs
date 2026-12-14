@@ -241,7 +241,16 @@ public sealed record GeneratorRunOutput(
     /// Its cost already went to the usage ledger when it ran, so the loop
     /// does not write it again; the deliverable row still carries it.
     /// </summary>
-    bool Replayed = false);
+    bool Replayed = false,
+    /// <summary>
+    /// True when the turn changed no file because it was waiting on background
+    /// work it had declared in <c>.forge/waiting.json</c> (a measurement, a lane
+    /// run): Forge held the loop until that work ended, or the wait-only guard
+    /// ended the turn. Such a turn has nothing to grade yet, and the next turn
+    /// acts on the results, so the loop does not read it as a pair that produced
+    /// nothing (<see cref="SloppyReasons.NoProgressScoreZero"/>).
+    /// </summary>
+    bool WaitedOnBackgroundWork = false);
 
 /// <summary>
 /// Phase 65 — per-iter commit snapshot captured by the producer right
@@ -1988,7 +1997,13 @@ public sealed class DeliverableLoop : IDeliverableLoop
             var fileChangeTotal = (row.FilesAdded ?? 0)
                 + (row.FilesModified ?? 0)
                 + (row.FilesDeleted ?? 0);
-            if (lastScore.Score == 0 && snapshotPresent && fileChangeTotal == 0)
+            // A turn that waited on background work it declared is not such an
+            // iteration: its results arrive for the next turn. Ending the pair
+            // here wiped the stage and handed it to a new pair, which started
+            // the same hour-long measurement again (harness:DSH-M5 stage 3.9,
+            // 2026-12-13 12:49: the first turn started the measurement the
+            // stage's first step asks for, and was reassigned when it ended).
+            if (lastScore.Score == 0 && snapshotPresent && fileChangeTotal == 0 && !gen.WaitedOnBackgroundWork)
             {
                 verdict = "sloppy";
                 row.Verdict = verdict;

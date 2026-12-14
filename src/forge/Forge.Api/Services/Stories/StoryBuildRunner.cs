@@ -44,17 +44,27 @@ public static class StoryBuildRunner
     /// for the lifetime of each <see cref="RunBuildAsync"/> process run and
     /// released only after the run's tree is reaped (see the <c>using</c> order
     /// in <see cref="RunBuildAsync"/>). Override via the
-    /// <c>FORGE_GATE_MAX_CONCURRENCY</c> env var; default is the core count
-    /// clamped to [4, 16] — generous enough not to bottleneck normal operation
-    /// while bounding the worst case.
+    /// <c>FORGE_GATE_MAX_CONCURRENCY</c> env var; the default is one gate per
+    /// eight cores, clamped to [2, 4]. A gate waiting for a slot is not yet
+    /// running, so the wait does not count toward its timeout.
     /// </summary>
-    private static readonly SemaphoreSlim GateConcurrency = new(ResolveGateConcurrency());
+    private static readonly SemaphoreSlim GateConcurrency = new(ResolveGateConcurrency(
+        Environment.GetEnvironmentVariable("FORGE_GATE_MAX_CONCURRENCY"), Environment.ProcessorCount));
 
-    private static int ResolveGateConcurrency()
+    /// <summary>
+    /// How many gates run at once. A gate (<c>go vet</c>, <c>dotnet build</c>)
+    /// already uses every core, so more gates at once add no throughput and only
+    /// stretch each one toward its timeout. The earlier default was the core
+    /// count clamped to [4, 16]: on a 32-core machine 16 gates started together
+    /// whenever a lane released the stages waiting for it, and a gate that takes
+    /// 96 to 246 seconds alone took over 16 minutes (harness:DSH-M5, 2026-12-13:
+    /// all 16 gates started at 12:49 timed out at 20 minutes, and of 14 started
+    /// at 16:15 six passed in 960 to 1004 seconds and eight timed out).
+    /// </summary>
+    internal static int ResolveGateConcurrency(string? overrideValue, int processorCount)
     {
-        var raw = Environment.GetEnvironmentVariable("FORGE_GATE_MAX_CONCURRENCY");
-        if (int.TryParse(raw, out var n) && n >= 1) return n;
-        return Math.Clamp(Environment.ProcessorCount, 4, 16);
+        if (int.TryParse(overrideValue, out var n) && n >= 1) return n;
+        return Math.Clamp(processorCount / 8, 2, 4);
     }
 
     /// <summary>

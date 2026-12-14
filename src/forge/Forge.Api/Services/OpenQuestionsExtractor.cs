@@ -259,38 +259,29 @@ public static class OpenQuestionsExtractor
         @"^\s*(?:\d{1,3}[\.\)]|[-*+])\s+(?<body>.+?)\s*$",
         RegexOptions.Compiled | RegexOptions.Multiline);
 
+    /// <summary>
+    /// The questions <see cref="Extract"/> finds, as text, with a markdown bullet
+    /// kept whole instead of cut down to its question sentence. A plan gap is
+    /// settled by an agent that never saw the report, so the sentence before the
+    /// question is what the question is about. harness:DSH-M5 stage 4.2
+    /// (2026-12-13) wrote "The vendor SDKs fetch credentials through their own HTTP
+    /// clients, outside the egress layer. Is that acceptable?" and the plan was
+    /// reopened to settle "Is that acceptable?". A bullet that asks nothing is
+    /// still left out.
+    /// </summary>
+    public static IReadOnlyList<string> ExtractWithContext(string? generatorText)
+    {
+        if (string.IsNullOrWhiteSpace(generatorText)) return Array.Empty<string>();
+
+        var fromJson = ExtractFromJsonBlock(generatorText);
+        if (fromJson.Count > 0) return fromJson.Select(q => q.Text).ToList();
+
+        return MarkdownBullets(generatorText).Where(b => b.Contains('?')).ToList();
+    }
+
     private static IReadOnlyList<OpenQuestion> ExtractFromMarkdown(string text)
     {
-        var hMatch = OpenQuestionsHeading.Match(text);
-        if (!hMatch.Success) return Array.Empty<OpenQuestion>();
-
-        // Body = from end of heading line to next ## heading or end of doc.
-        var afterHeading = hMatch.Index + hMatch.Length;
-        var nextHeading = NextSiblingHeading.Match(text, afterHeading);
-        var bodyEnd = nextHeading.Success ? nextHeading.Index : text.Length;
-        var body = text[afterHeading..bodyEnd];
-
-        // Walk list items. Each item may span multiple lines until the next
-        // list marker or a blank line followed by non-list content.
-        var items = new List<string>();
-        var lastEnd = 0;
-        var matches = ListItem.Matches(body);
-        for (var i = 0; i < matches.Count; i++)
-        {
-            var m = matches[i];
-            // Capture from the start of this match to the start of the next
-            // (or end of body) so multi-line items keep their continuation.
-            var start = m.Index;
-            var end = i + 1 < matches.Count ? matches[i + 1].Index : body.Length;
-            var raw = body[start..end].Trim();
-            // Strip the leading marker so the question text starts clean.
-            var stripped = ListItem.Replace(raw, "${body}", count: 1);
-            // Collapse whitespace runs but preserve sentence boundaries.
-            stripped = Regex.Replace(stripped, @"\s+", " ").Trim();
-            if (!string.IsNullOrWhiteSpace(stripped)) items.Add(stripped);
-            lastEnd = end;
-        }
-
+        var items = MarkdownBullets(text);
         if (items.Count == 0) return Array.Empty<OpenQuestion>();
 
         var result = new List<OpenQuestion>(items.Count);
@@ -322,6 +313,45 @@ public static class OpenQuestionsExtractor
             ix++;
         }
         return result;
+    }
+
+    /// <summary>
+    /// The list items under the <c>## Open Questions</c> heading, marker removed
+    /// and whitespace collapsed; empty when there is no such section.
+    /// </summary>
+    private static List<string> MarkdownBullets(string text)
+    {
+        var hMatch = OpenQuestionsHeading.Match(text);
+        if (!hMatch.Success) return new List<string>();
+
+        // Body = from end of heading line to next ## heading or end of doc.
+        var afterHeading = hMatch.Index + hMatch.Length;
+        var nextHeading = NextSiblingHeading.Match(text, afterHeading);
+        var bodyEnd = nextHeading.Success ? nextHeading.Index : text.Length;
+        var body = text[afterHeading..bodyEnd];
+
+        // Walk list items. Each item may span multiple lines until the next
+        // list marker or a blank line followed by non-list content.
+        var items = new List<string>();
+        var lastEnd = 0;
+        var matches = ListItem.Matches(body);
+        for (var i = 0; i < matches.Count; i++)
+        {
+            var m = matches[i];
+            // Capture from the start of this match to the start of the next
+            // (or end of body) so multi-line items keep their continuation.
+            var start = m.Index;
+            var end = i + 1 < matches.Count ? matches[i + 1].Index : body.Length;
+            var raw = body[start..end].Trim();
+            // Strip the leading marker so the question text starts clean.
+            var stripped = ListItem.Replace(raw, "${body}", count: 1);
+            // Collapse whitespace runs but preserve sentence boundaries.
+            stripped = Regex.Replace(stripped, @"\s+", " ").Trim();
+            if (!string.IsNullOrWhiteSpace(stripped)) items.Add(stripped);
+            lastEnd = end;
+        }
+
+        return items;
     }
 
     /// <summary>

@@ -9019,6 +9019,13 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // iteration whose changes since it are only records skips its gates
         // (RecordsOnlyGateSkip); null until a chain passes, and after a failure.
         string? lastGreenGateSha = null;
+        // The last per-iter gate chain that passed, shown to the evaluator while
+        // the worktree still holds that commit (GatePassEvidence). Set when a
+        // chain passes in this run and dropped when one fails; a run that has
+        // not run a chain yet looks the newest one up once, so a Retry or a
+        // restart keeps it.
+        GatePassEvidence? lastGatePass = null;
+        var gatePassLookedUp = false;
         const int NoProgressThreshold = 3;
         const int BuildFailThreshold = 3;
         // Phase 56 -- post-pass recovery cap. Each time the evaluator
@@ -10084,6 +10091,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             // `impl:` phaseTags; plan/decompose/qa/review-fix workspaces
             // aren't git worktrees.
             var backgroundHoldChecked = false;
+            var waitedOnBackgroundWork = false;
             if (isImplPhase)
             {
                 int changedCount;
@@ -10121,6 +10129,10 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     heldOnZeroChange = zeroChangeHold.Held;
                     waitingDeclarationNote = zeroChangeHold.AgentNote;
                 }
+
+                // Told to the loop, so a turn that only waited is not read as a
+                // pair that produced nothing (GeneratorRunOutput.WaitedOnBackgroundWork).
+                waitedOnBackgroundWork = changedCount == 0 && (heldOnZeroChange || endedWhileWaiting);
 
                 if (changedCount == 0 && !endedWhileWaiting && !heldOnZeroChange)
                 {
@@ -10217,7 +10229,25 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     // committed diff. The committed diff hid 3.2's backend thrash
                     // (40+ edits to go.mod / schema.sql / serve_module.go while the
                     // commit looked on-task, mostly web/). Either signal trips it.
-                    var offByCommit = WorkstreamScopeGuard.IsOffTask(changed, offTaskScopeKeys, out var offRatio, out var offCount);
+                    // Count only what this stage changed. `changed` is taken against
+                    // the stage's own remote branch, which before the first push can
+                    // be far behind the base (see WorkstreamScopeGuard.OwnChanges).
+                    var changedForScope = changed;
+                    if (offTaskScopeKeys.Count > 0 && !string.IsNullOrEmpty(iterationBaseBranch))
+                    {
+                        try
+                        {
+                            changedForScope = WorkstreamScopeGuard.OwnChanges(changed, await this.git.GetChangedFilesAsync(
+                                repo: null, worktreePath: workspace, baseBranch: iterationBaseBranch, ct: iterCt));
+                        }
+                        catch (Exception ownEx) when (ownEx is not OperationCanceledException)
+                        {
+                            this.logger?.LogDebug(ownEx,
+                                "Off-task check: the stage's own changes could not be read for {Wi}; counting the iteration's list as it is.", workItemId);
+                        }
+                    }
+
+                    var offByCommit = WorkstreamScopeGuard.IsOffTask(changedForScope, offTaskScopeKeys, out var offRatio, out var offCount);
                     var outOfScopeEdits = WorkstreamScopeGuard.CountOutOfScope(editedPathsThisIter, offTaskScopeKeys);
                     var offByEdits = outOfScopeEdits >= WorkstreamScopeGuard.OffTaskOutOfScopeEditThreshold;
                     var offTaskTriggered = offByCommit || offByEdits;
@@ -10233,8 +10263,12 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     // The evaluator also scores scope against the brief: a good scope
                     // score on the latest scored iteration means the declared scope is
                     // an incomplete target list, not the agent wandering (DSH-M4 6.9).
+                    // Files the evaluator's latest notes name are in scope too: a
+                    // generator fixing what its reviewer listed is on task
+                    // (see WorkstreamScopeGuard.WithReviewerNamedFiles).
                     var bestPriorScore = 0;
                     int? latestScopeDim = null;
+                    var reviewerDirected = false;
                     if (offTaskTriggered)
                     {
                         try
@@ -10252,6 +10286,18 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                                 .Select(d => d.DimsJson)
                                 .FirstOrDefaultAsync(iterCt);
                             latestScopeDim = WorkstreamScopeGuard.ReadEvaluatorScopeDim(latestDims);
+                            var latestNotes = await scoreDb.Deliverables.AsNoTracking()
+                                .Where(d => d.WorkItemId == workItemId && d.FailureKind == null && d.Notes != null)
+                                .OrderByDescending(d => d.Iter)
+                                .ThenByDescending(d => d.Id)
+                                .Select(d => d.Notes)
+                                .FirstOrDefaultAsync(iterCt);
+                            var reviewScope = WorkstreamScopeGuard.WithReviewerNamedFiles(
+                                offTaskScopeKeys, ExtractTargetPaths(latestNotes));
+                            reviewerDirected = reviewScope.Count > offTaskScopeKeys.Count
+                                && !WorkstreamScopeGuard.IsOffTask(changedForScope, reviewScope, out _, out _)
+                                && WorkstreamScopeGuard.CountOutOfScope(editedPathsThisIter, reviewScope)
+                                    < WorkstreamScopeGuard.OffTaskOutOfScopeEditThreshold;
                         }
                         catch (Exception scoreEx) when (scoreEx is not OperationCanceledException)
                         {
@@ -10260,7 +10306,8 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         }
                     }
 
-                    if (offTaskTriggered && WorkstreamScopeGuard.ShouldSuppressOffTask(bestPriorScore, latestScopeDim))
+                    var scoreSuppressed = WorkstreamScopeGuard.ShouldSuppressOffTask(bestPriorScore, latestScopeDim);
+                    if (offTaskTriggered && (scoreSuppressed || reviewerDirected))
                     {
                         consecutiveOffTask = 0;
                         await this.taskChannel.EmitAsync(workItemId, "task.off-task.suppressed", new
@@ -10268,9 +10315,12 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                             iter,
                             bestPriorScore,
                             latestScopeDim,
+                            reviewerDirected,
                             outOfScopeEdits,
                             declaredScope = string.Join(",", offTaskScopeKeys),
-                            reason = bestPriorScore >= WorkstreamScopeGuard.OffTaskHealthyScoreSuppress
+                            reason = !scoreSuppressed
+                                ? "the files outside the declared scope are ones the evaluator's last notes name, not off-task"
+                                : bestPriorScore >= WorkstreamScopeGuard.OffTaskHealthyScoreSuppress
                                 ? "deliverable scoring well — declared scope likely wrong, not off-task"
                                 : "evaluator scored scope well — declared scope likely incomplete, not off-task",
                         }, agentId: genAgentId, crewId: crew.Id, ct: iterCt);
@@ -10285,7 +10335,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                             threshold = WorkstreamScopeGuard.OffTaskThreshold,
                             offRatio,
                             offCount,
-                            changedCount = changed.Count,
+                            changedCount = changedForScope.Count,
                             outOfScopeEdits,
                             editedCount = editedPathsThisIter.Count,
                             trigger = offByEdits ? (offByCommit ? "commit+edits" : "edits") : "commit",
@@ -10294,7 +10344,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
 
                         if (consecutiveOffTask >= WorkstreamScopeGuard.OffTaskThreshold)
                         {
-                            var offSample = string.Join(", ", changed.Concat(editedPathsThisIter)
+                            var offSample = string.Join(", ", changedForScope.Concat(editedPathsThisIter)
                                 .Where(f => !WorkstreamScopeGuard.IsInScope(f, offTaskScopeKeys))
                                 .Distinct(StringComparer.OrdinalIgnoreCase)
                                 .Take(8));
@@ -10311,7 +10361,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                             throw new OffTaskException(
                                 $"Engineer abandoned its declared scope ({string.Join(", ", offTaskScopeKeys)}) for "
                                 + $"{consecutiveOffTask} consecutive iterations (through iter {iter}): "
-                                + $"{offCount}/{changed.Count} committed files and {outOfScopeEdits} edited file(s) are out of "
+                                + $"{offCount}/{changedForScope.Count} committed files and {outOfScopeEdits} edited file(s) are out of "
                                 + $"scope (e.g. {offSample}). This usually means the agent is thrashing on an out-of-scope / "
                                 + "repo-wide gate it does not own. Aborting to save budget; scope the gate or fix the base "
                                 + "branch rather than Restart.")
@@ -10378,6 +10428,28 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     lastGreenGateSha = perIterFailure is null
                         ? await RecordsOnlyGateSkip.HeadShaAsync(workspace, iterCt)
                         : null;
+
+                    // Record the pass with its commit so the evaluator is told the
+                    // gates passed (it was told only of failures) and a later run
+                    // can find it. A records-only skip keeps the pass it relied on.
+                    if (perIterFailure is not null)
+                    {
+                        lastGatePass = null;
+                        gatePassLookedUp = true;
+                    }
+                    else if (!recordsOnly && lastGreenGateSha is not null
+                        && (!string.IsNullOrWhiteSpace(buildCommand) || !string.IsNullOrWhiteSpace(testCommand)))
+                    {
+                        lastGatePass = new GatePassEvidence(lastGreenGateSha, iter, buildCommand, testCommand);
+                        gatePassLookedUp = true;
+                        await this.taskChannel.EmitAsync(workItemId, GatePassEvidence.Kind, new
+                        {
+                            iter,
+                            headSha = lastGreenGateSha,
+                            buildCommand,
+                            testCommand,
+                        }, agentId: genAgentId, crewId: crew.Id, ct: iterCt);
+                    }
 
                     if (perIterFailure is not null)
                     {
@@ -10626,7 +10698,8 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 ToolCallCount: toolCallCount,
                 ReasoningText: reasoningTextFinal ?? (reasoningSb.Length > 0 ? reasoningSb.ToString() : null),
                     Model: genContext.Model,
-                    Provider: genContext.Backend.ToString().ToLowerInvariant());
+                    Provider: genContext.Backend.ToString().ToLowerInvariant(),
+                    WaitedOnBackgroundWork: waitedOnBackgroundWork);
 
             // A finished turn whose gates did not fail is saved before its
             // evaluator runs, so a restart grades it instead of re-running it.
@@ -10800,6 +10873,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     ? changedFiles.Take(MaxPathsInHeader).ToList()
                     : changedFiles;
                 var diffHeaderSb = new StringBuilder();
+                var gatePassAttached = false;
                 if (mergedPrIds.Count > 0)
                 {
                     diffHeaderSb.AppendLine("## Engineer changes — GROUND TRUTH (historical merged PR diff)");
@@ -10871,6 +10945,42 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     diffHeaderSb.AppendLine("Do NOT pass a diff that doesn't compile, doesn't pass lint/format, or breaks tests, regardless of the generator's narrative.");
                     diffHeaderSb.AppendLine();
                 }
+                else if (isImplPhase)
+                {
+                    // The gates passed on this code: say so. Told nothing, the
+                    // evaluator re-ran a 15-minute gate inside its review turn,
+                    // lost the turn, and then kept "show a passing run" open on
+                    // a head the generator had no reason to change
+                    // (harness:DSH-M5 stage 2.4, 2026-12-13).
+                    try
+                    {
+                        if (lastGatePass is null && !gatePassLookedUp)
+                        {
+                            gatePassLookedUp = true;
+                            using var passScope = this.scopeFactory.CreateScope();
+                            lastGatePass = await GatePassEvidence.FindLatestAsync(
+                                passScope.ServiceProvider.GetRequiredService<ProductDbContext>(), workItemId, iterCt);
+                        }
+
+                        var passNote = lastGatePass is null
+                            ? null
+                            : GatePassEvidence.EvaluatorNote(
+                                lastGatePass, await RecordsOnlyGateSkip.HeadShaAsync(workspace, iterCt), lastGreenGateSha);
+                        if (passNote is not null)
+                        {
+                            diffHeaderSb.Append(passNote);
+                            gatePassAttached = true;
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        this.logger?.LogDebug(ex, "Gate pass note failed for wi={Wi} iter={Iter} (non-fatal).", workItemId, iter);
+                    }
+                }
 
                 diffHeader = diffHeaderSb.ToString();
 
@@ -10882,6 +10992,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     truncated,
                     gateFailedAttached = lastGateFailure is not null,
                     gateFailedStage = lastGateFailure?.Stage,
+                    gatePassAttached,
                 }, agentId: evalAgentId, crewId: evalCrewId, ct: iterCt);
             }
 

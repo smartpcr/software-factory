@@ -430,4 +430,94 @@ public class WorkstreamScopeGuardTests
     {
         Assert.Equal(expected, WorkstreamScopeGuard.ReadEvaluatorScopeDim(dimsJson));
     }
+    // ── harness:DSH-M5 stage 4.2 (2026-12-13) ───────────────────────
+
+    private static readonly string[] Stage42Targets =
+    {
+        "src/harness/internal/llm/provider/bedrock/",
+        "src/harness/internal/llm/provider/vertex/",
+        "src/harness/internal/llm/provider/azureentra/",
+        "catalogue.golden",
+    };
+
+    [Fact]
+    public void OwnChanges_DropsFilesTheBaseGainedBeforeTheStagesFirstPush()
+    {
+        // Iteration 1: the stage's remote branch still pointed at a five-day-old
+        // commit, so the iteration's list held 285 files other stages had merged
+        // to main, beside the 8 the agent wrote. 279 of 293 read as off-task.
+        var scope = WorkstreamScopeGuard.ScopeKeysFromTargets(Stage42Targets);
+        var agent = new[]
+        {
+            "src/harness/go.mod",
+            "src/harness/go.sum",
+            "src/harness/internal/archtest/testdata/egress/senders.golden",
+            "src/harness/internal/boot/builtin/builtin.go",
+            "src/harness/internal/boot/builtin/cloud.go",
+            "src/harness/internal/boot/builtin/cloud_bedrock.go",
+            "src/harness/internal/llm/provider/bedrock/bedrock.go",
+            "src/harness/internal/llm/provider/bedrock/bedrock_test.go",
+        };
+        var fromMain = Enumerable.Range(0, 285).Select(i => $"tools/harness-gate/file{i}.go");
+        var changed = fromMain.Concat(agent).ToList();
+        Assert.True(WorkstreamScopeGuard.IsOffTask(changed, scope, out _, out _));
+
+        var own = WorkstreamScopeGuard.OwnChanges(changed, agent);
+
+        Assert.Equal(agent, own);
+        Assert.False(WorkstreamScopeGuard.IsOffTask(own, scope, out var ratio, out var off));
+        Assert.Equal(6, off);
+        Assert.Equal(0.75, ratio);
+    }
+
+    [Fact]
+    public void OwnChanges_KeepsTheListWhenTheBranchChangesAreUnknown()
+    {
+        var changed = new[] { "internal/a.go", "internal/b.go" };
+        Assert.Same(changed, WorkstreamScopeGuard.OwnChanges(changed, Array.Empty<string>()));
+        Assert.Same(changed, WorkstreamScopeGuard.OwnChanges(changed, null));
+        // Separators and case differ between git and tool-call paths.
+        Assert.Equal(new[] { "internal/a.go" }, WorkstreamScopeGuard.OwnChanges(changed, new[] { "Internal\\a.go" }));
+    }
+
+    [Fact]
+    public void WithReviewerNamedFiles_AdmitsTheFilesTheEvaluatorAskedToFix()
+    {
+        // Iteration 2: the evaluator's notes on iteration 1 asked for fixes in
+        // boot/builtin and boot/profile. The agent made them and was stopped.
+        var scope = WorkstreamScopeGuard.ScopeKeysFromTargets(Stage42Targets);
+        var notes = "- [ ] 2. `src/harness/internal/boot/builtin/builtin.go:512` appends cloud components as an "
+            + "additional family, breaking `TestSetsBuild` in `builtin_test.go:42`.\n"
+            + "- [ ] 3. `src/harness/internal/boot/builtin/cloud_bedrock.go:39` adds an unclassified catalogue "
+            + "component. The same integration command fails `profile/coverage_test.go:39`.";
+        var edited = new[]
+        {
+            "src/harness/internal/boot/builtin/builtin.go",
+            "src/harness/internal/boot/builtin/catalogue_golden_test.go",
+            "src/harness/internal/boot/builtin/cloud_vertex.go",
+            "src/harness/internal/boot/builtin/cloudtag_bedrock_test.go",
+            "src/harness/internal/boot/profile/coverage.go",
+            "src/harness/internal/llm/provider/vertex/vertex.go",
+            "src/harness/internal/llm/provider/vertex/vertex_test.go",
+        };
+        Assert.Equal(WorkstreamScopeGuard.OffTaskOutOfScopeEditThreshold, WorkstreamScopeGuard.CountOutOfScope(edited, scope));
+
+        var widened = WorkstreamScopeGuard.WithReviewerNamedFiles(
+            scope, CrewStoryArtifactStrategy.ExtractTargetPaths(notes));
+
+        Assert.Equal(0, WorkstreamScopeGuard.CountOutOfScope(edited, widened));
+        // Files the notes do not name stay outside the scope.
+        Assert.False(WorkstreamScopeGuard.IsInScope("tools/harness-gate/gates_test.go", widened));
+        Assert.False(WorkstreamScopeGuard.IsInScope("src/harness/internal/archtest/rules.go", widened));
+    }
+
+    [Fact]
+    public void WithReviewerNamedFiles_LeavesAnUnknownScopeUnknown()
+    {
+        var unknown = new HashSet<string>();
+        Assert.Empty(WorkstreamScopeGuard.WithReviewerNamedFiles(unknown, new[] { "internal/boot/builtin/builtin.go" }));
+
+        var scope = WorkstreamScopeGuard.ScopeKeysFromTargets(Stage42Targets);
+        Assert.Same(scope, WorkstreamScopeGuard.WithReviewerNamedFiles(scope, null));
+    }
 }

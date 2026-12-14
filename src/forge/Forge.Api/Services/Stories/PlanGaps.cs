@@ -157,6 +157,18 @@ public static class PlanGaps
         + "made a stage dependency.";
 
     /// <summary>
+    /// The status a workstream that waited for the plan goes back to. A stage marked
+    /// stalled can still report a gap: a run that started just before the stall was
+    /// recorded keeps going. Putting "stalled" back after the revision merged left the
+    /// stage with no stall reason and no run, because the claim sweep skips stalled
+    /// stages (harness:DSH-M5 stage 1.4-e2e, 2026-12-13: stalled 56 minutes after its
+    /// revision merged, until an operator Retry). The revision is what the stage waited
+    /// for, so it resumes as active.
+    /// </summary>
+    internal static string ResumeStatus(string pausedFrom) =>
+        string.Equals(pausedFrom, WorkstreamStatuses.Stalled, StringComparison.Ordinal) ? "active" : pausedFrom;
+
+    /// <summary>
     /// Record <paramref name="gaps"/> reported by <paramref name="workstreamId"/> and pause
     /// that workstream until the revised plan merges. Saves the changes. Another gap while
     /// a revision is under way joins it: the revision picks up the new directive.
@@ -188,7 +200,7 @@ public static class PlanGaps
         var firstGap = gaps.FirstOrDefault(g => !string.IsNullOrWhiteSpace(g))?.Trim() ?? "(no detail)";
         if (reporter is not null && reporter.Status is not ("cancelled" or "complete" or "merging" or "paused" or WorkstreamStatuses.Historic))
         {
-            reporter.PausedFromStatus = reporter.Status;
+            reporter.PausedFromStatus = ResumeStatus(reporter.Status);
             reporter.Status = "paused";
             reporter.StallReason = $"{WaitingReasonPrefix}: implementation-plan.md is being revised to settle a gap this "
                 + $"stage found: {Shorten(firstGap, 300)} It resumes when the revision merges.";
@@ -403,7 +415,7 @@ public static class PlanGaps
             && w.StallReason.StartsWith(WaitingReasonPrefix, StringComparison.Ordinal)
             && !pending.Any(p => p.Body.StartsWith(GapPrefix(w.Name), StringComparison.Ordinal))))
         {
-            w.Status = string.IsNullOrEmpty(w.PausedFromStatus) ? "planning" : w.PausedFromStatus;
+            w.Status = string.IsNullOrEmpty(w.PausedFromStatus) ? "planning" : ResumeStatus(w.PausedFromStatus);
             w.PausedFromStatus = null;
             w.StallReason = null;
             waitedForPlan.Add(w.Id);

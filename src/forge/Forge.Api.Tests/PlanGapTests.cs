@@ -56,6 +56,27 @@ public sealed class PlanGapTests
         Assert.Equal("Which BddSuite version supports --events?", gaps[2]);
     }
 
+    /// <summary>
+    /// harness:DSH-M5 stage 4.2 (2026-12-13, 8:56 PM): the plan was reopened to settle
+    /// "Is that acceptable?", the last sentence of a bullet whose first sentence said
+    /// what was being asked about. A bullet that asks nothing is not a gap.
+    /// </summary>
+    [Fact]
+    public void A_Habitual_Question_Keeps_The_Sentence_It_Asks_About()
+    {
+        var text = "## Iteration Summary\nSix of seven items are fixed.\n\n### Open questions\n"
+            + "- The vendor SDKs fetch credentials through their own HTTP clients, outside the egress layer. Is that acceptable?\n"
+            + "- The shared Entra token is stored as a plaintext file with 0600 permissions.\n"
+            + "- The store lock stays held during the network refresh, for at most 30s.\n\n"
+            + "### Prior feedback resolution\n1. ADDRESSED - was the gate run again?\n";
+
+        var gaps = PlanGapExtractor.Extract(text);
+
+        Assert.Equal(
+            new[] { "The vendor SDKs fetch credentials through their own HTTP clients, outside the egress layer. Is that acceptable?" },
+            gaps);
+    }
+
     [Theory]
     [InlineData("## Plan Gaps\n- none\n")]
     [InlineData("## Plan Gaps\nNo plan gaps found.\n")]
@@ -609,6 +630,59 @@ public sealed class PlanGapTests
         Assert.StartsWith("Off-task", rows["ws-off-task"].StallReason);
         Assert.Equal(ExecutionStatuses.Queued, (await db.WorkItems.AsNoTracking().SingleAsync(w => w.Id == "ws-op-wait")).ExecutionStatus);
         Assert.Contains("PR #7", (await db.OperatorPrompts.AsNoTracking().SingleAsync(p => p.WorkstreamId == "ws-op-wait" && p.CreatedBy == PlanGaps.RevisedAuthor)).Body);
+    }
+
+    [Fact]
+    public async Task A_Stage_Marked_Stalled_That_Reports_A_Gap_Runs_Again_After_The_Revision()
+    {
+        using var f = new ForgeWebApplicationFactory();
+        using (f.CreateClient()) { /* boot + apply migrations */ }
+        using var scope = f.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        const string SpawnId = "spawn-WI-stalledgap";
+        db.StorySpawns.Add(new StorySpawnRow
+        {
+            Id = SpawnId,
+            StoryId = "WI-stalledgap",
+            StoryTitle = "stalledgap",
+            Phase = StorySpawnPhases.Implement,
+            DecompositionApproved = true,
+            PlanDocPrsJson = """[{"key":"implementation-plan","branch":null,"prId":"PR #3"}]""",
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow,
+        });
+
+        // The run that reports the gap started just before the stall was recorded.
+        var reporter = Ws(SpawnId, "ws-stalled-reporter", WorkstreamStatuses.Stalled, "phase-a/stage-catalogue-e2e");
+        reporter.StallReason = "qa-e2e producer failed: InvalidOperationException: Gen-eval loop ended with verdict=stalled-no-convergence";
+
+        // A row an earlier build paused: it kept "stalled" as the status to go back to.
+        var earlier = Ws(SpawnId, "ws-paused-by-earlier-build", "paused", "phase-a/stage-notes-e2e");
+        earlier.PausedFromStatus = WorkstreamStatuses.Stalled;
+        earlier.StallReason = $"{PlanGaps.WaitingReasonPrefix}: implementation-plan.md is being revised to settle a gap this stage found.";
+        db.Workstreams.AddRange(reporter, earlier);
+        await db.SaveChangesAsync();
+
+        await PlanGaps.RecordAsync(db, SpawnId, "ws-stalled-reporter", new[] { "The tree check names a commit the merged head no longer matches." }, default);
+
+        var rows = await db.Workstreams.AsNoTracking().Where(w => w.StorySpawnId == SpawnId).ToDictionaryAsync(w => w.Id);
+        Assert.Equal("paused", rows["ws-stalled-reporter"].Status);
+        Assert.Equal("active", rows["ws-stalled-reporter"].PausedFromStatus);
+        Assert.StartsWith(PlanGaps.WaitingReasonPrefix, rows["ws-stalled-reporter"].StallReason);
+
+        db.ChangeTracker.Clear();
+        var finish = await PlanGaps.FinishAsync(db, SpawnId, "PR #8", default);
+
+        Assert.Equal(
+            new[] { "ws-paused-by-earlier-build", "ws-stalled-reporter" },
+            finish.Resumed.OrderBy(x => x, StringComparer.Ordinal));
+        rows = await db.Workstreams.AsNoTracking().Where(w => w.StorySpawnId == SpawnId).ToDictionaryAsync(w => w.Id);
+        Assert.All(rows.Values, w =>
+        {
+            Assert.Equal("active", w.Status);
+            Assert.Null(w.StallReason);
+            Assert.Null(w.PausedFromStatus);
+        });
     }
 
     [Fact]

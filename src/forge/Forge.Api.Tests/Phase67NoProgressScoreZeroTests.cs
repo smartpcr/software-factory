@@ -262,4 +262,42 @@ public class Phase67NoProgressScoreZeroTests
         }
         finally { f.Dispose(); }
     }
+
+    /// <summary>
+    /// A turn that changed nothing because it was waiting on background work it
+    /// declared is not a pair that produced nothing: the loop goes on, and the
+    /// next turn acts on the results (harness:DSH-M5 stage 3.9, 2026-12-13).
+    /// </summary>
+    [Fact]
+    public async Task A_Turn_That_Waited_On_Declared_Background_Work_Is_Not_Sloppy()
+    {
+        const string wi = "wi-67-waited";
+        var (f, control, db, loop) = await SetupAsync(wi);
+        try
+        {
+            var iters = 0;
+            var req = new DeliverableLoopRequest(
+                wi, "crew-x", "gen-1", "eval-1",
+                Generator: (_, _, _) =>
+                {
+                    iters++;
+                    return Task.FromResult(new GeneratorRunOutput("started the measurement", 0.1m, WaitedOnBackgroundWork: iters == 1));
+                },
+                Evaluator: (_, _, _) => Task.FromResult(new EvaluatorRunOutput(EvalJson(iters == 1 ? 0 : 95), 0.2m)),
+                MaxIterations: 3,
+                OnIterationCommit: (iter, _, _) => Task.FromResult<IterCommitInfo?>(new IterCommitInfo(
+                    CommitSha: "abc123",
+                    CommitMessage: "iter",
+                    FilesAdded: iter == 1 ? 0 : 1,
+                    FilesModified: 0,
+                    FilesDeleted: 0)));
+
+            var result = await loop.RunAsync(req, CancellationToken.None);
+
+            Assert.Null(result.SloppyReason);
+            Assert.Equal("pass", result.FinalVerdict);
+            Assert.Equal(2, iters);
+        }
+        finally { f.Dispose(); }
+    }
 }
