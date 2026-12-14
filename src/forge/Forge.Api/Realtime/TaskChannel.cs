@@ -86,6 +86,9 @@ public sealed class TaskChannel
         // must pass after it: the orchestrator compares their row ids to
         // decide whether the PR may merge, so neither may be evicted.
         "task.review-fix.committed", "task.pre-merge-gate.passed", "task.pre-merge-gate.failed",
+        // The operator's Retry: the pre-merge gate counts its failures in a row
+        // from the later of the last pass and the last Retry.
+        "task.operator.retry",
     };
 
     /// <summary>

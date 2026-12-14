@@ -159,11 +159,51 @@ public sealed class ReviewFixPreMergeGateTests
     }
 
     [Fact]
+    public async Task An_Operator_Retry_Gives_The_Branch_A_New_Set_Of_Attempts()
+    {
+        using var f = new GateFactory();
+        using (f.CreateClient()) { /* boot */ }
+        var strategy = f.Services.GetRequiredService<GatedStrategy>();
+        strategy.Fix = n => new ReviewFix("src/Example.cs", $"attempt {n}", $"Attempt {n}.");
+        strategy.Gate = _ => new PreMergeGateResult(false, "test", "dotnet test X.sln", "  Failed A5 conformance gate [3 s]");
+        await SeedStoryAsync(f, "WI-PMG03");
+        var (wsId, _, _) = await SeedOpenReviewWorkstreamAsync(f, "WI-PMG03");
+
+        for (var tick = 0; tick < 6 && await StatusAsync(f, wsId) != WorkstreamStatuses.Stalled; tick++)
+        {
+            await DriveAsync(f, "WI-PMG03");
+        }
+
+        Assert.Equal(WorkstreamStatuses.Stalled, await StatusAsync(f, wsId));
+
+        using var scope = f.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        Assert.Equal(StorySpawnOrchestrator.MaxPreMergeGateFailures, await StorySpawnOrchestrator.PriorPreMergeGateFailuresAsync(db, wsId, default));
+
+        var actions = (Forge.Api.Services.OperatorActionService)scope.ServiceProvider.GetRequiredService<Forge.Api.Services.IOperatorActionService>();
+        var retry = await actions.RetryAuthorizedAsync(wsId, "operator", default);
+        Assert.True(retry.Ok, retry.Detail);
+
+        Assert.Equal(1, await EventCountAsync(f, wsId, StorySpawnOrchestrator.OperatorRetryKind));
+        Assert.Equal(0, await StorySpawnOrchestrator.PriorPreMergeGateFailuresAsync(db, wsId, default));
+
+        // A failure after the Retry is the first of three again; a pass ends the row.
+        db.TaskTranscriptEvents.Add(new TaskTranscriptEventRow { WorkItemId = wsId, Kind = StorySpawnOrchestrator.PreMergeGateFailedKind, PayloadJson = "{}" });
+        await db.SaveChangesAsync();
+        Assert.Equal(1, await StorySpawnOrchestrator.PriorPreMergeGateFailuresAsync(db, wsId, default));
+
+        db.TaskTranscriptEvents.Add(new TaskTranscriptEventRow { WorkItemId = wsId, Kind = StorySpawnOrchestrator.PreMergeGatePassedKind, PayloadJson = "{}" });
+        await db.SaveChangesAsync();
+        Assert.Equal(0, await StorySpawnOrchestrator.PriorPreMergeGateFailuresAsync(db, wsId, default));
+    }
+
+    [Fact]
     public void The_Merge_Decision_Events_Are_Never_Evicted()
     {
         Assert.Contains(StorySpawnOrchestrator.ReviewFixCommittedKind, TaskChannel.NeverEvictKinds);
         Assert.Contains(StorySpawnOrchestrator.PreMergeGatePassedKind, TaskChannel.NeverEvictKinds);
         Assert.Contains(StorySpawnOrchestrator.PreMergeGateFailedKind, TaskChannel.NeverEvictKinds);
+        Assert.Contains(StorySpawnOrchestrator.OperatorRetryKind, TaskChannel.NeverEvictKinds);
     }
 
     private static void Write(string root, string rel, string content)

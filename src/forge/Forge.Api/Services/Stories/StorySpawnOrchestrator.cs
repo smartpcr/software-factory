@@ -5598,6 +5598,32 @@ public sealed class StorySpawnOrchestrator
     /// </summary>
     internal const int MaxPreMergeGateFailures = 3;
 
+    /// <summary>Transcript kind: the operator's Retry of a workstream.</summary>
+    internal const string OperatorRetryKind = "task.operator.retry";
+
+    /// <summary>
+    /// How many times in a row the branch has already failed its pre-merge gate:
+    /// the failures recorded after the later of its last pass and the operator's
+    /// last Retry. Counting from the last pass alone left a Retry with no
+    /// attempt: the count was already at the limit, so the next failure stalled
+    /// the stage again at once and was never sent to the engineer
+    /// (harness:DSH-M5 stage 5.6, 2026-12-14: three failures, two of them gate
+    /// timeouts under load; after the Retry a golden-file test failed once and
+    /// the stage stalled with "failed 4 times in a row" and no PR comment).
+    /// </summary>
+    /// <param name="db">The product DB.</param>
+    /// <param name="wsId">The workstream.</param>
+    /// <param name="ct">Cancellation.</param>
+    /// <returns>The failures so far in the current row of attempts.</returns>
+    internal static async Task<int> PriorPreMergeGateFailuresAsync(ProductDbContext db, string wsId, CancellationToken ct)
+    {
+        var since = await db.TaskTranscriptEvents
+            .Where(e => e.WorkItemId == wsId && (e.Kind == PreMergeGatePassedKind || e.Kind == OperatorRetryKind))
+            .MaxAsync(e => (long?)e.Id, ct) ?? 0L;
+        return await db.TaskTranscriptEvents
+            .CountAsync(e => e.WorkItemId == wsId && e.Kind == PreMergeGateFailedKind && e.Id > since, ct);
+    }
+
     /// <summary>
     /// True when a review fix was committed after the branch last passed its
     /// pre-merge gate (or it never ran one), so the branch must pass its
@@ -5655,11 +5681,7 @@ public sealed class StorySpawnOrchestrator
             return await this.TryMergeReviewedAsync(control, db, hub, spawn, w, prId, repo, baseBranch, ct);
         }
 
-        var lastPass = await db.TaskTranscriptEvents
-            .Where(e => e.WorkItemId == w.Id && e.Kind == PreMergeGatePassedKind)
-            .MaxAsync(e => (long?)e.Id, ct) ?? 0L;
-        var failures = 1 + await db.TaskTranscriptEvents
-            .CountAsync(e => e.WorkItemId == w.Id && e.Kind == PreMergeGateFailedKind && e.Id > lastPass, ct);
+        var failures = 1 + await PriorPreMergeGateFailuresAsync(db, w.Id, ct);
         await this.EmitSpawnEventAsync(w.Id, PreMergeGateFailedKind, new
         {
             wsId = w.Id,

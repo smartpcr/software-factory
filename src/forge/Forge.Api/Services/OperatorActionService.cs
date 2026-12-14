@@ -443,6 +443,17 @@ public sealed partial class OperatorActionService : IOperatorActionService
         ws.Status = "active";
         ws.StallReason = null;
 
+        // The Retry goes on the stage's record: a branch that failed its pre-merge
+        // gate three times gets a new set of attempts from here
+        // (StorySpawnOrchestrator.PriorPreMergeGateFailuresAsync).
+        this.db.TaskTranscriptEvents.Add(new TaskTranscriptEventRow
+        {
+            WorkItemId = id,
+            Kind = StorySpawnOrchestrator.OperatorRetryKind,
+            PayloadJson = System.Text.Json.JsonSerializer.Serialize(new { actor }),
+            At = DateTimeOffset.UtcNow,
+        });
+
         // Retry is the operator's "go on". An answer that parks the work ("pause
         // until the fix merges") which has not yet stopped an iteration would stop
         // the very next one and stall the row again, so this Retry releases it.
