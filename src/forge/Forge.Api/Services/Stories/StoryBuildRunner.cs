@@ -46,7 +46,8 @@ public static class StoryBuildRunner
     /// in <see cref="RunBuildAsync"/>). Override via the
     /// <c>FORGE_GATE_MAX_CONCURRENCY</c> env var; the default is one gate per
     /// eight cores, clamped to [2, 4]. A gate waiting for a slot is not yet
-    /// running, so the wait does not count toward its timeout.
+    /// running, so the wait does not count toward its timeout, nor toward the
+    /// limit a gate over several modules shares (StoryBuildResult.NotCounted).
     /// </summary>
     private static readonly SemaphoreSlim GateConcurrency = new(ResolveGateConcurrency(
         Environment.GetEnvironmentVariable("FORGE_GATE_MAX_CONCURRENCY"), Environment.ProcessorCount));
@@ -78,20 +79,59 @@ public static class StoryBuildRunner
     private static async Task<IDisposable> AcquireGateSlotAsync(CancellationToken ct)
     {
         await GateConcurrency.WaitAsync(ct).ConfigureAwait(false);
-        return new GateSlotReleaser();
+        return new GateSlotReleaser(GateConcurrency);
+    }
+
+    /// <summary>
+    /// One second run at a time (see <see cref="RunBuildAsync"/>). A second run is
+    /// the only gate work at normal priority, so one at a time gets the cores the
+    /// below-normal gates and the first runs give up, and several at once would
+    /// only slow each other toward the limit again.
+    /// </summary>
+    private static readonly SemaphoreSlim SecondRun = new(1, 1);
+
+    private static async Task<IDisposable> AcquireSecondRunAsync(CancellationToken ct)
+    {
+        await SecondRun.WaitAsync(ct).ConfigureAwait(false);
+        return new GateSlotReleaser(SecondRun);
     }
 
     private sealed class GateSlotReleaser : IDisposable
     {
+        private readonly SemaphoreSlim slot;
         private bool released;
+
+        public GateSlotReleaser(SemaphoreSlim slot)
+        {
+            this.slot = slot;
+        }
 
         public void Dispose()
         {
             if (this.released) return;
             this.released = true;
-            try { GateConcurrency.Release(); } catch { /* best-effort */ }
+            try { this.slot.Release(); } catch { /* best-effort */ }
         }
     }
+
+    /// <summary>How long one run of a gate command waited before it started.</summary>
+    private sealed class GateRunClock
+    {
+        public TimeSpan Waited { get; set; }
+    }
+
+    private static string LimitText(TimeSpan limit) =>
+        limit >= TimeSpan.FromMinutes(1) ? $"{limit.TotalMinutes:0.#}-minute" : $"{limit.TotalSeconds:0.#}-second";
+
+    /// <summary>The line the gate log gets between a run killed at its limit and the second run.</summary>
+    internal static string SecondRunLogLine(TimeSpan limit) =>
+        $"==== Forge: this command was killed at its {LimitText(limit)} limit while it shared the machine at "
+        + "below-normal priority. Running it once more at normal priority, one such run at a time; the result below is the one that counts. ====";
+
+    /// <summary>What the error summary of a failed second run starts with.</summary>
+    internal static string SecondRunNote(TimeSpan limit) =>
+        $"(Second run. The first was killed at the {LimitText(limit)} limit while it shared the machine at below-normal "
+        + "priority; this one ran at normal priority with no other second run beside it, so machine load does not explain it.)\n";
 
     /// <summary>
     /// Max Go-failure lines retained from the stream (bounds memory). Go's
@@ -303,6 +343,93 @@ public static class StoryBuildRunner
         string? buildCommand = null,
         string? logFilePath = null,
         string? logRelPath = null,
+        IReadOnlyList<string>? sessionSetupCommands = null,
+        bool collectTestFailures = false,
+        string? trxScopeTag = null,
+        bool appendLog = false,
+        IReadOnlyDictionary<string, string>? environment = null)
+    {
+        var firstClock = new GateRunClock();
+        var first = await RunOnceAsync(
+            workspace,
+            ct,
+            timeout,
+            buildCommand,
+            logFilePath,
+            logRelPath,
+            sessionSetupCommands,
+            collectTestFailures,
+            trxScopeTag,
+            appendLog,
+            environment,
+            afterTimeout: false,
+            clock: firstClock).ConfigureAwait(false);
+        if (!first.TimedOut || ct.IsCancellationRequested)
+        {
+            return first with { NotCounted = firstClock.Waited };
+        }
+
+        // A gate runs at below-normal priority so it shares the machine with other
+        // stages' lanes and agents instead of slowing them. The price is that under
+        // load it gets little CPU, and its time limit then measures the machine, not
+        // the command: on harness:DSH-M5 between 21:24 on 2026-12-13 and 01:35 the
+        // next morning 26 gate runs were killed at their limits (a build gate that
+        // takes 1.5 to 7 minutes alone, killed at 20), nine stages stalled on those
+        // results, and the same command started by hand at normal priority under the
+        // same load took 8.2 and 10.7 minutes. So a run killed at its limit proves
+        // nothing yet. The command runs once more at normal priority, one such run at
+        // a time, with the same limit, and that result is the gate's result. A
+        // command that really hangs is killed twice and still reported as timed out.
+        var limit = timeout ?? DefaultTimeout;
+        AppendLogLine(logFilePath, SecondRunLogLine(limit));
+        var secondClock = new GateRunClock();
+        var second = await RunOnceAsync(
+            workspace,
+            ct,
+            timeout,
+            buildCommand,
+            logFilePath,
+            logRelPath,
+            sessionSetupCommands,
+            collectTestFailures,
+            trxScopeTag is null ? null : trxScopeTag + "-second",
+            appendLog: true,
+            environment,
+            afterTimeout: true,
+            clock: secondClock).ConfigureAwait(false);
+        var duration = first.Duration + second.Duration;
+        var notCounted = first.Duration + secondClock.Waited;
+        return second.Success
+            ? second with { Duration = duration, NotCounted = notCounted }
+            : second with { Duration = duration, NotCounted = notCounted, ErrorSummary = SecondRunNote(limit) + second.ErrorSummary };
+    }
+
+    private static void AppendLogLine(string? logFilePath, string line)
+    {
+        if (string.IsNullOrWhiteSpace(logFilePath)) return;
+        try
+        {
+            File.AppendAllText(logFilePath, line + Environment.NewLine, System.Text.Encoding.UTF8);
+        }
+        catch
+        {
+            // Best-effort, like the log itself.
+        }
+    }
+
+    /// <summary>
+    /// One run of a gate command; <see cref="RunBuildAsync"/> documents the parameters.
+    /// With <paramref name="afterTimeout"/> this is the second run of a command whose
+    /// first run was killed at its limit: it waits for the second-run lock instead of
+    /// a gate slot and runs at normal priority.
+    /// </summary>
+    private static async Task<StoryBuildResult> RunOnceAsync(
+        string workspace,
+        CancellationToken ct,
+        TimeSpan? timeout = null,
+        string? buildCommand = null,
+        string? logFilePath = null,
+        string? logRelPath = null,
         // 2026-05-22 — when non-empty, these setup commands (e.g.
         // init.cmd, restore) run, in order, in the SAME cmd.exe session
         // that runs the build/test command. See the session block below.
@@ -331,7 +458,9 @@ public static class StoryBuildRunner
         bool appendLog = false,
         // Extra environment variables for this one run, applied last (e.g.
         // GOWORK=off for a Go module that the repo's go.work does not list).
-        IReadOnlyDictionary<string, string>? environment = null)
+        IReadOnlyDictionary<string, string>? environment = null,
+        bool afterTimeout = false,
+        GateRunClock? clock = null)
     {
         if (string.IsNullOrEmpty(workspace) || !Directory.Exists(workspace))
         {
@@ -490,7 +619,11 @@ public static class StoryBuildRunner
         // the slot is released only after `using var _ = proc` and the per-run
         // ChildProcessJob below have reaped this run's tree, so a waiting run
         // never gets capacity while our children are still alive.
-        using var gateSlot = await AcquireGateSlotAsync(ct).ConfigureAwait(false);
+        var waitedFrom = sw.Elapsed;
+        using var gateSlot = afterTimeout
+            ? await AcquireSecondRunAsync(ct).ConfigureAwait(false)
+            : await AcquireGateSlotAsync(ct).ConfigureAwait(false);
+        if (clock is not null) clock.Waited = sw.Elapsed - waitedFrom;
 
         Process? proc;
         try
@@ -537,7 +670,9 @@ public static class StoryBuildRunner
         // non-Windows / restricted-job hosts (inert instance). The job holds the
         // whole tree at below-normal priority, so a gate shares the machine with
         // another stage's lane run instead of waiting for it or slowing it down.
-        using var procJob = Forge.Api.Agents.ChildProcessJob.TryCreateAndAssign(proc, belowNormalPriority: true);
+        // The second run of a command killed at its limit runs at normal priority
+        // (see RunBuildAsync).
+        using var procJob = Forge.Api.Agents.ChildProcessJob.TryCreateAndAssign(proc, belowNormalPriority: !afterTimeout);
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var budget = timeout ?? DefaultTimeout;
@@ -1166,6 +1301,9 @@ public static class StoryBuildRunner
         var budget = timeout ?? DefaultTimeout;
         var workspaceOff = new Dictionary<string, string> { ["GOWORK"] = "off" };
         var swAll = Stopwatch.StartNew();
+        // Time that does not count toward the limit: waiting for a gate slot, and a
+        // first run that was killed at the limit and run again (StoryBuildResult.NotCounted).
+        var notCounted = TimeSpan.Zero;
         var combinedSuccess = true;
         var firstNonZeroExit = 0;
         var totalErrors = 0;
@@ -1204,7 +1342,7 @@ public static class StoryBuildRunner
                 catch { /* best-effort; the run still proceeds without a header */ }
             }
 
-            var remaining = budget - swAll.Elapsed;
+            var remaining = budget - (swAll.Elapsed - notCounted);
             if (remaining <= TimeSpan.FromSeconds(5))
             {
                 anyTimedOut = true;
@@ -1242,6 +1380,7 @@ public static class StoryBuildRunner
                 r = r with { Success = true, ExitCode = 0 };
             }
 
+            notCounted += r.NotCounted;
             totalErrors += r.ErrorCount;
             totalWarnings += r.WarningCount;
             anyTimedOut |= r.TimedOut;
@@ -1275,6 +1414,7 @@ public static class StoryBuildRunner
             LogRelPath: logRelPath,
             TrxRelPaths: trx.Count > 0 ? trx : null)
         {
+            NotCounted = notCounted,
             FailedTests = combinedSuccess || anyTimedOut || failedTests is not { Count: > 0 }
                 ? null
                 : failedTests.Distinct(StringComparer.Ordinal).ToList(),
@@ -1324,6 +1464,14 @@ public sealed record StoryBuildResult(
     /// change only to <c>//go:build e2e</c> files, run by the unit-test gate.
     /// </summary>
     public bool NothingToTest { get; init; }
+
+    /// <summary>
+    /// The part of <see cref="Duration"/> that does not count toward the gate's time
+    /// limit: the wait for a gate slot, and, when the command was killed at its limit
+    /// and run a second time, that whole first run and the wait before the second.
+    /// A gate over several modules shares one limit; it takes this off the time used.
+    /// </summary>
+    public TimeSpan NotCounted { get; init; }
 
     /// <summary>
     /// The names of the tests that failed, set only when a failed test run is
