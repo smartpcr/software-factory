@@ -524,8 +524,10 @@ public static class StoryBuildRunner
         // This is the fix for the gate child-process leak that exhausts the
         // host desktop heap and ultimately causes 0xC0000142. Disposes BEFORE
         // `proc` and the gate slot (reverse `using` order). Best-effort on
-        // non-Windows / restricted-job hosts (inert instance).
-        using var procJob = Forge.Api.Agents.ChildProcessJob.TryCreateAndAssign(proc);
+        // non-Windows / restricted-job hosts (inert instance). The job holds the
+        // whole tree at below-normal priority, so a gate shares the machine with
+        // another stage's lane run instead of waiting for it or slowing it down.
+        using var procJob = Forge.Api.Agents.ChildProcessJob.TryCreateAndAssign(proc, belowNormalPriority: true);
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var budget = timeout ?? DefaultTimeout;

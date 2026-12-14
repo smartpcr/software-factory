@@ -548,10 +548,25 @@ builder.Services.AddSingleton<Forge.Api.Realtime.TaskChannel>();
 // Phase 16.8 — worktree change feed (one FileSystemWatcher per active workstream).
 builder.Services.AddSingleton<Forge.Api.Services.WorktreeChangeFeed>();
 if (enableBackground) builder.Services.AddHostedService(sp => sp.GetRequiredService<Forge.Api.Services.WorktreeChangeFeed>());
-// The machine-wide lane slot publishes the gate chains this host runs, so an
-// agent's lane runner can wait for them (MachineLaneSlot.StatusPath). Only the
-// real host publishes: a test host would overwrite the live file.
-if (enableBackground) Forge.Api.Services.Stories.MachineLaneSlot.Shared.PublishTo(Forge.Api.Services.Stories.MachineLaneSlot.StatusPath, TimeSpan.FromSeconds(30));
+// Until 2026-12-13 this host published its running gate chains and lane holders
+// to running-gates.json, and agents' lane runners queued on it, so the machine ran
+// one job at a time. Stages now run in parallel: the file is removed, and a runner
+// that still reads it finds nothing to wait for. Only the real host removes it.
+if (enableBackground)
+{
+    try
+    {
+        File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Forge", "running-gates.json"));
+    }
+    catch (IOException)
+    {
+        // Best-effort: a runner holding it open reads a stale list until it closes.
+    }
+    catch (UnauthorizedAccessException)
+    {
+        // Same.
+    }
+}
 // Phase 16.3 — auto-delegation hosted service (lead → crew, ≤10 s p95).
 builder.Services.AddSingleton<Forge.Api.Services.LeadAutoDispatcher>();
 if (enableBackground) builder.Services.AddHostedService(sp => sp.GetRequiredService<Forge.Api.Services.LeadAutoDispatcher>());

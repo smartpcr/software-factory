@@ -1312,24 +1312,10 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // ElevatedBrokerUnavailableException → the workstream stalls.
         bool runTestsElevated = false)
     {
-        // A stage running its declared lanes holds the machine; this stage's
-        // gates wait behind it (MachineLaneSlot).
-        await this.WaitForOtherStagesLanesAsync(workItemId, workspace, iter, stagePrefix, agentId, crewId, ct);
-
-        // Published while it runs (MachineLaneSlot.StatusPath), so a lane runner
-        // another stage is about to start waits for this chain to end first.
-        using var runningGates = this.LaneSlot.EnterGates(workItemId, stagePrefix, DateTimeOffset.UtcNow);
-
-        // A chain that reaches its end records how long it took, so a stage whose
-        // gates are light runs them beside another stage's lanes (GateChainHistory).
-        var chainClock = System.Diagnostics.Stopwatch.StartNew();
-        Task RecordChainTimeAsync(string outcome) => this.taskChannel.EmitAsync(workItemId, GateChainHistory.TimedKind, new
-        {
-            stage = stagePrefix,
-            iter,
-            outcome,
-            durationSec = Math.Round(chainClock.Elapsed.TotalSeconds, 3),
-        }, agentId: agentId, crewId: crewId, ct: ct);
+        // This stage's own lanes run these gates on the same commit, so its gates
+        // wait for them. Other stages' lanes never hold these gates: gates run at
+        // below-normal priority beside them (StoryBuildRunner).
+        await this.WaitForOwnLanesAsync(workItemId, workspace, iter, stagePrefix, agentId, crewId, ct);
 
         // init → restore prologue, prepended to each gate stage's command
         // so they share one cmd.exe session (empty = direct exec).
@@ -1530,7 +1516,6 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 reason = "no test command resolved (set repo.TestCommand to enable)",
                 workspace,
             }, agentId: agentId, crewId: crewId, ct: ct);
-            await RecordChainTimeAsync("no-test-command");
         }
         else
         {
@@ -2177,7 +2162,6 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                         logRelPath = t.LogRelPath,
                         trxRelPaths = t.TrxRelPaths,
                     }, agentId: agentId, crewId: crewId, ct: ct);
-                    await RecordChainTimeAsync("test-failed");
                     return new GateFailure("test", effectiveTestCommand, t);
                 }
 
@@ -2201,7 +2185,6 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     logRelPath = t.LogRelPath,
                     trxRelPaths = t.TrxRelPaths,
                 }, agentId: agentId, crewId: crewId, ct: ct);
-                await RecordChainTimeAsync("passed");
                 // Phase 59.9 — prune older test logs after a green
                 // gate. Quality and build prune in their own
                 // branches; doing it here keeps the .forge/logs
@@ -7086,30 +7069,45 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         is running. A declaration whose jobs are all done, or one that does
         not parse, is ignored.
 
-        Set `"holdsMachine": true` only when the jobs load this machine
-        heavily, such as whole-repository harness-gate lanes; leave it out
-        for work that mostly waits on something remote, such as a lab run.
-        A machine-holding lane shares this machine with other stages'
-        build and test gates. From the moment the declaration names a
-        running job, a gate chain about to start waits for your jobs to end
-        (for up to 180 minutes), but gate chains that already started keep
-        running. Other stages' machine-holding lanes are not stopped either.
-        So start each such lane from a runner script whose pid you declare,
-        and have the runner first wait on `{{MachineLaneSlot.StatusPath}}`
-        (Forge rewrites it every 30 seconds and as gate chains start and
-        end; a missing file means nothing runs), checking every 30 seconds:
-        1. until its `lanes` list has an entry whose `workspace` is your
-           worktree (compare paths case-insensitively), for at most 2
-           minutes; then
-        2. until its `gates` list is empty and no `lanes` entry of another
-           workspace has a `since` earlier than your own entry's (without
-           your entry, every other entry counts), for at most 180 minutes,
-           since a Windows lane alone runs for over two hours.
-        Stages queue for the machine in the order they declared, so never
-        wait for an entry that declared after you. Log how long the runner
-        waited, and for whom, before it starts the lane, and leave room for
-        that wait in `maxMinutes`.
+        Set `"holdsMachine": true` when the jobs run this stage's own build
+        and test gates locally, such as whole-repository harness-gate lanes;
+        leave it out for work that mostly waits on something remote, such as
+        a lab run. With it, this stage's own gate chains wait for the jobs to
+        end, because the lanes run those gates on the same commit anyway.
+        Other stages never wait for your lanes, and your lanes never wait for
+        them: every stage runs in parallel, and Forge runs build and test
+        gates at below-normal CPU priority so they do not slow a lane down.
+        Start each lane as soon as it is ready. Do not make a runner wait
+        for other stages' gates or lanes, or for any machine-wide lock or
+        queue file.
+
+        Other stages share this machine, so a lane uses at most
+        {{LaneCores}} of its {{Environment.ProcessorCount}} cores. Its
+        tools are parallel by default and would take every core, which
+        slows every other stage and stretches the lane's own tests toward
+        their per-package timeouts. Set these in the lane's environment
+        before it starts, inside WSL too (Windows variables do not reach
+        it): `GOFLAGS=-p={{LaneCores}}`, `GOMAXPROCS={{LaneCores}}`,
+        `CARGO_BUILD_JOBS={{LaneCores}}`, `RUST_TEST_THREADS={{LaneCores}}`,
+        and pass `-maxcpucount:{{LaneCores}}` to `dotnet build` and
+        `-- RunConfiguration.MaxCpuCount={{LaneCores}}` to `dotnet test`.
+        On Windows also pin the runner to that many cores right after
+        starting it, before it starts the lane:
+        `$p = Start-Process ... -PassThru; $p.ProcessorAffinity = {{LaneAffinityMask}}`
+        (the processes it starts inherit the mask). Log the limit the
+        runner applied.
         """;
+
+    /// <summary>
+    /// How many cores a lane may use: half the machine, at least 2. A lane's tools
+    /// take every core by default; on 2026-12-10 the harness:DSH-M5 Windows lane
+    /// and 5 to 10 other stages' gates split the CPU, every package ran 2.15x
+    /// slower, and the two largest crossed Go's 10-minute per-package limit.
+    /// </summary>
+    internal static int LaneCores => Math.Max(2, Environment.ProcessorCount / 2);
+
+    /// <summary>The processor affinity mask for <see cref="LaneCores"/>, as a PowerShell hex literal.</summary>
+    internal static string LaneAffinityMask => "0x" + ((1L << Math.Min(LaneCores, 62)) - 1).ToString("X", System.Globalization.CultureInfo.InvariantCulture);
 
     /// <summary>
     /// The command that runs only this stage's e2e suite, in the ecosystem's
@@ -9662,9 +9660,6 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             editedPathsThisIter.Clear();
             var turnTiming = new TurnTimeSummary();
 
-            // Lanes this turn declares in .forge/waiting.json hold the machine
-            // from the moment they are declared, not from the turn's end.
-            this.LaneSlot.Track(workItemId, workspace);
             await foreach (var evt in invocation.Events.WithCancellation(iterCt))
             {
                 turnTiming.Add(evt);
@@ -12637,116 +12632,34 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     }
 
     /// <summary>
-    /// The lane slot this host's gates share; settable so a test can give a strategy its own.
-    /// </summary>
-    internal MachineLaneSlot LaneSlot { get; set; } = MachineLaneSlot.Shared;
-
-    /// <summary>
-    /// Before a gate chain: when this stage declared lanes that still run, it takes
-    /// the machine-wide lane slot, and its own gates wait for those lanes, until the
-    /// declaration's limit (<c>Forge:LaneSlot:HoldOwnGates=false</c> lets them run
-    /// beside the lanes). Then, while another stage holds the slot, wait for its lanes
-    /// to end, for at most <c>Forge:LaneSlot:MaxGateWaitMinutes</c> (default 180), then
-    /// run anyway. <c>Forge:LaneSlot:Enabled=false</c> turns both waits off.
-    /// <para>A stage whose last 3 recorded gate chains each took no longer than
-    /// <c>Forge:LaneSlot:LightGateChainSeconds</c> (default 60; 0 turns this off) does
-    /// not wait for another stage's lanes (<see cref="GateChainHistory"/>).</para>
-    /// <para>The default was 45 minutes until 2026-12-11. A Windows harness-gate lane
-    /// runs for about 143 minutes, so a gate chain gave up waiting part-way through
-    /// another stage's lane and ran beside it, which is the load that fails the
-    /// lane's load-sensitive tests.</para>
+    /// Before a gate chain: when this stage declared lanes (<c>"holdsMachine": true</c>
+    /// in <c>.forge/waiting.json</c>) that still run, its own gates wait for them until
+    /// the declaration's limit; <c>Forge:LaneSlot:HoldOwnGates=false</c> lets them run
+    /// beside the lanes. Another stage's lanes never hold these gates, and these lanes
+    /// never hold another stage's: stages run in parallel, and gates run at
+    /// below-normal priority so they do not slow a lane down
+    /// (<see cref="Forge.Api.Agents.ChildProcessJob"/>).
     /// <para>harness:DSH-M5 stage 1.4 (2026-12-10): its own build and test gates ran
     /// 5:44-6:16 AM Pacific beside its Windows lane's test gate on the same commit, and
     /// both failed in load-sensitive tests. The lanes run every gate on that commit
     /// anyway, and the agent waits for them before its next real turn, so holding the
     /// gates until the lanes end costs no time and takes the stage's own load off them.</para>
+    /// <para>Until 2026-12-13 a machine-wide lane slot also made every stage's gates
+    /// wait up to 180 minutes for any stage's lanes, and lane runners wait for every
+    /// gate chain. The machine became one queue: hci:HUB-E2E-PORT stage 3.2 spent about
+    /// 4 of its 7 hours waiting for harness:DSH-M5 lanes although its own gates took 6
+    /// seconds, and a harness lane runner waited 179 minutes behind hci gates.</para>
     /// </summary>
-    internal async Task WaitForOtherStagesLanesAsync(
+    internal async Task WaitForOwnLanesAsync(
         string workItemId, string workspace, int iter, string stagePrefix, string? agentId, string? crewId, CancellationToken ct)
     {
-        if (!(this.config.GetValue<bool?>("Forge:LaneSlot:Enabled") ?? true)) return;
+        if (!(this.config.GetValue<bool?>("Forge:LaneSlot:HoldOwnGates") ?? true)) return;
 
         static bool IsDone(BackgroundJob j) => BackgroundWait.IsDoneNow(j);
-        if (this.LaneSlot.ClaimFromWorkspace(workItemId, workspace, IsDone, DateTimeOffset.UtcNow))
-        {
-            if (!(this.config.GetValue<bool?>("Forge:LaneSlot:HoldOwnGates") ?? true)) return;
-            await this.HoldGatesForOwnLanesAsync(workItemId, workspace, iter, stagePrefix, agentId, crewId, IsDone, ct);
+        var wait = BackgroundWait.Read(workspace, out _);
+        if (wait is null || !wait.HoldsMachine || DateTimeOffset.UtcNow >= wait.Deadline || wait.Jobs.All(IsDone)) return;
 
-            // Still holding means the declaration's limit passed: run the gates now.
-            if (this.LaneSlot.ClaimFromWorkspace(workItemId, workspace, IsDone, DateTimeOffset.UtcNow)) return;
-        }
-
-        var maxWait = TimeSpan.FromMinutes(Math.Max(0, this.config.GetValue<double?>("Forge:LaneSlot:MaxGateWaitMinutes") ?? 180));
-
-        // A stage whose recent chains all finished within the light limit adds no
-        // load that matters to another stage's lanes, so its gates run now.
-        var lightLimit = TimeSpan.FromSeconds(Math.Max(0,
-            this.config.GetValue<double?>("Forge:LaneSlot:LightGateChainSeconds") ?? GateChainHistory.DefaultLightSeconds));
-        if (lightLimit > TimeSpan.Zero
-            && this.LaneSlot.OtherHolders(workItemId, IsDone, DateTimeOffset.UtcNow) is { Count: > 0 } holding
-            && await this.LongestRecentGateChainAsync(workItemId, ct) is { } recent
-            && GateChainHistory.IsLight(recent.Longest, lightLimit))
-        {
-            await this.taskChannel.EmitAsync(workItemId, GateChainHistory.LanesWaitSkippedKind, new
-            {
-                stage = stagePrefix,
-                iter,
-                holders = holding.Select(h => new { workItemId = h.WorkItemId, reason = h.Reason, running = h.Running }),
-                longestRecentChainSec = Math.Round(recent.Longest.TotalSeconds, 3),
-                recentChains = recent.Count,
-                lightLimitSec = lightLimit.TotalSeconds,
-                note = "Another stage is running its declared lanes, but this stage's recent gate chains each took no longer than the light limit, so its gates run now instead of waiting.",
-            }, agentId: agentId, crewId: crewId, ct: ct);
-            return;
-        }
-
-        var outcome = await this.LaneSlot.WaitForOthersAsync(
-            workItemId,
-            IsDone,
-            () => DateTimeOffset.UtcNow,
-            (d, token) => Task.Delay(d, token),
-            poll: TimeSpan.FromSeconds(30),
-            maxWait,
-            onWait: holders => this.taskChannel.EmitAsync(workItemId, "task.gate.waiting-for-lanes", new
-            {
-                stage = stagePrefix,
-                iter,
-                holders = holders.Select(h => new { workItemId = h.WorkItemId, reason = h.Reason, running = h.Running }),
-                maxWaitMinutes = maxWait.TotalMinutes,
-                note = "Another stage is running its declared lanes, so this stage's gates wait for them instead of sharing the machine.",
-            }, agentId: agentId, crewId: crewId, ct: ct),
-            ct);
-        if (!outcome.Waited) return;
-
-        await this.taskChannel.EmitAsync(workItemId, "task.gate.lanes-wait-finished", new
-        {
-            stage = stagePrefix,
-            iter,
-            timedOut = outcome.TimedOut,
-            stillHolding = outcome.StillHolding.Select(h => h.WorkItemId),
-            waitedSeconds = (long)outcome.Duration.TotalSeconds,
-        }, agentId: agentId, crewId: crewId, ct: ct);
-    }
-
-    /// <summary>
-    /// The longest of <paramref name="workItemId"/>'s recent gate chains
-    /// (<see cref="GateChainHistory"/>), or null when unknown, so the gates wait.
-    /// </summary>
-    private async Task<(TimeSpan Longest, int Count)?> LongestRecentGateChainAsync(string workItemId, CancellationToken ct)
-    {
-        try
-        {
-            using var scope = this.scopeFactory.CreateScope();
-            var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
-            return await GateChainHistory.LongestRecentAsync(db, workItemId, ct);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            this.logger?.LogWarning(ex,
-                "{WorkItemId}: could not read its recent gate chain times; its gates wait for other stages' lanes.",
-                workItemId);
-            return null;
-        }
+        await this.HoldGatesForOwnLanesAsync(workItemId, workspace, iter, stagePrefix, agentId, crewId, IsDone, ct);
     }
 
     /// <summary>
@@ -12938,9 +12851,6 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             // Stale: nothing declared is still running, or the limit passed.
             return new BackgroundHoldResult(false, BuildQuietJobsNote(wait));
         }
-
-        // The held lanes also hold the machine: other stages' gates wait for them.
-        this.LaneSlot.Claim(workItemId, wait);
 
         await this.taskChannel.EmitAsync(workItemId, "task.waiting.background", new
         {

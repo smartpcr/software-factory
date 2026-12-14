@@ -95,11 +95,11 @@ public sealed class BackgroundWait
     public string Reason { get; }
 
     /// <summary>
-    /// Gets a value indicating whether the jobs load this machine heavily (a
-    /// whole-repository harness-gate lane), so they take the machine-wide lane
-    /// slot (<see cref="MachineLaneSlot"/>). False unless the declaration says
-    /// <c>"holdsMachine": true</c>: on 2026-12-10 a remote lab proof chain held
-    /// another stage's gates for 45 minutes while it mostly waited on the lab.
+    /// Gets a value indicating whether the jobs run this stage's own gates locally
+    /// (a whole-repository harness-gate lane), so the stage's own gate chains wait
+    /// for them. Other stages never wait for them. False unless the declaration
+    /// says <c>"holdsMachine": true</c>: a remote lab run should not hold even its
+    /// own stage's gates.
     /// </summary>
     public bool HoldsMachine { get; }
 

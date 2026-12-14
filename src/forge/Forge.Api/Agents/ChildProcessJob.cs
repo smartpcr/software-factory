@@ -68,8 +68,40 @@ internal sealed class ChildProcessJob : IDisposable
     /// hosts, on an already-exited process, or on any Win32 failure — callers
     /// always get a non-null <see cref="IDisposable"/> they can wrap in
     /// <c>using</c> without null checks. Never throws.
+    /// <para>With <paramref name="belowNormalPriority"/> the job also limits every
+    /// process in it, children started later included, to the below-normal
+    /// priority class. Gates run this way so they share the machine with an
+    /// agent's lane run instead of competing with it: Windows runs normal-priority
+    /// threads first, so the lane keeps the CPU it needs and the gates use the
+    /// rest, and with no lane running a gate loses nothing. This replaced the
+    /// machine-wide lane slot, which made every stage's gates wait for any
+    /// stage's lanes (hci:HUB-E2E-PORT stage 3.2, 2026-12-13: about 4 of 7 hours
+    /// waiting for harness:DSH-M5 lanes, although its own gates took 6 seconds).
+    /// When the job cannot carry the limit, the top process is still lowered,
+    /// and the children it starts inherit that class.</para>
     /// </summary>
-    public static ChildProcessJob TryCreateAndAssign(Process process)
+    public static ChildProcessJob TryCreateAndAssign(Process process, bool belowNormalPriority = false)
+    {
+        var job = TryCreateAndAssignCore(process, belowNormalPriority);
+        if (belowNormalPriority && !job.LimitsPriority)
+        {
+            try
+            {
+                if (!process.HasExited) process.PriorityClass = ProcessPriorityClass.BelowNormal;
+            }
+            catch
+            {
+                // Best-effort: the gate runs at its inherited priority.
+            }
+        }
+
+        return job;
+    }
+
+    /// <summary>Gets a value indicating whether the job holds its processes to below-normal priority.</summary>
+    public bool LimitsPriority { get; private set; }
+
+    private static ChildProcessJob TryCreateAndAssignCore(Process process, bool belowNormalPriority)
     {
         if (process is null || !OperatingSystem.IsWindows())
         {
@@ -88,28 +120,13 @@ internal sealed class ChildProcessJob : IDisposable
                 return new ChildProcessJob(IntPtr.Zero);
             }
 
-            var ext = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+            // The priority limit is optional: when the job refuses it, keep the
+            // kill-on-close job without it rather than lose the tree reaping.
+            var limitsPriority = belowNormalPriority && SetLimits(handle, belowNormalPriority: true);
+            if (!limitsPriority && !SetLimits(handle, belowNormalPriority: false))
             {
-                BasicLimitInformation = new JOBOBJECT_BASIC_LIMIT_INFORMATION
-                {
-                    LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                },
-            };
-
-            var length = Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>();
-            var ptr = Marshal.AllocHGlobal(length);
-            try
-            {
-                Marshal.StructureToPtr(ext, ptr, fDeleteOld: false);
-                if (!SetInformationJobObject(handle, JobObjectExtendedLimitInformation, ptr, (uint)length))
-                {
-                    CloseHandle(handle);
-                    return new ChildProcessJob(IntPtr.Zero);
-                }
-            }
-            finally
-            {
-                Marshal.FreeHGlobal(ptr);
+                CloseHandle(handle);
+                return new ChildProcessJob(IntPtr.Zero);
             }
 
             if (!AssignProcessToJobObject(handle, process.Handle))
@@ -121,7 +138,7 @@ internal sealed class ChildProcessJob : IDisposable
                 return new ChildProcessJob(IntPtr.Zero);
             }
 
-            return new ChildProcessJob(handle);
+            return new ChildProcessJob(handle) { LimitsPriority = limitsPriority };
         }
         catch
         {
@@ -151,7 +168,33 @@ internal sealed class ChildProcessJob : IDisposable
     }
 
     private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
+    private const uint JOB_OBJECT_LIMIT_PRIORITY_CLASS = 0x20;
+    private const uint BELOW_NORMAL_PRIORITY_CLASS = 0x4000;
     private const int JobObjectExtendedLimitInformation = 9;
+
+    private static bool SetLimits(IntPtr handle, bool belowNormalPriority)
+    {
+        var ext = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        {
+            BasicLimitInformation = new JOBOBJECT_BASIC_LIMIT_INFORMATION
+            {
+                LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | (belowNormalPriority ? JOB_OBJECT_LIMIT_PRIORITY_CLASS : 0),
+                PriorityClass = belowNormalPriority ? BELOW_NORMAL_PRIORITY_CLASS : 0,
+            },
+        };
+
+        var length = Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>();
+        var ptr = Marshal.AllocHGlobal(length);
+        try
+        {
+            Marshal.StructureToPtr(ext, ptr, fDeleteOld: false);
+            return SetInformationJobObject(handle, JobObjectExtendedLimitInformation, ptr, (uint)length);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(ptr);
+        }
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct IO_COUNTERS
