@@ -290,7 +290,8 @@ function ScenarioBlock({ scenario: s }: { scenario: E2eScenario }) {
       {s.detail && <pre className={`e2e-pre e2e-detail s-${s.status}`}>{s.detail}</pre>}
       {s.description && <div className="e2e-desc">{s.description}</div>}
       <Steps steps={s.steps} runner={s.runner} />
-      {s.checks.length > 0 && (
+      {/* `?.`: a server older than this UI sends no `checks`; show nothing rather than crash the tab. */}
+      {s.checks?.length > 0 && (
         <details className="e2e-checks">
           <summary>
             {s.checks.length} {s.checks.length === 1 ? 'check' : 'checks'} the runner timed
