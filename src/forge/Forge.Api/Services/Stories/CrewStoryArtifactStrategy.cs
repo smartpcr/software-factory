@@ -1310,7 +1310,12 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // Build / quality stages always run locally non-elevated. If the
         // broker is unreachable the test stage throws
         // ElevatedBrokerUnavailableException → the workstream stalls.
-        bool runTestsElevated = false)
+        bool runTestsElevated = false,
+        // Why the build stage is skipped when buildCommand is empty; null for
+        // the default (no build command configured). The pre-merge gate's
+        // second chain, which runs only an E2E stage's suite, says the build
+        // already ran.
+        string? buildSkipReason = null)
     {
         // This stage's own lanes run these gates on the same commit, so its gates
         // wait for them. Other stages' lanes never hold these gates: gates run at
@@ -1329,7 +1334,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 stage = stagePrefix,
                 gateStage = "build",
                 iter,
-                reason = "no build command resolved (set repo.BuildCommand to enable)",
+                reason = buildSkipReason ?? "no build command resolved (set repo.BuildCommand to enable)",
                 workspace,
             }, agentId: agentId, crewId: crewId, ct: ct);
         }
@@ -6090,8 +6095,44 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             initCommand: ResolveInitCommand(repo),
             restoreCommand: ResolveRestoreCommand(repo),
             runTestsElevated: repo?.RunTestsElevated == true);
+
+        // An E2E stage's PR also runs its own suite, with the command its
+        // post-pass gate ran: the repo's test command does not include it.
+        // hci:HUB-E2E-PORT 7.4-e2e, 2026-12-14: after a review fix the
+        // pre-merge gate ran `cargo test` (3.6 s) and the PR merged; the
+        // stage's `cargo test --features e2e ...` suite had last run before
+        // the fix.
+        var stageE2eCommand = PreMergeStageE2eCommand(workstream, spawn.StoryId, ResolveRepoEcosystem(repo));
+        if (failure is null && stageE2eCommand is not null)
+        {
+            failure = await this.RunGateChainAsync(
+                workstream.Id,
+                workspace,
+                iter: 0,
+                stagePrefix: "pre-merge",
+                buildCommand: null,
+                qualityCommands: null,
+                testCommand: stageE2eCommand,
+                agentId: agentId,
+                crewId: null,
+                ct: ct,
+                // As the post-pass gate: a go.work repo runs it in the changed modules.
+                testBaseRef: repo is null ? null : baseBranch,
+                testImpactedOnly: false,
+                buildTimeout: TimeoutFromSeconds(repo?.BuildTimeoutSec),
+                testTimeout: TimeoutFromSeconds(repo?.TestTimeoutSec),
+                initCommand: ResolveInitCommand(repo),
+                restoreCommand: ResolveRestoreCommand(repo),
+                runTestsElevated: repo?.RunTestsElevated == true,
+                buildSkipReason: "the build gate already ran in this pre-merge gate; this run is the E2E stage's own suite");
+        }
+
         await this.PersistGateOutcomeAsync(
-            workstream.Id, ResolveBuildCommand(repo, workspace), ResolveTestCommand(repo, workspace), failure, ct);
+            workstream.Id,
+            ResolveBuildCommand(repo, workspace),
+            ResolveTestCommand(repo, workspace) ?? stageE2eCommand,
+            failure,
+            ct);
 
         if (failure is null) return PreMergeGateResult.Pass;
 
@@ -7145,6 +7186,37 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         var phase = inputs.PhaseSlug.Replace('-', '_');
         var stage = inputs.StageSlug.Replace('-', '_');
         return $"go test -count=1 -tags e2e -run '^TestE2E_{phase}_{stage}$' ./...";
+    }
+
+    /// <summary>
+    /// The stage suite an E2E stage's pre-merge gate runs after the repo's own
+    /// gates: the command its post-pass gate ran (<see cref="StageE2eGateCommand"/>),
+    /// built from the workstream's plan anchor. Null for any other workstream.
+    /// </summary>
+    /// <param name="workstream">The workstream whose PR is about to merge.</param>
+    /// <param name="storyId">The story it belongs to.</param>
+    /// <param name="ecosystem">The repo's ecosystem (<see cref="ResolveRepoEcosystem"/>).</param>
+    internal static string? PreMergeStageE2eCommand(WorkstreamRow workstream, string storyId, string ecosystem)
+    {
+        if (!string.Equals(workstream.Category, WorkstreamCategories.QaE2e, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        return StageE2eGateCommand(new QaE2ePromptInputs(
+            StoryId: storyId,
+            StoryTitle: string.Empty,
+            StoryDescription: string.Empty,
+            WorkstreamId: workstream.Id,
+            WorkstreamName: workstream.Name ?? string.Empty,
+            PhaseSlug: ExtractPhaseSlugFromQaE2eAnchor(workstream.PlanAnchor),
+            StageSlug: ExtractStageSlugFromQaE2eAnchor(workstream.PlanAnchor),
+            TestScenarios: Array.Empty<string>(),
+            ImplDiff: string.Empty,
+            SetupType: E2eSetupType.Inline,
+            SetupBlockMarkdown: string.Empty,
+            AttachmentPromptSection: string.Empty,
+            Ecosystem: ecosystem));
     }
 
     /// <summary>

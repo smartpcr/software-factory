@@ -7,6 +7,7 @@
 namespace Forge.Api.Tests;
 
 using System;
+using Forge.Api.Persistence;
 using Forge.Api.Services.Stories;
 using Xunit;
 
@@ -62,6 +63,47 @@ public class QaE2eStagePassGateTests
     {
         var inputs = Inputs(ecosystem);
         Assert.Equal(CrewStoryArtifactStrategy.StageE2eRunCommand(inputs), CrewStoryArtifactStrategy.StageE2eGateCommand(inputs));
+    }
+
+    /// <summary>
+    /// The pre-merge gate runs the E2E stage's own suite too. hci:HUB-E2E-PORT
+    /// 7.4-e2e (2026-12-14): after a review fix the pre-merge gate ran only
+    /// `cargo test` (3.6 s) and the PR merged without the stage's suite.
+    /// </summary>
+    [Fact]
+    public void Pre_Merge_Gate_Runs_The_Same_Stage_Suite_As_The_Post_Pass_Gate()
+    {
+        var e2e = new WorkstreamRow
+        {
+            Id = "ws-hci-hub-e2e-port-phase-cpi-black-box-suites-stage-cpi-install-and-he-e10-on-rr0304-e2e",
+            Name = "CPI install and HE-E10 on rr0304 -- E2E",
+            Category = WorkstreamCategories.QaE2e,
+            PlanAnchor = "phase-cpi-black-box-suites/stage-cpi-install-and-he-e10-on-rr0304/e2e",
+        };
+
+        Assert.Equal(
+            "cargo test --features e2e cpi_black_box_suites_cpi_install_and_he_e10_on_rr0304",
+            CrewStoryArtifactStrategy.PreMergeStageE2eCommand(e2e, "hci:HUB-E2E-PORT", "rust"));
+
+        // Go: the same command the qa-e2e loop's post-pass gate runs.
+        var inputs = Inputs("go") with { PhaseSlug = "cpi-black-box-suites", StageSlug = "cpi-install-and-he-e10-on-rr0304" };
+        Assert.Equal(
+            CrewStoryArtifactStrategy.StageE2eGateCommand(inputs),
+            CrewStoryArtifactStrategy.PreMergeStageE2eCommand(e2e, "harness:DSH-M5", "go"));
+    }
+
+    [Fact]
+    public void Pre_Merge_Gate_Adds_No_Suite_For_An_Implementation_Stage()
+    {
+        var impl = new WorkstreamRow
+        {
+            Id = "ws-hci-hub-e2e-port-phase-cpi-black-box-suites-stage-cpi-install-and-he-e10-on-rr0304",
+            Name = "CPI install and HE-E10 on rr0304",
+            Category = "impl",
+            PlanAnchor = "phase-cpi-black-box-suites/stage-cpi-install-and-he-e10-on-rr0304",
+        };
+
+        Assert.Null(CrewStoryArtifactStrategy.PreMergeStageE2eCommand(impl, "hci:HUB-E2E-PORT", "rust"));
     }
 
     [Fact]
