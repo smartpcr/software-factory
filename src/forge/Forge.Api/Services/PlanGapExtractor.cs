@@ -53,8 +53,24 @@ public static class PlanGapExtractor
         @"^\s*(?:\d{1,3}[\.\)]|[-*+])\s+",
         RegexOptions.Compiled | RegexOptions.Multiline);
 
+    /// <summary>
+    /// A word or phrase that only says when, or in what state, there is no gap: "None
+    /// yet.", "None identified so far." (harness:DSH-M5 stage 3.12, 2026-12-14: "None
+    /// yet." ended an iteration before the evaluator and opened a plan revision). The
+    /// list is fixed on purpose: "none" followed by any few words would also drop a
+    /// short real gap such as "None owns the lab lease.", and nobody sees a dropped gap.
+    /// </summary>
+    private const string NoGapQualifier =
+        @"(?:new|found|known|identified|open|remaining|outstanding|yet|currently|today"
+        + @"|so\s+far|for\s+now|right\s+now|to\s+report|at\s+this\s+time|at\s+present|this\s+iteration)";
+
+    /// <summary>"None", "N/A", "Nothing" or "No ... gaps", with up to three qualifiers after it.</summary>
+    private const string NoGapPhrase =
+        @"(?:none|n/?a|nothing|no(?:ne)?(?:\s+" + NoGapQualifier + @"){0,2}\s+(?:plan\s+)?gaps?)"
+        + @"(?:\s+" + NoGapQualifier + @"){0,3}";
+
     private static readonly Regex NoGap = new(
-        @"^(?:none|n/?a|no(?:ne)?\s+(?:plan\s+)?gaps?(?:\s+found)?|nothing(?:\s+to\s+report)?)[\s\.!_\-]*$",
+        "^" + NoGapPhrase + @"[\s\.!_\-]*$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     /// <summary>
@@ -64,7 +80,7 @@ public static class PlanGapExtractor
     /// must end at a sentence break, so "None of the stages owns the lab" stays a gap.
     /// </summary>
     private static readonly Regex NoGapLead = new(
-        @"^(?:none|n/?a|nothing|no(?:ne)?(?:\s+new)?\s+(?:plan\s+)?gaps?)(?:\s+(?:new|found|so\s+far|to\s+report|this\s+iteration))?\s*(?:[\.;:!,]|\s[\u2014\u2013-]\s|[\u2014\u2013]|\(|$)",
+        "^" + NoGapPhrase + @"\s*(?:[\.;:!,]|\s[\u2014\u2013-]\s|[\u2014\u2013]|\(|$)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     /// <summary>

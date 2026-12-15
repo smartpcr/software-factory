@@ -87,9 +87,30 @@ public sealed class PlanGapTests
     [InlineData("## Plan Gaps\n- None \u2014 P-33 (2) covers the Windows rerun.\n")]
     [InlineData("## Plan Gaps\n- None (the plan settles it).\n")]
     [InlineData("## Plan Gaps\nNone so far.\nDONE\n")]
+    [InlineData("## Plan Gaps\n- None yet.\n")]
+    [InlineData("## Plan Gaps\n- None found yet.\n\nDONE")]
+    [InlineData("## Plan Gaps\n- None identified so far.\n")]
+    [InlineData("## Plan Gaps\n- None at this time.\n")]
+    [InlineData("## Plan Gaps\n- No open gaps yet; P-75 covers the staticcheck findings.\n")]
+    [InlineData("## Plan Gaps\n- Nothing new to report\n")]
     public void Extractor_Finds_No_Gap_When_None_Is_Reported(string text)
     {
         Assert.Empty(PlanGapExtractor.Extract(text));
+    }
+
+    /// <summary>
+    /// harness:DSH-M5 stage 3.12 (2026-12-14): "None yet." ended iteration 14 before the
+    /// evaluator and opened a plan revision. Only words that say when or in what state
+    /// there is no gap are dropped after "none"; any other word keeps the item a gap.
+    /// </summary>
+    [Theory]
+    [InlineData("None owns the lab lease.")]
+    [InlineData("None yet owns the lab lease.")]
+    [InlineData("Nothing in the plan says who renews the lease.")]
+    [InlineData("No open gaps in coverage are allowed, and the plan names no stage for manifest.")]
+    public void A_Short_Gap_That_Starts_With_None_Is_Still_A_Gap(string gap)
+    {
+        Assert.Equal(new[] { gap }, PlanGapExtractor.Extract($"## Plan Gaps\n- {gap}\n\nDONE\n"));
     }
 
     /// <summary>

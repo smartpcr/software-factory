@@ -5003,7 +5003,8 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 questions there), and resumes this workstream once the revised
                 plan merges. Report a gap only for something the plan must decide:
                 a build break, a failing test, or work inside this stage's scope is
-                yours to fix, never a plan gap.
+                yours to fix, never a plan gap. If there is no gap, leave the
+                `## Plan Gaps` section out; do not write "None" under it.
 
                 ## Never wait for the operator
                 Once the plan is settled, implementation runs without a human. If
