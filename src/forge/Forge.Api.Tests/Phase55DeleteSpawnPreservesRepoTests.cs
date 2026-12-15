@@ -44,12 +44,12 @@ using Xunit;
 /// <para>Why not also restrict <c>TryFindExistingWorktreeAsync</c>?
 /// <see cref="IStoryGitOps.MergeAsync"/> and
 /// <c>RebaseBaseBranchAsync</c> rely on the helper returning the main
-/// worktree as the merge target — they use it for <c>git reset --hard
-/// origin/{base}</c>, which is an intentional Forge sync semantic (Forge
-/// owns the CloneRoot). Restricting the helper's contract would break
-/// the every-post-PR-merge sync flow. The guard belongs at the
-/// destructive <c>Directory.Delete</c> callsites, not in the listing
-/// helper.</para>
+/// worktree as the merge target to sync it to <c>origin/{base}</c>.
+/// Restricting the helper's contract would break the every-post-PR-merge
+/// sync flow. The guard belongs at the destructive callsites, not in the
+/// listing helper: <c>Directory.Delete</c> here, and since 2026-12-14 the
+/// sync itself, which no longer resets a checkout holding local work
+/// (see <see cref="MergeSyncKeepsLocalWorkTests"/>).</para>
 ///
 /// <para>These tests exercise the real <see cref="RealStoryGitOps"/> against
 /// a real temp git repo so the guarantee stays intact regardless of future
@@ -203,25 +203,23 @@ public class Phase55DeleteSpawnPreservesRepoTests : IAsyncLifetime
     /// <summary>
     /// Rubber-duck blind-spot pin: <see cref="IStoryGitOps.MergeAsync"/>
     /// also reuses the main worktree as its merge target by calling the
-    /// internal <c>TryFindExistingWorktreeAsync</c> helper and running
-    /// <c>git reset --hard origin/{base}</c> in the result. That reset
-    /// IS intentional under the Forge contract (Forge.Api owns its
-    /// CloneRoot; operator-uncommitted state isn't expected). But the
-    /// helper must NEVER let MergeAsync's <c>worktree remove --force</c>
+    /// internal <c>TryFindExistingWorktreeAsync</c> helper and syncing the
+    /// result to <c>origin/{base}</c> (a fast-forward, skipped when the
+    /// checkout holds local work; see <see cref="MergeSyncKeepsLocalWorkTests"/>).
+    /// The helper must NEVER let MergeAsync's <c>worktree remove --force</c>
     /// / <c>Directory.Delete</c> followups (Phase 51 Fix 6b cleanup at
     /// RealStoryGitOps.cs:321-336) wipe the cloneRoot. Verified here by
     /// running MergeAsync against the base branch on a clone whose main
     /// worktree is on the base branch, and asserting the repo survives:
-    /// cloneRoot intact, `.git` intact, untracked files intact (reset
-    /// --hard leaves them alone), `git status` works afterward.
+    /// cloneRoot intact, `.git` intact, untracked files intact,
+    /// `git status` works afterward.
     /// </summary>
     [Fact]
     public async Task MergeAsync_AgainstBaseBranch_DoesNotWipeCloneRoot()
     {
         if (!GitAvailable()) return;
 
-        // Untracked canary: `reset --hard` does NOT remove untracked files,
-        // so this should survive intentional Forge merge behavior. A
+        // Untracked canary: the merge sync must leave it alone. A
         // Directory.Delete on the cloneRoot would wipe it — that's the
         // catastrophic regression we're guarding against.
         var untrackedCanary = Path.Combine(this.clonePath, "OPERATOR-SCRATCH.txt");

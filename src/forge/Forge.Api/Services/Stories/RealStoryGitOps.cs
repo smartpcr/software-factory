@@ -757,11 +757,21 @@ public sealed class RealStoryGitOps : IStoryGitOps
         // ADO squash merge, then re-added by the local merge attempt).
         //
         // The local worktree's job is to MIRROR the remote, not to do its
-        // own merge. fetch + reset --hard origin/{baseBranch} accomplishes
-        // that cleanly. We don't push anything (the upstream already has
-        // the right tip).
+        // own merge. We don't push anything (the upstream already has the
+        // right tip).
+        //
+        // The checkout found above is often the repository's own main
+        // checkout, which people and other sessions work in. A
+        // `reset --hard origin/{base}` there discarded their uncommitted
+        // edits and local-only commits (os-context, 2026-12-14 17:24: the
+        // sync after plan PR #209 dropped 5 local commits and every
+        // uncommitted change in E:\work\os\os-context; it had reset that
+        // checkout after every merge that day). The sync now fast-forwards
+        // only a checkout with no local work, and otherwise only fetches,
+        // so origin/{base} is current and the local branch catches up once
+        // that work is committed and pushed.
         await this.GitAsync(wtPath, ct, "fetch", "origin", baseBranch);
-        await this.GitAsync(wtPath, ct, "reset", "--hard", $"origin/{baseBranch}");
+        await this.SyncToOriginIfNoLocalWorkAsync(wtPath, baseBranch, "MergeAsync", ct);
 
         // Sanity check — the source branch's tip should now be reachable
         // from origin/{baseBranch} (the upstream merge brought it in). If
@@ -771,13 +781,15 @@ public sealed class RealStoryGitOps : IStoryGitOps
         // local-only mismatch is a recoverable cache divergence.
         try
         {
+            // Checked against origin/{base}, not HEAD: a checkout with local
+            // work is left where it was, so its HEAD may lag the merge.
             await this.GitAsync(wtPath, ct, "fetch", "origin", branch);
             var (mbCode, _, _) = await this.RunGitCaptureAsync(
-                wtPath, ct, "merge-base", "--is-ancestor", $"origin/{branch}", "HEAD");
+                wtPath, ct, "merge-base", "--is-ancestor", $"origin/{branch}", $"origin/{baseBranch}");
             if (mbCode != 0)
             {
                 this.logger?.LogWarning(
-                    "MergeAsync sanity: origin/{Branch} is NOT an ancestor of HEAD on {Base} after sync. "
+                    "MergeAsync sanity: origin/{Branch} is NOT an ancestor of origin/{Base} after sync. "
                     + "Upstream merge may not have actually merged this source — investigate the PR state.",
                     branch, baseBranch);
             }
@@ -822,6 +834,76 @@ public sealed class RealStoryGitOps : IStoryGitOps
                     wtPath);
             }
         }
+    }
+
+    /// <summary>
+    /// Bring <paramref name="wtPath"/> up to the already-fetched
+    /// <c>origin/{baseBranch}</c> without destroying anybody's work: a
+    /// fast-forward when the checkout has no local work, otherwise nothing
+    /// but a warning. Never throws for a local reason: the remote is the
+    /// source of truth and this local copy is a cache.
+    /// </summary>
+    private async Task SyncToOriginIfNoLocalWorkAsync(string wtPath, string baseBranch, string caller, CancellationToken ct)
+    {
+        var localWork = await this.DescribeLocalWorkAsync(wtPath, baseBranch, ct);
+        if (localWork is not null)
+        {
+            this.logger?.LogWarning(
+                "{Caller}: left {Path} on {Base} as it is because it holds {LocalWork}; origin/{Base} is fetched, "
+                + "and the local branch catches up once that work is committed and pushed.",
+                caller, wtPath, baseBranch, localWork, baseBranch);
+            return;
+        }
+
+        // --ff-only, not reset --hard: if work appears between the check and
+        // this call, git refuses to overwrite it instead of discarding it.
+        var (code, _, stderr) = await this.RunGitCaptureAsync(wtPath, ct, "merge", "--ff-only", $"origin/{baseBranch}");
+        if (code != 0)
+        {
+            this.logger?.LogWarning(
+                "{Caller}: could not fast-forward {Path} to origin/{Base} (exit {Code}); left it as it is. {Stderr}",
+                caller, wtPath, baseBranch, code, stderr.Trim());
+        }
+    }
+
+    /// <summary>
+    /// What in <paramref name="wtPath"/> a reset to <c>origin/{baseBranch}</c>
+    /// would destroy: uncommitted or untracked paths (a <c>reset --hard</c>
+    /// discards the first and deletes untracked files in the way of incoming
+    /// ones) and commits not on <c>origin/{baseBranch}</c>. Null when there
+    /// is none. Forge's own <c>.worktree</c> folder is not local work. A
+    /// state git cannot read counts as local work, so nothing is reset on a
+    /// guess.
+    /// </summary>
+    internal async Task<string?> DescribeLocalWorkAsync(string wtPath, string baseBranch, CancellationToken ct)
+    {
+        var parts = new List<string>();
+        var (statusCode, status, statusErr) = await this.RunGitCaptureAsync(
+            wtPath, ct, "status", "--porcelain", "--", ".", ":(exclude).worktree");
+        if (statusCode != 0)
+        {
+            return $"a state git could not read (git status exit {statusCode}: {statusErr.Trim()})";
+        }
+
+        var changed = status.Split('\n').Count(l => !string.IsNullOrWhiteSpace(l));
+        if (changed > 0)
+        {
+            parts.Add($"{changed} uncommitted or untracked path(s)");
+        }
+
+        var (aheadCode, ahead, aheadErr) = await this.RunGitCaptureAsync(
+            wtPath, ct, "rev-list", "--count", $"origin/{baseBranch}..HEAD");
+        if (aheadCode != 0)
+        {
+            return $"a branch git could not compare with origin/{baseBranch} (exit {aheadCode}: {aheadErr.Trim()})";
+        }
+
+        if (int.TryParse(ahead.Trim(), out var commits) && commits > 0)
+        {
+            parts.Add($"{commits} commit(s) not on origin/{baseBranch}");
+        }
+
+        return parts.Count == 0 ? null : string.Join(" and ", parts);
     }
 
     /// <summary>
@@ -1061,6 +1143,18 @@ public sealed class RealStoryGitOps : IStoryGitOps
 
         await this.GitAsync(wtPath, ct, "fetch", "origin", baseBranch);
         await this.GitAsync(wtPath, ct, "fetch", "origin", upstreamBranch);
+
+        // The rebase needs the checkout at origin/{base}. If the checkout is
+        // one somebody works in and it holds local work, a reset would
+        // destroy that work (see MergeAsync), so refuse instead.
+        var localWork = await this.DescribeLocalWorkAsync(wtPath, baseBranch, ct);
+        if (localWork is not null)
+        {
+            throw new InvalidOperationException(
+                $"RebaseBaseBranchAsync: not resetting '{wtPath}' to origin/{baseBranch}: it holds {localWork}. "
+                + $"Commit and push that work, or move it off {baseBranch}, then retry.");
+        }
+
         await this.GitAsync(wtPath, ct, "reset", "--hard", $"origin/{baseBranch}");
 
         // `git rebase` against the upstream tip; `--rebase-merges` keeps any
