@@ -1317,6 +1317,18 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
         // another $300+ iter hitting the exact same JSON-RPC failure.
         var transportFailedSendAsync = false;
 
+        // True from just before the event handler is attached to the session
+        // until it is attached. A pooled session whose shared server was
+        // replaced (the Copilot account was changed, or the server process
+        // died) throws there with "The session event dispatch has stopped.",
+        // before SendAsync, so none of the flags above is set. The finally
+        // below reads this flag to drop that pool entry; otherwise every later
+        // attempt for the same work item and agent takes the same dead session
+        // from the pool and fails the same way (2026-12-16: after the Copilot
+        // account was switched, both open plan revisions and one stage failed
+        // every 30 seconds until Forge.Api was restarted).
+        var attachingEventHandler = false;
+
         CopilotSession? session = null;
         IDisposable? subscription = null;
         CopilotClient? client = null;
@@ -1564,6 +1576,7 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
             // with verdict=iterate and the next iter starts fresh.
             if (session is not null)
             {
+                attachingEventHandler = true;
                 subscription = session.On<SessionEvent>(evt =>
                 {
                 // 2026-05-19 — Phase 75: refresh the inactivity watchdog ONLY
@@ -1782,6 +1795,7 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
                     this.log.LogWarning(ex, "Copilot SDK event handler failed");
                 }
             });
+            attachingEventHandler = false;
 
             // 2026-05-19 — Phase 75: surface SendAsync transport failures
             // as a typed Failed event rather than propagating IOException
@@ -2000,7 +2014,10 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
             // on 2026-12-05 (DSH-M4 Stage 9.2) iteration 3 hit its 39-minute
             // budget, the turn kept waiting on a background test, and iteration
             // 4 spent 15 minutes without its prompt reaching the model.
-            if (session is { } runningSession && !done.Task.IsCompleted)
+            // Still set: attaching the handler threw, so no turn was started
+            // and there is nothing to abort on this session.
+            var eventHandlerNotAttached = attachingEventHandler;
+            if (session is { } runningSession && !done.Task.IsCompleted && !eventHandlerNotAttached)
             {
                 this.log.LogWarning(
                     "Copilot SDK turn for {Task}/{Agent} was still running when the invocation ended ({Reason}); aborting it",
@@ -2050,14 +2067,14 @@ public sealed class AgentRunnerDispatcher : IAgentRunner
                 // stuck-tool watchdog kills the session while a tool call
                 // is unresolved; the SDK state on the entry is invalid
                 // for reuse.
-                if (transportFailedSendAsync || wasInactive || wasStuckOnTool || wasOversizedOutput)
+                if (transportFailedSendAsync || wasInactive || wasStuckOnTool || wasOversizedOutput || eventHandlerNotAttached)
                 {
                     try
                     {
                         var disposed = await this.copilotPool.DisposeForWorkItemForceAsync(taskId, CancellationToken.None);
                         this.log.LogInformation(
-                            "CopilotSessionPool: force-disposed {Count} entry/entries for {Task} after watchdog/transport event (sendAsync={SendFail}, inactive={Inactive}, stuckTool={Stuck}, oversized={Oversized}).",
-                            disposed, taskId, transportFailedSendAsync, wasInactive, wasStuckOnTool, wasOversizedOutput);
+                            "CopilotSessionPool: force-disposed {Count} entry/entries for {Task} after watchdog/transport event (sendAsync={SendFail}, inactive={Inactive}, stuckTool={Stuck}, oversized={Oversized}, handlerNotAttached={NotAttached}).",
+                            disposed, taskId, transportFailedSendAsync, wasInactive, wasStuckOnTool, wasOversizedOutput, eventHandlerNotAttached);
                     }
                     catch (Exception ex)
                     {
