@@ -290,6 +290,13 @@ public class WorkstreamsEndpointsTests : IClassFixture<ForgeWebApplicationFactor
         Assert.Equal(94, deliverables[0].Score);
         Assert.Contains("OPERATOR RECOVERY", deliverables[0].Notes);
         Assert.Contains("Original pass note.", deliverables[0].Notes);
+
+        // The convergence detector counts only the reviews written after this note.
+        var chain = new[]
+        {
+            (deliverables[0].Iter, deliverables[0].Score, deliverables[0].Verdict, Notes: deliverables[0].Notes ?? string.Empty),
+        };
+        Assert.Empty(Forge.Api.Services.DeliverableLoop.ReviewsSinceOperatorRecovery(chain));
     }
 
     [Fact]

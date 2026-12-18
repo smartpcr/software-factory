@@ -2241,9 +2241,14 @@ public sealed class DeliverableLoop : IDeliverableLoop
             // running the check — fewer than that and the topic-overlap
             // signal is too noisy (a single repeated section ref between
             // iter 1 and iter 2 is normal).
-            if (priorChain.Count >= 4)
+            //
+            // Only the reviews written since the operator's latest Retry count
+            // (see ReviewsSinceOperatorRecovery): a retried loop gets four
+            // reviews of its own before it can be stopped again.
+            var reviewsSinceRecovery = ReviewsSinceOperatorRecovery(priorChain);
+            if (reviewsSinceRecovery.Count >= 4)
             {
-                var (looping, recurringTopics) = DetectConvergenceLoop(priorChain);
+                var (looping, recurringTopics) = DetectConvergenceLoop(reviewsSinceRecovery);
                 if (looping)
                 {
                     verdict = "stalled-no-convergence";
@@ -2251,7 +2256,7 @@ public sealed class DeliverableLoop : IDeliverableLoop
                     var loopNote = "STALLED: convergence loop detected — the same topics ("
                         + string.Join(", ", recurringTopics.Take(8))
                         + ") have appeared in the evaluator's `What still needs work` list across the last "
-                        + Math.Min(priorChain.Count, 5)
+                        + Math.Min(reviewsSinceRecovery.Count, 5)
                         + " iterations. The agent cannot resolve these unilaterally — operator should either pin a decision via the spawn's decision-pins endpoint, restart the loop with smaller scope, or accept the doc at its current score.";
                     row.Notes = string.IsNullOrEmpty(row.Notes) ? loopNote : row.Notes + "\n\n" + loopNote;
                     await this.control.SaveChangesAsync(ct); await this.db.SaveChangesAsync(ct);
@@ -2272,6 +2277,7 @@ public sealed class DeliverableLoop : IDeliverableLoop
                         reason = "no-convergence",
                         recurringTopics,
                         priorIters = priorChain.Count,
+                        reviewsSinceRecovery = reviewsSinceRecovery.Count,
                     }, ct);
                     return new DeliverableLoopResult(verdict, iter, lastScore.Score, rowIds, totalCost);
                 }
@@ -2760,6 +2766,49 @@ public sealed class DeliverableLoop : IDeliverableLoop
             && (window[^1].Score - window[0].Score) >= MinScoreGain;
         var looping = recurring.Count >= MinRecurringItems && !scoreImproving;
         return (looping, recurring);
+    }
+
+    /// <summary>
+    /// The reviews written since the operator last recovered the work item
+    /// (Retry, or any path through
+    /// <see cref="Stories.WorkstreamRecovery.SoftResetForResumeAsync"/>), or the
+    /// whole chain when it was never recovered. The recovery leaves a note on
+    /// the review it demoted, so the reviews after that one are the ones the
+    /// retried loop wrote itself.
+    ///
+    /// <para><see cref="DetectConvergenceLoop"/> is run on this list. A Retry
+    /// keeps the whole chain, so on the full chain the review that tripped the
+    /// detector tripped it again one iteration later and each Retry bought a
+    /// single iteration. Observed on harness:DSH-M5 stage 3.9 (2026-12-17):
+    /// stalled at iteration 40 with a flat 89 while its remaining steps waited
+    /// for the shared lane lock, retried, ran its Windows lane in iteration
+    /// 41, and was stalled again on the same later steps (WSL lane,
+    /// settlement, final check) that could not start before that lane
+    /// ended.</para>
+    /// </summary>
+    internal static IReadOnlyList<(int Iter, int Score, string Verdict, string Notes)> ReviewsSinceOperatorRecovery(
+        IReadOnlyList<(int Iter, int Score, string Verdict, string Notes)> chain)
+    {
+        for (var i = chain.Count - 1; i >= 0; i--)
+        {
+            if (HasOperatorRecoveryNote(chain[i].Notes))
+            {
+                return chain.Skip(i + 1).ToList();
+            }
+        }
+
+        return chain;
+    }
+
+    /// <summary>True when the notes hold the recovery note at the start of a
+    /// line, where the recovery appends it; a review that only quotes the
+    /// words mid-sentence does not count.</summary>
+    private static bool HasOperatorRecoveryNote(string? notes)
+    {
+        if (string.IsNullOrEmpty(notes)) return false;
+        const string prefix = Stories.WorkstreamRecovery.RecoveryNotePrefix;
+        return notes.StartsWith(prefix, StringComparison.Ordinal)
+            || notes.Contains("\n" + prefix, StringComparison.Ordinal);
     }
 
     /// <summary>Fewest consecutive reviews, the latest included, that list an

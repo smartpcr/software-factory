@@ -53,6 +53,13 @@ using Microsoft.EntityFrameworkCore;
 public static class WorkstreamRecovery
 {
     /// <summary>
+    /// Start of the note <see cref="SoftResetForResumeAsync"/> appends to the last
+    /// review when the operator recovers a work item. <c>DeliverableLoop</c> looks for
+    /// it to tell the reviews written since that recovery from the ones before it.
+    /// </summary>
+    public const string RecoveryNotePrefix = "OPERATOR RECOVERY (";
+
+    /// <summary>
     /// Outcome of <see cref="SoftResetForResumeAsync"/>. Caller can
     /// surface this on the API response so the operator knows what
     /// actually changed (helpful when the workstream wasn't stalled
@@ -191,7 +198,7 @@ public static class WorkstreamRecovery
         {
             lastDel.Verdict = "iterate";
             var actor = string.IsNullOrEmpty(operatorActor) ? "operator" : operatorActor;
-            var note = $"OPERATOR RECOVERY ({actor}) — verdict demoted from '{priorVerdict}' to 'iterate'"
+            var note = $"{RecoveryNotePrefix}{actor}) — verdict demoted from '{priorVerdict}' to 'iterate'"
                 + (string.IsNullOrEmpty(noteSuffix) ? string.Empty : "; " + noteSuffix)
                 + (pairReset ? "; pair-attempt accounting + agent_usage wiped so the orchestrator re-claims with a fresh pair on a zeroed cost ledger." : ".");
             lastDel.Notes = string.IsNullOrEmpty(lastDel.Notes)
