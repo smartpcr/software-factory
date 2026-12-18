@@ -112,6 +112,23 @@ public class PrsEndpointsMergeConflictTests
         Assert.Equal(HttpStatusCode.BadGateway, resp.StatusCode);
     }
 
+    [Fact]
+    public async Task Merge_AsksTheProviderToMarkADraftReady()
+    {
+        // The operator's Merge is the decision: a PR that is still a draft is
+        // marked ready by the provider instead of refused (harness:DSH-M5 PRs
+        // #792, #796 and #803, 2026-12-18, each marked ready by hand first).
+        await using var factory = new MergeStubFactory(throwNonConflict: true);
+        const string prId = "PR smartpcr/forge-mc#6";
+        await SeedPrAsync(factory, prId, autoMerge: false, branch: null, baseBranch: null);
+
+        using var client = WriterClient(factory);
+        await client.PostAsync("/api/prs/" + Uri.EscapeDataString(prId) + "/merge", content: null);
+
+        var ctx = Assert.Single(factory.MergeContexts);
+        Assert.True(ctx.MarkDraftReady);
+    }
+
     // ForgeWebApplicationFactory, not WebApplicationFactory<Program>: its
     // CreateClient hides the base one, so only this type gets a signed-in client.
     private static HttpClient WriterClient(ForgeWebApplicationFactory f)
@@ -170,13 +187,16 @@ public class PrsEndpointsMergeConflictTests
             this.throwNonConflict = throwNonConflict;
         }
 
+        /// <summary>The call context of every merge the endpoint sent to the provider.</summary>
+        public List<ProviderCallContext> MergeContexts { get; } = new();
+
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             base.ConfigureWebHost(builder);
             builder.ConfigureTestServices(s =>
             {
                 s.RemoveAll<IForgeProvider>();
-                s.AddSingleton<IForgeProvider>(_ => new FakeMergeProvider(this.throwNonConflict));
+                s.AddSingleton<IForgeProvider>(_ => new FakeMergeProvider(this.throwNonConflict, this.MergeContexts));
             });
         }
     }
@@ -184,10 +204,12 @@ public class PrsEndpointsMergeConflictTests
     private sealed class FakeMergeProvider : IForgeProvider
     {
         private readonly bool throwNonConflict;
+        private readonly List<ProviderCallContext> mergeContexts;
 
-        public FakeMergeProvider(bool throwNonConflict)
+        public FakeMergeProvider(bool throwNonConflict, List<ProviderCallContext> mergeContexts)
         {
             this.throwNonConflict = throwNonConflict;
+            this.mergeContexts = mergeContexts;
         }
 
         public string Kind => "github";
@@ -196,6 +218,7 @@ public class PrsEndpointsMergeConflictTests
 
         public Task<Pr> MergePullRequestAsync(string id, ProviderCallContext ctx, CancellationToken ct = default)
         {
+            this.mergeContexts.Add(ctx);
             if (this.throwNonConflict)
             {
                 throw new HttpRequestException(

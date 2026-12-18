@@ -743,22 +743,24 @@ public class GitHubProvider : IForgeProvider
         // already 405s with "Pull Request is already merged" or
         // "...merge conflicts" body — that's enough signal without a probe.
 
-        var payload = JsonSerializer.Serialize(new { merge_method = "squash" });
-        using var msg = new HttpRequestMessage(HttpMethod.Put, $"repos/{repo}/pulls/{num}/merge")
+        var (resp, body) = await this.PutMergeAsync(client, repo, num, ct);
+
+        // A draft cannot be merged. When the caller's merge is the decision
+        // itself (ProviderCallContext.MarkDraftReady), mark the PR ready and
+        // try once more; any other refusal is left to the handling below.
+        if (ctx.MarkDraftReady && IsDraftRefusal(resp, body))
         {
-            Content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json"),
-        };
-        var resp = await client.SendAsync(msg, ct);
-        this.health.RecordResponse(resp);
-        // Read the body before throwing — GitHub's 405 / 409 bodies carry the
+            await this.MarkReadyForReviewAsync(client, repo, num, resp, body, ct);
+            (resp, body) = await this.PutMergeAsync(client, repo, num, ct);
+        }
+
+        // The body is kept for the throw — GitHub's 405 / 409 bodies carry the
         // actual reason (conflicts, failing required checks, branch
         // protection, draft state, disallowed merge_method, or
         // already-merged). Discarding them via bare EnsureSuccessStatusCode()
         // collapses every failure to a generic status-code line in the log.
         if (!resp.IsSuccessStatusCode)
         {
-            var body = string.Empty;
-            try { body = await resp.Content.ReadAsStringAsync(ct); } catch { /* best-effort */ }
             // 405 + "already merged" wording → treat as success without
             // burning another GET probe (which is what blew the rate limit).
             if ((int)resp.StatusCode == 405
@@ -784,6 +786,130 @@ public class GitHubProvider : IForgeProvider
             Title: string.Empty, Author: new Agent("XX", "human", "unknown"),
             Additions: 0, Deletions: 0, Files: 0, Commits: 0, Age: "—",
             Build: null, Review: null, Conflicts: false, HumanGate: false);
+    }
+
+    /// <summary>
+    /// Sends the squash-merge request and reads the answer's body, which on a
+    /// refusal carries GitHub's reason.
+    /// </summary>
+    private async Task<(HttpResponseMessage Resp, string Body)> PutMergeAsync(
+        HttpClient client, string repo, string num, CancellationToken ct)
+    {
+        var payload = JsonSerializer.Serialize(new { merge_method = "squash" });
+        using var msg = new HttpRequestMessage(HttpMethod.Put, $"repos/{repo}/pulls/{num}/merge")
+        {
+            Content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json"),
+        };
+        var resp = await client.SendAsync(msg, ct);
+        this.health.RecordResponse(resp);
+        var body = string.Empty;
+        if (!resp.IsSuccessStatusCode)
+        {
+            try { body = await resp.Content.ReadAsStringAsync(ct); } catch { /* best-effort */ }
+        }
+
+        return (resp, body);
+    }
+
+    /// <summary>True for GitHub's refusal to merge a draft: 405 "Pull Request is still a draft".</summary>
+    internal static bool IsDraftRefusal(HttpResponseMessage resp, string body) =>
+        (int)resp.StatusCode == 405 && body.Contains("still a draft", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The GraphQL endpoint beside the REST base: <c>/graphql</c> on github.com,
+    /// <c>/api/graphql</c> on GitHub Enterprise Server, whose REST base is <c>/api/v3</c>.
+    /// </summary>
+    internal static Uri GraphQlEndpoint(Uri restBase)
+    {
+        var path = restBase.AbsolutePath.TrimEnd('/');
+        var root = path.EndsWith("/v3", StringComparison.OrdinalIgnoreCase) ? path[..^"/v3".Length] : path;
+        return new UriBuilder(restBase) { Path = root + "/graphql", Query = string.Empty }.Uri;
+    }
+
+    /// <summary>
+    /// Marks a draft PR ready for review. REST cannot do this, so it reads the
+    /// PR's node id and sends GraphQL's <c>markPullRequestReadyForReview</c>.
+    /// A failure throws the original merge refusal with the reason added, so
+    /// the stall still says "still a draft" and why Forge could not change it.
+    /// </summary>
+    private async Task MarkReadyForReviewAsync(
+        HttpClient client, string repo, string num, HttpResponseMessage refusal, string refusalBody, CancellationToken ct)
+    {
+        string? failure;
+        try
+        {
+            failure = await this.TryMarkReadyForReviewAsync(client, repo, num, ct);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException)
+        {
+            failure = ex.Message;
+        }
+
+        if (failure is null)
+        {
+            this.logger.LogInformation(
+                "GitHub PR {Repo}#{Num} was a draft at merge; marked it ready for review.", repo, num);
+            return;
+        }
+
+        throw new HttpRequestException(
+            $"GitHub PUT pulls/{num}/merge → {(int)refusal.StatusCode} {refusal.ReasonPhrase}. Body: {refusalBody}. "
+            + $"Forge could not mark the draft ready for review: {failure}",
+            inner: null,
+            statusCode: refusal.StatusCode);
+    }
+
+    /// <summary>Null when the PR is no longer a draft, otherwise why it still is.</summary>
+    private async Task<string?> TryMarkReadyForReviewAsync(
+        HttpClient client, string repo, string num, CancellationToken ct)
+    {
+        var prResp = await client.GetAsync($"repos/{repo}/pulls/{num}", ct);
+        this.health.RecordResponse(prResp);
+        if (!prResp.IsSuccessStatusCode)
+        {
+            return $"GET pulls/{num} → {(int)prResp.StatusCode} {prResp.ReasonPhrase}";
+        }
+
+        using var prDoc = JsonDocument.Parse(await prResp.Content.ReadAsStringAsync(ct));
+        var nodeId = prDoc.RootElement.TryGetProperty("node_id", out var n) ? n.GetString() : null;
+        if (string.IsNullOrEmpty(nodeId))
+        {
+            return $"GET pulls/{num} returned no node_id";
+        }
+
+        var payload = JsonSerializer.Serialize(new
+        {
+            query = "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft}}}",
+            variables = new { id = nodeId },
+        });
+        using var msg = new HttpRequestMessage(HttpMethod.Post, GraphQlEndpoint(client.BaseAddress!))
+        {
+            Content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json"),
+        };
+        var resp = await client.SendAsync(msg, ct);
+        this.health.RecordResponse(resp);
+        var text = await resp.Content.ReadAsStringAsync(ct);
+        if (!resp.IsSuccessStatusCode)
+        {
+            return $"POST graphql → {(int)resp.StatusCode} {resp.ReasonPhrase}. Body: {text}";
+        }
+
+        // GraphQL answers 200 with an "errors" array when the mutation is refused.
+        using var doc = JsonDocument.Parse(text);
+        if (doc.RootElement.TryGetProperty("errors", out var errors))
+        {
+            return $"markPullRequestReadyForReview: {errors.GetRawText()}";
+        }
+
+        var stillDraft = doc.RootElement.TryGetProperty("data", out var data)
+            && data.ValueKind == JsonValueKind.Object
+            && data.TryGetProperty("markPullRequestReadyForReview", out var result)
+            && result.ValueKind == JsonValueKind.Object
+            && result.TryGetProperty("pullRequest", out var pr)
+            && pr.ValueKind == JsonValueKind.Object
+            && pr.TryGetProperty("isDraft", out var isDraft)
+            && isDraft.ValueKind == JsonValueKind.True;
+        return stillDraft ? "markPullRequestReadyForReview left the PR a draft" : null;
     }
 
     public async Task<BuildStatus?> TriggerBuildAsync(string branch, ProviderCallContext ctx, CancellationToken ct = default)

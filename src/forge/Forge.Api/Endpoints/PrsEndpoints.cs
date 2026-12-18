@@ -551,6 +551,10 @@ public static class PrsEndpoints
         var (provider, callCtx, providerErr) = await ResolvePrCallContextAsync(control, db, user, providers, row);
         if (providerErr is not null) return providerErr;
 
+        // The operator's Merge is the decision: a PR that is still a draft is
+        // marked ready first instead of refused (ProviderCallContext.MarkDraftReady).
+        callCtx = callCtx with { MarkDraftReady = true };
+
         // PROACTIVE FLOW (new order):
         //   1. Rebase the PR's source branch onto the latest base in the local
         //      worktree, resolving conflicts inline (or surfacing them when

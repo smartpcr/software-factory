@@ -175,7 +175,9 @@ public sealed class ProviderStoryProviderOps : IStoryProviderOps
             throw new InvalidOperationException($"PR {prId} has no provider — cannot merge.");
 
         var provider = ResolveProvider(scope.ServiceProvider, pr.Provider);
-        var ctx = await BuildCallContextAsync(control, db, pr, ct);
+        // The work passed, so this merge is the decision: a PR its agent opened
+        // as a draft is marked ready first (ProviderCallContext.MarkDraftReady).
+        var ctx = (await BuildCallContextAsync(control, db, pr, ct)) with { MarkDraftReady = true };
         await provider.MergePullRequestAsync(prId, ctx, ct);
 
         // Phase 49 follow-up — capture the FINAL stats (commit count,

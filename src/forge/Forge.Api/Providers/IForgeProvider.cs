@@ -234,13 +234,24 @@ public sealed record NewPullRequestRequest(
 /// every call by looking up the PR's <c>RepoRow</c> and resolving via
 /// <see cref="PrCoordsResolver"/>. Anonymous keeps both null so single-repo
 /// deployments fall through to the global config unchanged.
+///
+/// <see cref="MarkDraftReady"/> — a merge that the provider refuses because the
+/// PR is still a draft marks it ready for review and tries once more. Set where
+/// the merge is the decision itself: a stage that passed
+/// (<c>ProviderStoryProviderOps.MergePrAsync</c>) and the operator's Merge. A
+/// stage's agent may open its PR as a draft to keep the description it writes
+/// there, and nothing else marks it ready, so each such stage stalled at merge
+/// with "Pull Request is still a draft" (harness:DSH-M5, eight stages between
+/// 2026-12-12 and 2026-12-18). The auto-merge watcher leaves it off: a draft
+/// there stays the author's "not yet". GitHub only.
 /// </summary>
 public sealed record ProviderCallContext(
     string? UserId,
     string? UserPat,
     string? IdempotencyKey,
     string? RepositoryName = null,
-    string? ProjectName = null)
+    string? ProjectName = null,
+    bool MarkDraftReady = false)
 {
     public static readonly ProviderCallContext Anonymous = new(null, null, null);
 }
