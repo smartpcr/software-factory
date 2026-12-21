@@ -10294,6 +10294,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             // aren't git worktrees.
             var backgroundHoldChecked = false;
             var waitedOnBackgroundWork = false;
+            var heldOnBackgroundWork = false;
             if (isImplPhase)
             {
                 int changedCount;
@@ -10329,6 +10330,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                     var zeroChangeHold = await this.HoldOnDeclaredBackgroundWorkAsync(
                         workItemId, iter, workspace, genAgentId, crew.Id, changedNothing: true, iterCt);
                     heldOnZeroChange = zeroChangeHold.Held;
+                    heldOnBackgroundWork = zeroChangeHold.Waited;
                     waitingDeclarationNote = zeroChangeHold.AgentNote;
                 }
 
@@ -10891,6 +10893,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             {
                 var evaluatorHold = await this.HoldOnDeclaredBackgroundWorkAsync(
                     workItemId, iter, workspace, genAgentId, crew.Id, changedNothing: false, iterCt);
+                heldOnBackgroundWork = evaluatorHold.Waited;
                 waitingDeclarationNote = evaluatorHold.AgentNote;
             }
 
@@ -10911,7 +10914,8 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 ReasoningText: reasoningTextFinal ?? (reasoningSb.Length > 0 ? reasoningSb.ToString() : null),
                     Model: genContext.Model,
                     Provider: genContext.Backend.ToString().ToLowerInvariant(),
-                    WaitedOnBackgroundWork: waitedOnBackgroundWork);
+                    WaitedOnBackgroundWork: waitedOnBackgroundWork,
+                    HeldOnBackgroundWork: heldOnBackgroundWork);
 
             // A finished turn whose gates did not fail is saved before its
             // evaluator runs, so a restart grades it instead of re-running it.
@@ -13163,7 +13167,10 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// <summary>Outcome of <see cref="HoldOnDeclaredBackgroundWorkAsync"/>.</summary>
     /// <param name="Held">True when declared work was running and ended before the limit.</param>
     /// <param name="AgentNote">The note for the generator's next prompt, or null.</param>
-    private readonly record struct BackgroundHoldResult(bool Held, string? AgentNote);
+    /// <param name="Waited">True when declared work was running and Forge held for it,
+    /// whether it ended or the limit passed first. The loop does not judge such an
+    /// iteration for a convergence loop (<see cref="GeneratorRunOutput.HeldOnBackgroundWork"/>).</param>
+    private readonly record struct BackgroundHoldResult(bool Held, string? AgentNote, bool Waited = false);
 
     /// <summary>
     /// When the generator declared background work in <c>.forge/waiting.json</c>
@@ -13229,7 +13236,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         this.logger?.LogInformation(
             "Background wait for {WorkItem} iter {Iter} ended after {Waited:g} (timed out: {TimedOut}; ended quietly: {Quiet}).",
             workItemId, iter, outcome.Waited, outcome.TimedOut, string.Join(", ", endedQuietly));
-        return new BackgroundHoldResult(!outcome.TimedOut, BuildQuietJobsNote(endedQuietly));
+        return new BackgroundHoldResult(!outcome.TimedOut, BuildQuietJobsNote(endedQuietly), Waited: true);
     }
 
     /// <summary>The note for the agent when some of its declared jobs ended only by a quiet log; null when none did.</summary>

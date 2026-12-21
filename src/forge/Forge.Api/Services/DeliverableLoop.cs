@@ -250,7 +250,16 @@ public sealed record GeneratorRunOutput(
     /// acts on the results, so the loop does not read it as a pair that produced
     /// nothing (<see cref="SloppyReasons.NoProgressScoreZero"/>).
     /// </summary>
-    bool WaitedOnBackgroundWork = false);
+    bool WaitedOnBackgroundWork = false,
+    /// <summary>
+    /// True when Forge held this iteration, after the turn and whether or not
+    /// the turn changed files, on background work the generator declared in
+    /// <c>.forge/waiting.json</c> and that was still running (a lane run, the
+    /// holder of a lane lock it queued behind). The review of such an iteration
+    /// lists what the wait left open, so the loop does not read it as going in
+    /// circles (<see cref="DeliverableLoop.ConvergenceWaiver"/>).
+    /// </summary>
+    bool HeldOnBackgroundWork = false);
 
 /// <summary>
 /// Phase 65 — per-iter commit snapshot captured by the producer right
@@ -2248,7 +2257,26 @@ public sealed class DeliverableLoop : IDeliverableLoop
             var reviewsSinceRecovery = ReviewsSinceOperatorRecovery(priorChain);
             if (reviewsSinceRecovery.Count >= 4)
             {
-                var (looping, recurringTopics) = DetectConvergenceLoop(reviewsSinceRecovery);
+                var (recurs, recurringTopics) = DetectConvergenceLoop(reviewsSinceRecovery);
+
+                // Repeating items are not a loop while the stage waits on work
+                // it declared or still works down its list (ConvergenceWaiver).
+                var waiver = recurs
+                    ? ConvergenceWaiver(reviewsSinceRecovery, gen.HeldOnBackgroundWork, request.PlanGapsInsteadOfQuestions)
+                    : null;
+                if (waiver is not null)
+                {
+                    await this.EmitAsync(request.WorkItemId, "task.iteration.convergence-waived", new
+                    {
+                        iter,
+                        score = lastScore.Score,
+                        waiver,
+                        recurringTopics,
+                        reviewsSinceRecovery = reviewsSinceRecovery.Count,
+                    }, ct);
+                }
+
+                var looping = recurs && waiver is null;
                 if (looping)
                 {
                     verdict = "stalled-no-convergence";
@@ -2798,6 +2826,95 @@ public sealed class DeliverableLoop : IDeliverableLoop
         }
 
         return chain;
+    }
+
+    /// <summary><see cref="ConvergenceWaiver"/>: Forge held the iteration on
+    /// background work the generator declared.</summary>
+    internal const string WaiverBackgroundWait = "background-wait";
+
+    /// <summary><see cref="ConvergenceWaiver"/>: the stage is still working
+    /// down its list (<see cref="LeadItemMoved"/>).</summary>
+    internal const string WaiverLeadItemMoved = "lead-item-moved";
+
+    /// <summary>
+    /// Why items that <see cref="DetectConvergenceLoop"/> found repeating are
+    /// not a loop this iteration, or null when they are one.
+    ///
+    /// <para>The detector reads "the same items are still listed" as "the
+    /// agent cannot resolve them". That does not hold for a stage whose plan
+    /// orders its steps: the later steps stay on the evaluator's list, at a
+    /// flat score, until the earlier ones end. Two cases are told apart from a
+    /// loop by facts the detector did not look at:</para>
+    /// <list type="bullet">
+    ///   <item><see cref="WaiverBackgroundWait"/>: Forge held this iteration on
+    ///   background work the generator declared
+    ///   (<see cref="GeneratorRunOutput.HeldOnBackgroundWork"/>). The stage
+    ///   waited, by declaration and under that declaration's limit; nothing on
+    ///   its list could close meanwhile.</item>
+    ///   <item><see cref="WaiverLeadItemMoved"/>: implementation work only
+    ///   (<paramref name="orderedSteps"/>), where the generator takes the list
+    ///   from the top: the first item changed since the earlier reviews
+    ///   (<see cref="LeadItemMoved"/>), so the repeating items are the ones it
+    ///   has not reached. A document revision answers every listed item each
+    ///   iteration, so there a repeating item was tried and stayed open.</item>
+    /// </list>
+    ///
+    /// <para>Observed on harness:DSH-M5, 2026-12-17 to 2026-12-21: fourteen
+    /// `stalled-no-convergence` verdicts on eight stages whose last steps are
+    /// one Windows lane run, one WSL lane run and a records filing. Nine came
+    /// at the end of an iteration Forge itself had held for 20 to 179 minutes
+    /// on the lane the stage queued behind (stage 3.16, iterations 19 and 20:
+    /// 147 and 128 minutes). Stage 3.13 was stalled at iteration 36 after
+    /// closing its first item in each of the three reviews before, with the
+    /// two lane steps and the filing behind them on every list.</para>
+    /// </summary>
+    internal static string? ConvergenceWaiver(
+        IReadOnlyList<(int Iter, int Score, string Verdict, string Notes)> chain,
+        bool heldOnBackgroundWork,
+        bool orderedSteps)
+    {
+        if (heldOnBackgroundWork) return WaiverBackgroundWait;
+        if (orderedSteps && LeadItemMoved(chain)) return WaiverLeadItemMoved;
+        return null;
+    }
+
+    /// <summary>
+    /// True when the first item of the latest review's "still needs work" list
+    /// shows the generator is still working down that list: the item is new
+    /// (listed in fewer than two of the three reviews before), or the item that
+    /// led the review before is no longer listed.
+    ///
+    /// <para>Items are matched as <see cref="FindCarriedItems"/> matches them,
+    /// more loosely than the detector, so an item the evaluator only reworded
+    /// counts as still listed and as not new. False when the latest review has
+    /// no list or its first item is too short to compare.</para>
+    /// </summary>
+    internal static bool LeadItemMoved(
+        IReadOnlyList<(int Iter, int Score, string Verdict, string Notes)> chain)
+    {
+        const int WindowSize = 4;
+        const int MinPriorReviews = 2;
+        const int MinTokens = 4;
+
+        var reviews = chain
+            .Skip(Math.Max(0, chain.Count - WindowSize))
+            .Select(c => ExtractCheckboxItems(c.Notes ?? string.Empty, proseFallback: false)
+                .Select(TokenizeItem)
+                .ToList())
+            .ToList();
+        if (reviews.Count < 2) return false;
+
+        var latest = reviews[^1];
+        if (latest.Count == 0 || latest[0].Count < MinTokens) return false;
+
+        var earlier = reviews.Take(reviews.Count - 1).ToList();
+        var listedBefore = earlier.Count(review => review.Any(item => IsSameReviewItem(latest[0], item)));
+        if (listedBefore < MinPriorReviews) return true;
+
+        var previous = earlier.LastOrDefault(review => review.Count > 0);
+        return previous is not null
+            && previous[0].Count >= MinTokens
+            && !latest.Any(item => IsSameReviewItem(previous[0], item));
     }
 
     /// <summary>True when the notes hold the recovery note at the start of a
