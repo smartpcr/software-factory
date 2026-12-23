@@ -44,8 +44,22 @@ public sealed class BackgroundWait
     /// <summary>The limit when the declaration names none.</summary>
     public static readonly TimeSpan DefaultLimit = TimeSpan.FromMinutes(90);
 
-    /// <summary>The longest limit a declaration may ask for.</summary>
-    public static readonly TimeSpan MaxLimit = TimeSpan.FromHours(3);
+    /// <summary>
+    /// The longest limit a declaration may ask for.
+    /// <para>
+    /// Observed 2026-12-22 and 2026-12-23 on harness:DSH-M5: a Windows lane run
+    /// took 3 h 10 min (stage 3.11, 3:47 PM to 6:57 PM) and over 3 h 5 min (stage
+    /// 17.1, from 11:32 PM), under lane holds of 240 and 400 minutes. At the
+    /// 3-hour cap this had before, the hold ended with the run still going, the
+    /// next turns changed no file, and the stage was stopped for no progress
+    /// (6:52 PM, five minutes before its run ended, and 2:36 AM, with its run in
+    /// gate 6 of 14); each needed an operator Retry. Seven hours covers the
+    /// lane's own 400-minute hold. A job with a pid still ends the hold when its
+    /// process ends, and one without a pid when its log goes quiet
+    /// (<see cref="QuietLogLimit"/>), so the cap only bounds a job that is alive.
+    /// </para>
+    /// </summary>
+    public static readonly TimeSpan MaxLimit = TimeSpan.FromHours(7);
 
     /// <summary>
     /// How long the log of a job without a pid may stay unchanged before the job

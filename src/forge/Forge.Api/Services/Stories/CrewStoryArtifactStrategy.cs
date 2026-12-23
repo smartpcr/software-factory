@@ -7105,7 +7105,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         while you wait, Forge reports its last line, and the latest line
         matching the optional `stepWhen` regex as its current step, so the
         operator sees what it is doing. Forge then holds the next iteration until every
-        job is done (at most `maxMinutes`, default 90, capped at 180) and
+        job is done (at most `maxMinutes`, default 90, capped at 420) and
         the turn does not count as no progress. Next iteration, read the
         results and act on them; delete `.forge/waiting.json` once nothing
         is running. A declaration whose jobs are all done, or one that does
