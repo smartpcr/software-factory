@@ -535,9 +535,10 @@
     "outputPricePerMTok": 5.0,
     "supportsTools": true,
     "supportsStreaming": true,
-    "status": "live",
+    "status": "retired",
     "reasoningOverride": true,
-    "defaultReasoningEffort": "medium"
+    "defaultReasoningEffort": "medium",
+    "_statusChanged_note": "Retired 2026-12-20 \u2014 the live Copilot catalog no longer serves this model, so the runner would reject it at session.create. Kept for historical cost lookups."
   },
   {
     "id": "local-stub",
@@ -726,8 +727,9 @@
     "outputPricePerMTok": 5,
     "supportsTools": true,
     "supportsStreaming": true,
-    "status": "live",
-    "reasoningOverride": false
+    "status": "retired",
+    "reasoningOverride": false,
+    "_statusChanged_note": "Retired 2026-12-21 \u2014 the live Copilot catalog no longer serves this model, so the runner would reject it at session.create. Kept for historical cost lookups."
   },
   {
     "id": "gemini-4-hydrogen",
@@ -740,8 +742,9 @@
     "outputPricePerMTok": 5,
     "supportsTools": true,
     "supportsStreaming": true,
-    "status": "live",
-    "reasoningOverride": false
+    "status": "retired",
+    "reasoningOverride": false,
+    "_statusChanged_note": "Retired 2026-12-21 \u2014 the live Copilot catalog no longer serves this model, so the runner would reject it at session.create. Kept for historical cost lookups."
   },
   {
     "id": "gpt-6.2-astra",
@@ -784,8 +787,9 @@
     "outputPricePerMTok": 5,
     "supportsTools": true,
     "supportsStreaming": true,
-    "status": "live",
-    "reasoningOverride": true
+    "status": "retired",
+    "reasoningOverride": true,
+    "_statusChanged_note": "Retired 2026-12-21 \u2014 the live Copilot catalog no longer serves this model, so the runner would reject it at session.create. Kept for historical cost lookups."
   },
   {
     "id": "gpt-6.3-astra",
@@ -794,6 +798,34 @@
     "displayName": "GPT-6.3 Astra",
     "_autoAdded_note": "Auto-added 2026-12-14 by the weekly model-catalog enrichment from the live Copilot catalog. Pricing is an estimate; adjust if needed.",
     "contextWindow": 1050000,
+    "inputPricePerMTok": 3,
+    "outputPricePerMTok": 15,
+    "supportsTools": true,
+    "supportsStreaming": true,
+    "status": "live",
+    "reasoningOverride": true
+  },
+  {
+    "id": "claude-opus-5.6",
+    "vendor": "copilot",
+    "family": "claude-5",
+    "displayName": "Claude Opus 5.6",
+    "_autoAdded_note": "Auto-added 2026-12-21 by the weekly model-catalog enrichment from the live Copilot catalog. Pricing is an estimate; adjust if needed.",
+    "contextWindow": 1000000,
+    "inputPricePerMTok": 15,
+    "outputPricePerMTok": 75,
+    "supportsTools": true,
+    "supportsStreaming": true,
+    "status": "live",
+    "reasoningOverride": true
+  },
+  {
+    "id": "claude-sonnet-5.6",
+    "vendor": "copilot",
+    "family": "claude-5",
+    "displayName": "Claude Sonnet 5.6",
+    "_autoAdded_note": "Auto-added 2026-12-21 by the weekly model-catalog enrichment from the live Copilot catalog. Pricing is an estimate; adjust if needed.",
+    "contextWindow": 936000,
     "inputPricePerMTok": 3,
     "outputPricePerMTok": 15,
     "supportsTools": true,
