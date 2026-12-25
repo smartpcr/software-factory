@@ -158,6 +158,43 @@ public sealed class ReviewFixPreMergeGateTests
         Assert.Equal(3, strategy.FixRuns);
     }
 
+    // harness:DSH-M5 stage 6.2, 2026-12-23: the branch conflicted with main, the
+    // gate ran on it unmerged and failed in tests it did not own, and the stall
+    // reason sent the operator after those tests instead of the conflict.
+    [Fact]
+    public async Task A_Base_Conflict_That_Stays_Unresolved_Stalls_With_The_Conflicted_Files_And_No_Gate_Comment()
+    {
+        using var f = new GateFactory();
+        using (f.CreateClient()) { /* boot */ }
+        var strategy = f.Services.GetRequiredService<GatedStrategy>();
+        strategy.Fix = n => new ReviewFix("src/Example.cs", $"attempt {n}", $"Attempt {n}.");
+        strategy.Gate = _ => new PreMergeGateResult(false, "base-merge", "git merge origin/main", "the resolver left conflict markers")
+        {
+            BaseConflictFiles = new[] { "src/boot/builtin.go", "testdata/census.golden" },
+        };
+        await SeedStoryAsync(f, "WI-PMG04");
+        var (wsId, prId, _) = await SeedOpenReviewWorkstreamAsync(f, "WI-PMG04");
+
+        for (var tick = 0; tick < 4 && await StatusAsync(f, wsId) != WorkstreamStatuses.Stalled; tick++)
+        {
+            await DriveAsync(f, "WI-PMG04");
+            Assert.NotEqual("merging", await StatusAsync(f, wsId));
+        }
+
+        Assert.Equal(WorkstreamStatuses.Stalled, await StatusAsync(f, wsId));
+        Assert.Equal(1, strategy.GateRuns);
+        var reason = await StallReasonAsync(f, wsId);
+        Assert.Contains("conflicts with main in src/boot/builtin.go, testdata/census.golden", reason);
+        Assert.Contains("the resolver left conflict markers", reason);
+        Assert.Contains("the pre-merge gates did not run", reason);
+        Assert.DoesNotContain("outside this PR's changes", reason);
+
+        using var scope = f.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        Assert.False(await db.PrComments.AsNoTracking().AnyAsync(c => c.PrId == prId && c.Body.Contains("gate fails on this branch")));
+        Assert.Equal(1, strategy.FixRuns);
+    }
+
     [Fact]
     public async Task An_Operator_Retry_Gives_The_Branch_A_New_Set_Of_Attempts()
     {

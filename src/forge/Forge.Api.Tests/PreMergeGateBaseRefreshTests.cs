@@ -111,6 +111,82 @@ public sealed class PreMergeGateBaseRefreshTests : IAsyncLifetime
         Assert.DoesNotContain("<<<<<<<", content);
     }
 
+    // harness:DSH-M5 stage 6.2, 2026-12-23: the branch conflicted with main in
+    // two files, so the gate ran without the repair main had merged, and failed
+    // in tests the PR does not touch.
+    [Fact]
+    public async Task A_Conflict_With_The_Base_Is_Resolved_And_The_Merge_Pushed_Before_The_Gates()
+    {
+        if (!GitAvailable()) return;
+
+        var branch = "ws/test/resolved";
+        var workspace = await this.BranchWithOwnCommitAsync(branch, "shared.txt", "ws side\n");
+        await this.AdvanceMainAsync("resolved", "shared.txt", "base side\n");
+        await this.AdvanceMainAsync("repair", "repair.txt", "what the gate needs\n");
+        Assert.False(await CrewStoryArtifactStrategy.MergeBaseBeforePreMergeGateAsync(
+            this.git, this.repo, "ws-resolved", branch, "main", logger: null, CancellationToken.None));
+
+        IReadOnlyList<ConflictedFile>? seen = null;
+        var outcome = await CrewStoryArtifactStrategy.ResolveBaseConflictBeforePreMergeGateAsync(
+            this.git, this.repo, "ws-resolved", branch, "main",
+            (files, _) =>
+            {
+                seen = files;
+                return Task.FromResult<IReadOnlyDictionary<string, string>>(
+                    new Dictionary<string, string>(StringComparer.Ordinal) { ["shared.txt"] = "base side\nws side\n" });
+            },
+            logger: null,
+            CancellationToken.None);
+
+        Assert.True(outcome.Merged, outcome.Detail);
+        Assert.Equal(new[] { "shared.txt" }, outcome.ConflictedFiles);
+        Assert.NotNull(seen);
+        Assert.Contains("<<<<<<<", Assert.Single(seen!).Content);
+        Assert.Equal("base side\nws side\n", (await File.ReadAllTextAsync(Path.Combine(workspace, "shared.txt"))).Replace("\r\n", "\n"));
+        Assert.True(File.Exists(Path.Combine(workspace, "repair.txt")), "the gate's tree holds what main merged since");
+        await RunAsync(this.repo.CloneRoot!, "git", "fetch", "origin");
+        var (code, _, _) = await CaptureAsync(this.repo.CloneRoot!, "git", "merge-base", "--is-ancestor", "origin/main", $"origin/{branch}");
+        Assert.True(code == 0, "the resolved merge is pushed, so the PR merges what the gate tested");
+    }
+
+    [Fact]
+    public async Task A_Conflict_That_Cannot_Be_Resolved_Names_Its_Files_And_Leaves_The_Branch_As_It_Was()
+    {
+        if (!GitAvailable()) return;
+
+        var branch = "ws/test/unresolved";
+        var workspace = await this.BranchWithOwnCommitAsync(branch, "shared.txt", "ws side\n");
+        await this.AdvanceMainAsync("unresolved", "shared.txt", "base side\n");
+        var (_, before, _) = await CaptureAsync(workspace, "git", "rev-parse", "HEAD");
+
+        var failed = await CrewStoryArtifactStrategy.ResolveBaseConflictBeforePreMergeGateAsync(
+            this.git, this.repo, "ws-unresolved", branch, "main",
+            (_, _) => throw new InvalidOperationException("the resolver gave up"),
+            logger: null,
+            CancellationToken.None);
+
+        Assert.False(failed.Merged);
+        Assert.Equal(new[] { "shared.txt" }, failed.ConflictedFiles);
+        Assert.Contains("the resolver gave up", failed.Detail);
+
+        // A resolution that still holds conflict markers is refused the same way.
+        var markers = await CrewStoryArtifactStrategy.ResolveBaseConflictBeforePreMergeGateAsync(
+            this.git, this.repo, "ws-unresolved", branch, "main",
+            (files, _) => Task.FromResult<IReadOnlyDictionary<string, string>>(
+                files.ToDictionary(f => f.Path, f => f.Content, StringComparer.Ordinal)),
+            logger: null,
+            CancellationToken.None);
+
+        Assert.False(markers.Merged);
+        Assert.Equal(new[] { "shared.txt" }, markers.ConflictedFiles);
+
+        var (_, after, _) = await CaptureAsync(workspace, "git", "rev-parse", "HEAD");
+        Assert.Equal(before.Trim(), after.Trim());
+        var (_, status, _) = await CaptureAsync(workspace, "git", "status", "--porcelain");
+        Assert.True(string.IsNullOrWhiteSpace(status), $"no merge is left in progress: {status}");
+        Assert.Equal("ws side\n", (await File.ReadAllTextAsync(Path.Combine(workspace, "shared.txt"))).Replace("\r\n", "\n"));
+    }
+
     [Fact]
     public async Task Nothing_Is_Merged_Without_A_Repo_Or_A_Branch()
     {

@@ -5692,7 +5692,24 @@ public sealed class StorySpawnOrchestrator
             max = MaxPreMergeGateFailures,
             outsideChange = result.FailuresOutsideChange,
             failedTestDirs = result.FailedTestDirs,
+            baseConflictFiles = result.BaseConflictFiles,
         }, ct);
+
+        // The branch conflicts with its base and the resolver could not settle
+        // it, so no gate ran. The review-fix agent has no failing gate to work
+        // on, and a later gate run would meet the same conflict: the operator
+        // is told which files, not that a gate failed.
+        if (result.BaseConflictFiles is { Count: > 0 } conflictFiles)
+        {
+            w.Status = WorkstreamStatuses.Stalled;
+            w.StallReason =
+                $"PR {prId} conflicts with {baseBranch} in {string.Join(", ", conflictFiles)}, and the conflict could not be "
+                + $"resolved ({result.Summary ?? "no detail"}), so the pre-merge gates did not run and the PR was not merged. "
+                + $"Merge {baseBranch} into the branch and resolve those files, then Retry.";
+            await db.SaveChangesAsync(ct);
+            await EmitChange(hub, "ws-stalled", spawn, ct);
+            return true;
+        }
 
         // Every failing test lives in a package or project the branch does not
         // change. The review-fix agent would only chase it by rewriting

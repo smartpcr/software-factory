@@ -6064,6 +6064,26 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // main had already made opt-in, and stalled.
         var baseMerged = await MergeBaseBeforePreMergeGateAsync(
             this.git, repo, workstream.Id, workstream.Branch, baseBranch, this.logger, ct);
+
+        // A base that does not merge cleanly is merged the way the PR merge
+        // does it, with the conflict resolver, so the gates test the branch as
+        // it will merge. Without this the gates ran on the branch as it was
+        // (ResolveBaseConflictBeforePreMergeGateAsync has the case).
+        PreMergeBaseMerge? resolution = null;
+        if (baseMerged == false)
+        {
+            resolution = await ResolveBaseConflictBeforePreMergeGateAsync(
+                this.git,
+                repo,
+                workstream.Id,
+                workstream.Branch,
+                baseBranch,
+                (files, resolveCt) => this.ProduceConflictResolutionAsync(spawn, workstream, files, baseBranch, resolveCt),
+                this.logger,
+                ct);
+            baseMerged = resolution.Merged;
+        }
+
         if (baseMerged is not null)
         {
             await this.taskChannel.EmitAsync(workstream.Id, "task.gate.base-refresh", new
@@ -6073,7 +6093,19 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 branch = workstream.Branch,
                 baseBranch,
                 merged = baseMerged,
+                conflictedFiles = resolution?.ConflictedFiles,
+                detail = resolution?.Detail,
             }, ct: ct);
+        }
+
+        // Still in conflict: no gate result on this branch says anything about
+        // what would merge, so none is produced.
+        if (resolution is { Merged: false, ConflictedFiles.Count: > 0 })
+        {
+            return new PreMergeGateResult(false, "base-merge", $"git merge origin/{baseBranch}", resolution.Detail)
+            {
+                BaseConflictFiles = resolution.ConflictedFiles,
+            };
         }
 
         // The same chain, commands and budgets as the impl path's post-pass
@@ -6165,9 +6197,10 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// Merges the current <c>origin/{baseBranch}</c> into the workstream's
     /// branch before its pre-merge gates run, and pushes the merge, so the
     /// gates test what the PR will merge. A clean merge only
-    /// (<c>force: false</c>): a real conflict aborts the merge and the gates
-    /// run on the branch as it is, as the post-pass gate does. A git error is
-    /// logged and treated as a failed merge, so a broken fetch cannot keep
+    /// (<c>force: false</c>): a real conflict aborts the merge and is reported,
+    /// and the caller then resolves it
+    /// (<see cref="ResolveBaseConflictBeforePreMergeGateAsync"/>). A git error
+    /// is logged and treated as a failed merge, so a broken fetch cannot keep
     /// the gates from running.
     /// </summary>
     /// <param name="git">The git operations.</param>
@@ -6206,6 +6239,93 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 "Pre-merge base merge failed for {WsId} (branch {Branch} <- {Base}); the gates run on the branch as it is.",
                 workstreamId, branch, baseBranch);
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Merges the current <c>origin/{baseBranch}</c> into a branch that
+    /// conflicts with it, before the branch's pre-merge gates:
+    /// <paramref name="resolve"/> settles the conflicted files (the resolver
+    /// the PR merge uses), and the merge is committed and pushed. When the
+    /// conflict cannot be settled the merge is aborted and the branch is left
+    /// as it was.
+    /// <para>
+    /// Observed 2026-12-23 on harness:DSH-M5 stage 6.2 (CDP Browser Provider,
+    /// PR 921): main had been broken from 1:05 PM (a package merged without its
+    /// exit statuses) to 7:36 PM, and the branch had last merged main inside
+    /// that window. At 7:55 PM the pre-merge gate could not merge the repaired
+    /// main, because two files conflicted, so it ran on the branch as it was
+    /// and failed in three tests of packages the PR does not change. The stage
+    /// was stopped with "failed only in tests outside this PR's changes ...
+    /// then Retry", and the Retry (2026-12-24 4:26 PM) ran the same gate on
+    /// the same unmerged branch. The conflict was the cause, and nothing named
+    /// it or resolved it: conflicts were resolved only when the PR merge was
+    /// refused, a step this gate comes before.
+    /// </para>
+    /// </summary>
+    /// <param name="git">The git operations.</param>
+    /// <param name="repo">The workstream's repo.</param>
+    /// <param name="workstreamId">The workstream, for the log.</param>
+    /// <param name="branch">The workstream's branch.</param>
+    /// <param name="baseBranch">The branch the PR merges into.</param>
+    /// <param name="resolve">Returns the resolved content of each conflicted file, by path.</param>
+    /// <param name="logger">Optional logger.</param>
+    /// <param name="ct">Cancellation.</param>
+    /// <returns>
+    /// Whether the branch now holds the base, the files that conflicted, and
+    /// why the merge did not complete when it did not. A failure with no
+    /// conflicted file is a git failure, not a conflict.
+    /// </returns>
+    internal static async Task<PreMergeBaseMerge> ResolveBaseConflictBeforePreMergeGateAsync(
+        IStoryGitOps git,
+        RepoRow? repo,
+        string workstreamId,
+        string branch,
+        string baseBranch,
+        Func<IReadOnlyList<ConflictedFile>, CancellationToken, Task<IReadOnlyDictionary<string, string>>> resolve,
+        ILogger? logger,
+        CancellationToken ct)
+    {
+        IReadOnlyList<string> conflicted = Array.Empty<string>();
+        try
+        {
+            var merge = await git.MergeBaseIntoBranchAndDetectConflictsAsync(repo, branch, baseBranch, ct);
+            if (merge.State == MergeState.MergeFailed)
+            {
+                return new PreMergeBaseMerge(false, conflicted, merge.Detail ?? "the merge failed");
+            }
+
+            conflicted = merge.ConflictedFiles.Select(f => f.Path).ToList();
+            IReadOnlyDictionary<string, string> resolved = merge.State == MergeState.Conflicted
+                ? await resolve(merge.ConflictedFiles, ct)
+                : new Dictionary<string, string>(StringComparer.Ordinal);
+
+            var pushed = await git.ContinueMergeAndPushAsync(repo, branch, resolved, ct);
+            if (pushed.State == MergeState.Clean)
+            {
+                return new PreMergeBaseMerge(true, conflicted, null);
+            }
+
+            await git.AbortMergeAsync(repo, branch, ct);
+            return pushed.State == MergeState.Conflicted
+                ? new PreMergeBaseMerge(false, pushed.ConflictedFiles.Select(f => f.Path).ToList(), "the resolver left conflict markers")
+                : new PreMergeBaseMerge(false, conflicted, pushed.Detail ?? "the merge could not be committed and pushed");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger?.LogWarning(ex,
+                "Pre-merge base conflict resolution failed for {WsId} (branch {Branch} <- {Base}).",
+                workstreamId, branch, baseBranch);
+            try
+            {
+                await git.AbortMergeAsync(repo, branch, ct);
+            }
+            catch (Exception abortEx) when (abortEx is not OperationCanceledException)
+            {
+                logger?.LogWarning(abortEx, "Could not abort the merge on {Branch} after a failed resolution.", branch);
+            }
+
+            return new PreMergeBaseMerge(false, conflicted, ex.Message);
         }
     }
 
@@ -8633,7 +8753,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
             IterationBaseMergeOutcome.Conflict =>
                 $"BASE UPDATE: the current origin/{baseBranch} ({shortBase}) conflicts with this branch ({result.Detail}), "
                 + "so Forge left the branch unchanged. Do not merge or rebase yourself; Forge resolves base "
-                + "conflicts when it merges the PR.",
+                + "conflicts before it gates and merges the PR.",
             _ => null,
         };
     }

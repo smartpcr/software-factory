@@ -385,7 +385,24 @@ public sealed record PreMergeGateResult(bool Passed, string? Stage = null, strin
 
     /// <summary>The folders of the failing tests' packages or projects, when known.</summary>
     public IReadOnlyList<string>? FailedTestDirs { get; init; }
+
+    /// <summary>
+    /// The files in which the branch still conflicts with its base, when the
+    /// base could not be merged in and the conflict could not be resolved. No
+    /// gate ran: a gate run on the branch as it was would test a base the PR
+    /// will not merge into.
+    /// </summary>
+    public IReadOnlyList<string>? BaseConflictFiles { get; init; }
 }
+
+/// <summary>
+/// What became of merging the base into a branch, conflicts included, before
+/// its pre-merge gates.
+/// </summary>
+/// <param name="Merged">True when the branch now holds the current base and the merge is pushed.</param>
+/// <param name="ConflictedFiles">The files that conflicted, resolved or not.</param>
+/// <param name="Detail">Why the merge did not complete, when it did not.</param>
+public sealed record PreMergeBaseMerge(bool Merged, IReadOnlyList<string> ConflictedFiles, string? Detail);
 
 /// <summary>
 /// Thrown by <see cref="IStoryArtifactStrategy.ProduceWorkstreamChangesAsync"/>
