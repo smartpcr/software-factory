@@ -6,6 +6,7 @@
 
 namespace Forge.Api.Services;
 
+using System.Text.Json;
 using Forge.Api.Persistence;
 using Microsoft.EntityFrameworkCore;
 
@@ -319,6 +320,94 @@ public static class SloppyDetector
             .ToListAsync(ct);
         var since = scoredAt.Count(t => t > lastInput);
         return since >= scoresInOrder.Count ? scoresInOrder : scoresInOrder.Skip(scoresInOrder.Count - since).ToList();
+    }
+
+    /// <summary>
+    /// Transcript kind written when Forge starts to hold an iteration on
+    /// background work its generator declared in <c>.forge/waiting.json</c>.
+    /// </summary>
+    public const string BackgroundHoldKind = "task.waiting.background";
+
+    /// <summary>
+    /// The iterations of <paramref name="workItemId"/> that Forge held on
+    /// background work the generator declared: one
+    /// <see cref="BackgroundHoldKind"/> event each, read by its <c>iter</c>.
+    /// </summary>
+    /// <param name="db">Product DB holding the transcript.</param>
+    /// <param name="workItemId">Work item (workstream) id.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The held iteration numbers; empty when none was held.</returns>
+    public static async Task<IReadOnlySet<int>> HeldIterationsAsync(
+        ProductDbContext db,
+        string workItemId,
+        CancellationToken ct)
+    {
+        var payloads = await db.TaskTranscriptEvents.AsNoTracking()
+            .Where(e => e.WorkItemId == workItemId && e.Kind == BackgroundHoldKind)
+            .Select(e => e.PayloadJson)
+            .ToListAsync(ct);
+        var held = new HashSet<int>();
+        foreach (var payload in payloads)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(payload);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object
+                    && doc.RootElement.TryGetProperty("iter", out var iter)
+                    && iter.ValueKind == JsonValueKind.Number
+                    && iter.TryGetInt32(out var number))
+                {
+                    held.Add(number);
+                }
+            }
+            catch (JsonException)
+            {
+                // An unreadable payload names no iteration; that iteration is judged as before.
+            }
+        }
+
+        return held;
+    }
+
+    /// <summary>
+    /// The scores that count toward a flat score: every iteration's, except
+    /// one Forge held on background work the generator declared and that left
+    /// the score where the iteration before had it. Such an iteration waited,
+    /// by declaration and under that declaration's limit, so its unchanged
+    /// score says nothing about whether the pair is stuck. A held iteration
+    /// whose score did move is kept, so leaving held iterations out can
+    /// shorten a run of equal scores but never join two runs into one.
+    /// <para>
+    /// harness:DSH-M5, 2026-12-24: stage 8.2 (Automatic Tool Call Review)
+    /// scored 45 and then 89 six times, in iterations 2 to 7, while its last
+    /// steps waited for the lane lock other stages held; Forge held iterations
+    /// 4 and 6 for 3 h 15 min and 2 h 20 min, and was holding iteration 8.
+    /// Scored 89 again, iteration 8 made eight scores with the last six the
+    /// same, which ends the pair as flat-plateau, removes the stage's
+    /// transcript, reviews and agent memory, and re-queues it. Stage 8.5 was
+    /// one score behind it. Stage 3.13 was ended that way at 11:47 AM at
+    /// iteration 35 (score 89) with the same steps left, lost 25,193
+    /// transcript events and 35 reviews, and then ran 11 iterations in 51
+    /// minutes on the crew queue, which holds nothing.
+    /// </para>
+    /// </summary>
+    /// <param name="chain">The loop's iterations and scores, oldest first.</param>
+    /// <param name="heldIterations">The iterations Forge held (<see cref="HeldIterationsAsync"/>).</param>
+    /// <returns>The scores that count, in order.</returns>
+    public static IReadOnlyList<int> ScoresOfWorkedIterations(
+        IReadOnlyList<(int Iter, int Score)> chain,
+        IReadOnlySet<int> heldIterations)
+    {
+        var scores = new List<int>(chain.Count);
+        for (var i = 0; i < chain.Count; i++)
+        {
+            var waitedAtTheSameScore = i > 0
+                && heldIterations.Contains(chain[i].Iter)
+                && chain[i].Score == chain[i - 1].Score;
+            if (!waitedAtTheSameScore) scores.Add(chain[i].Score);
+        }
+
+        return scores;
     }
 
     public static async Task<SloppyCheckResult> CheckAsync(

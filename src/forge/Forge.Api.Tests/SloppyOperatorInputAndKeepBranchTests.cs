@@ -10,6 +10,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using Forge.Api;
 using Forge.Api.Persistence;
+using Forge.Api.Realtime;
 using Forge.Api.Services;
 using Forge.Api.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
@@ -119,6 +120,113 @@ public sealed class SloppyOperatorInputAndKeepBranchTests
         finally { f.Dispose(); }
     }
 
+    /// <summary>
+    /// harness:DSH-M5 stage 8.2 (2026-12-24): 45, then 89 in iterations 2 to 8 while
+    /// its last steps waited for the lane lock; Forge held iterations 4, 6 and 8 on
+    /// the wait the generator declared. All eight scores end the pair; the five that
+    /// were not held at an unchanged score do not.
+    /// </summary>
+    [Fact]
+    public void Iterations_Forge_Held_At_An_Unchanged_Score_Do_Not_Count_Toward_A_Flat_Score()
+    {
+        var chain = new (int Iter, int Score)[]
+        {
+            (1, 45), (2, 89), (3, 89), (4, 89), (5, 89), (6, 89), (7, 89), (8, 89),
+        };
+        var held = new HashSet<int> { 4, 6, 8 };
+
+        var counted = SloppyDetector.ScoresOfWorkedIterations(chain, held);
+
+        Assert.True(SloppyDetector.CheckFlatPlateau(chain.Select(c => c.Score).ToList()).IsSloppy);
+        Assert.Equal(new[] { 45, 89, 89, 89, 89 }, counted);
+        Assert.False(SloppyDetector.CheckFlatPlateau(counted).IsSloppy);
+    }
+
+    [Fact]
+    public void A_Held_Iteration_That_Moved_The_Score_Is_Kept_So_Two_Runs_Are_Not_Joined()
+    {
+        var chain = new (int Iter, int Score)[]
+        {
+            (1, 89), (2, 89), (3, 89), (4, 92), (5, 89), (6, 89), (7, 89), (8, 89),
+        };
+
+        var counted = SloppyDetector.ScoresOfWorkedIterations(chain, new HashSet<int> { 4 });
+
+        Assert.Equal(chain.Select(c => c.Score), counted);
+        Assert.False(SloppyDetector.CheckFlatPlateau(counted).IsSloppy);
+    }
+
+    [Fact]
+    public void Without_A_Held_Iteration_Every_Score_Counts()
+    {
+        var chain = Enumerable.Range(1, 8).Select(i => (Iter: i, Score: FlatScore)).ToList();
+
+        var counted = SloppyDetector.ScoresOfWorkedIterations(chain, new HashSet<int>());
+
+        Assert.Equal(8, counted.Count);
+        Assert.True(SloppyDetector.CheckFlatPlateau(counted).IsSloppy);
+    }
+
+    [Fact]
+    public async Task Held_Iterations_Are_Read_From_The_Hold_Events_And_Those_Events_Are_Never_Evicted()
+    {
+        const string Wi = "wi-flat-held-read";
+        var (f, db, _) = await SetupLoopAsync(Wi);
+        try
+        {
+            AddEvent(db, Wi, SloppyDetector.BackgroundHoldKind, "{ \"iter\": 4, \"reason\": \"lane\" }");
+            AddEvent(db, Wi, SloppyDetector.BackgroundHoldKind, "{ \"iter\": 6 }");
+            AddEvent(db, Wi, SloppyDetector.BackgroundHoldKind, "{ \"iter\": 6 }");
+            AddEvent(db, Wi, SloppyDetector.BackgroundHoldKind, "{ \"iter\": \"seven\" }");
+            AddEvent(db, Wi, SloppyDetector.BackgroundHoldKind, "not json");
+            AddEvent(db, Wi, "task.waiting.finished", "{ \"iter\": 5 }");
+            AddEvent(db, "wi-another-stage", SloppyDetector.BackgroundHoldKind, "{ \"iter\": 2 }");
+            await db.SaveChangesAsync();
+
+            var held = await SloppyDetector.HeldIterationsAsync(db, Wi, CancellationToken.None);
+
+            Assert.Equal(new[] { 4, 6 }, held.OrderBy(i => i));
+            Assert.Contains(SloppyDetector.BackgroundHoldKind, TaskChannel.NeverEvictKinds);
+        }
+        finally { f.Dispose(); }
+    }
+
+    [Fact]
+    public async Task A_Flat_Score_Across_Iterations_Forge_Held_Does_Not_End_The_Pair()
+    {
+        const string Wi = "wi-flat-held";
+        var (f, db, loop) = await SetupLoopAsync(Wi);
+        try
+        {
+            // Forge holds iterations 4, 6 and 8, so iteration 9 has six counted scores:
+            // below the plateau minimum of eight, the loop runs to its cap. The control
+            // (Flat_Plateau_Still_Fires_Without_Operator_Input) ends at iteration 8.
+            var request = FlatRequest(Wi, maxIterations: 9) with
+            {
+                Generator = async (iter, _, ct) =>
+                {
+                    if (iter is 4 or 6 or 8)
+                    {
+                        using var scope = f.Services.CreateScope();
+                        var holdDb = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+                        AddEvent(holdDb, Wi, SloppyDetector.BackgroundHoldKind, "{ \"iter\": " + iter + " }");
+                        await holdDb.SaveChangesAsync(ct);
+                    }
+
+                    return new GeneratorRunOutput("out", 0m, HeldOnBackgroundWork: iter is 4 or 6 or 8);
+                },
+            };
+
+            var result = await loop.RunAsync(request, CancellationToken.None);
+
+            // Reaching the cap is reported as iter-cap; what matters is that no flat
+            // score ended the pair at iteration 8.
+            Assert.Equal(9, result.Iterations);
+            Assert.Equal(SloppyReasons.IterCap, result.SloppyReason);
+        }
+        finally { f.Dispose(); }
+    }
+
     [Fact]
     public async Task Reassignment_Keeps_A_Branch_With_Commits_And_Records_A_Backup_Ref()
     {
@@ -163,6 +271,15 @@ public sealed class SloppyOperatorInputAndKeepBranchTests
         }
         finally { TryDelete(root); }
     }
+
+    private static void AddEvent(ProductDbContext db, string workItemId, string kind, string payload) =>
+        db.TaskTranscriptEvents.Add(new TaskTranscriptEventRow
+        {
+            WorkItemId = workItemId,
+            Kind = kind,
+            PayloadJson = payload,
+            At = DateTimeOffset.UtcNow,
+        });
 
     private static string EvalJson(int score) => Fence + "json\n{ \"score\": " + score + " }\n" + Fence;
 

@@ -93,6 +93,10 @@ public sealed class TaskChannel
         // its clearing: a new run of the loop (after a restart) takes the failure
         // back from these (GateFailureRecord), so neither may be evicted.
         "task.gate.failure-carried", "task.gate.failure-cleared",
+        // The start of a hold on background work the generator declared: the
+        // flat-score rule leaves the held iterations out by these
+        // (SloppyDetector.HeldIterationsAsync), one event per held iteration.
+        "task.waiting.background",
     };
 
     /// <summary>

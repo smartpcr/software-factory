@@ -2337,12 +2337,18 @@ public sealed class DeliverableLoop : IDeliverableLoop
             // toward a plateau (see SloppyDetector.ScoresSinceOperatorInputAsync).
             var attemptScores = await SloppyDetector.ScoresSinceOperatorInputAsync(
                 this.db, request.WorkItemId, scoresInOrder, ct);
+            // And of those, not the iterations Forge held on declared background work
+            // that left the score where it was: they waited, they did not fail to move
+            // it (see SloppyDetector.ScoresOfWorkedIterations).
+            var workedScores = SloppyDetector.ScoresOfWorkedIterations(
+                priorChain.Skip(priorChain.Count - attemptScores.Count).Select(c => (c.Iter, c.Score)).ToList(),
+                await SloppyDetector.HeldIterationsAsync(this.db, request.WorkItemId, ct));
             var sloppy = await SloppyDetector.CheckAsync(
                 this.control, this.db,
                 request.WorkItemId,
                 request.GeneratorAgentId,
                 budgetWindowStartUtc,
-                attemptScores.ToList(),
+                workedScores,
                 ct);
             if (sloppy.IsSloppy && unansweredCount > 0)
             {
