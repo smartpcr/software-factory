@@ -838,8 +838,11 @@ export const useTaskLiveStore = create<TaskLiveStore>((set, get) => ({
     if (cur.refCount === 0) {
       // First subscriber — wire SignalR group on the shared connection.
       void (async () => {
-        const conn = await ensureTaskConnection();
-        try { await conn.invoke('Subscribe', `task.${workItemId}`); } catch { /* ignore */ }
+        // Connecting fails too when the API is offline (the CSRF request rejects).
+        try {
+          const conn = await ensureTaskConnection();
+          await conn.invoke('Subscribe', `task.${workItemId}`);
+        } catch { /* ignore */ }
       })();
     }
   },
