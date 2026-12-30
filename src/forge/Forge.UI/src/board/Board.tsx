@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState, useCallback } from 'react';
-import type { Card, Epic, ProductStory } from '@/types';
+import { useMemo, useState, useCallback } from 'react';
+import type { Card, Epic } from '@/types';
 import { useStateStore } from '@/state/useStateStore';
+import { useProductStories } from '@/state/useProductStories';
 import { useBoardStore, filterCards } from '@/state/useBoardStore';
 import { useProductsStore } from '@/state/useProductsStore';
 import { sampleState } from '@/sampleData';
@@ -35,15 +36,7 @@ export function Board() {
   const activeProductId = useProductsStore((s) => s.activeProductId);
 
   // Product-scoped stories — primary grouping source for 'story' mode.
-  const [productStories, setProductStories] = useState<ProductStory[]>([]);
-  useEffect(() => {
-    if (!activeProductId) return;
-    let cancelled = false;
-    forgeApi.listProductStories(activeProductId)
-      .then((s) => { if (!cancelled) setProductStories(s); })
-      .catch(() => { /* best effort */ });
-    return () => { cancelled = true; };
-  }, [activeProductId]);
+  const [productStories] = useProductStories(activeProductId);
 
   // Convert product stories to Epic shape for the swimlane engine.
   const storyEpics: Epic[] = useMemo(() => productStories.map((s) => ({

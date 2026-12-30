@@ -11,6 +11,7 @@ import { RepoIcon } from '@/products/RepoIcon';
 import { SAMPLE_ITERATIONS, SAMPLE_REPOS } from './sampleWorkItems';
 import { useProductsStore } from '@/state/useProductsStore';
 import { forgeApi, ForgeApiError } from '@/api/forgeApi';
+import { useProductStories } from '@/state/useProductStories';
 import { avatarFor, agentTooltip } from '@/agentAvatar';
 import { CardModal } from '@/board/CardModal';
 import { StoryPicker } from '@/board/StoryPicker';
@@ -53,15 +54,7 @@ export function WorkItemDetailPanel({ item }: Props) {
   const reload = useWorkItemsStore((s) => s.load);
 
   // Product-scoped stories for the story name display + picker.
-  const [productStories, setProductStories] = useState<import('@/types').ProductStory[]>([]);
-  useEffect(() => {
-    if (!activeProductId) return;
-    let cancelled = false;
-    forgeApi.listProductStories(activeProductId)
-      .then((s) => { if (!cancelled) setProductStories(s); })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [activeProductId]);
+  const [productStories] = useProductStories(activeProductId);
   async function resyncFromProvider() {
     if (!item) return;
     setResyncing(true);

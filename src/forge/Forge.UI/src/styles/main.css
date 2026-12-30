@@ -150,5 +150,8 @@
 .btn-ghost { color: var(--text-primary); padding: 7px 8px; }
 .btn-ghost:hover { color: var(--accent); background: var(--bg-surface); }
 .btn-ghost:disabled { opacity: 0.45; cursor: default; }
+/* Expand all / Collapse all in the Stories list header. */
+.btn.story-list-bulk { padding: 3px 9px; font-size: 11px; letter-spacing: normal; text-transform: none; }
+.btn.story-list-bulk:disabled { cursor: default; border-style: dashed; background: transparent; }
 .btn-success { background: var(--success); color: var(--bg-base); }
 .btn-danger { background: var(--danger); color: white; }

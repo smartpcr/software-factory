@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { forgeApi } from '@/api/forgeApi';
 import { useToastStore } from '@/state/useToastStore';
 import { useProductsStore } from '@/state/useProductsStore';
+import { useProductStoriesTick } from '@/state/useProductStories';
 
 const ACCEPT = '.md,.txt,.json,.csv,.yaml,.yml,.toml,.xml';
 const ACCEPT_SET = new Set(['md','txt','json','csv','yaml','yml','toml','xml']);
@@ -103,6 +104,7 @@ export function NewStoryModal({ open, onClose }: Props) {
         // Phase 80 — bind to the picked repo (defaults to active / sole repo).
         repoId: repoId || undefined,
       });
+      useProductStoriesTick.getState().bump();
       useToastStore.getState().show(`Story "${result.story.name}" created`, 'success');
       if (result.branchWarnings && result.branchWarnings.length > 0) {
         useToastStore.getState().show(

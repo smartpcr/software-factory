@@ -3,8 +3,7 @@ import { useBoardStore, type BoardFilter, type BoardGroupBy } from '@/state/useB
 import { useStateStore } from '@/state/useStateStore';
 import { useProductsStore } from '@/state/useProductsStore';
 import { sampleState } from '@/sampleData';
-import { forgeApi } from '@/api/forgeApi';
-import type { ProductStory } from '@/types';
+import { useProductStories } from '@/state/useProductStories';
 
 // Verbatim port of the prototype's filter-bar markup. Phase-1 chips live
 // on the left; the four select buttons + the search input are wired to
@@ -54,15 +53,7 @@ export function FilterBar() {
   const setGroupBy = useBoardStore((s) => s.setGroupBy);
 
   // Load product stories for the multi-select filter.
-  const [productStories, setProductStories] = useState<ProductStory[]>([]);
-  useEffect(() => {
-    if (!activeProductId) return;
-    let cancelled = false;
-    forgeApi.listProductStories(activeProductId)
-      .then((s) => { if (!cancelled) setProductStories(s); })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [activeProductId]);
+  const [productStories] = useProductStories(activeProductId);
   const storyOptions = useMemo(
     () => productStories.map((s) => ({ key: s.id, label: s.name })),
     [productStories],

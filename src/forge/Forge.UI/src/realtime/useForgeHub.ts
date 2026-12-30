@@ -8,6 +8,7 @@ import { usePrLogStore } from '@/state/usePrLogStore';
 import { useToastStore } from '@/state/useToastStore';
 import { useSprintsStore } from '@/state/useSprintsStore';
 import { useSpawnStore } from '@/state/useSpawnStore';
+import { useProductStoriesTick } from '@/state/useProductStories';
 import { useWorkstreamsStore } from '@/state/useWorkstreamsStore';
 import { useWorkItemsStore } from '@/workitems/useWorkItemsStore';
 import { useTaskLiveStore } from '@/realtime/useTaskLiveStore';
@@ -102,6 +103,10 @@ async function ensureConnected() {
         store.upsertFromRealtime(payload.workItem);
       }
     });
+    // Story created / updated / deleted — views listing stories re-fetch.
+    // Events sent while disconnected are lost, so re-fetch on reconnect too.
+    connection.on('story.changed', () => useProductStoriesTick.getState().bump());
+    connection.onreconnected(() => useProductStoriesTick.getState().bump());
     // forge_implementation.md Phase 28 — story-spawn lifecycle events. The
     // workstreams view subscribes to these so its story cards reflect phase
     // advances + auto-orchestration in real time without polling.

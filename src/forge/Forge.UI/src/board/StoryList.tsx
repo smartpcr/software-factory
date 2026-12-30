@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import type { Card, ProductStory } from '@/types';
 import { useBoardStore, filterCards } from '@/state/useBoardStore';
 import { useProductsStore } from '@/state/useProductsStore';
+import { useProductStories } from '@/state/useProductStories';
 import { forgeApi } from '@/api/forgeApi';
 import { useToastStore } from '@/state/useToastStore';
 import { RepoIcon } from '@/products/RepoIcon';
@@ -16,15 +17,7 @@ export function StoryList() {
   const repoOf = useRepoLookup();
 
   // Fetch product-scoped stories.
-  const [stories, setStories] = useState<ProductStory[]>([]);
-  useEffect(() => {
-    if (!activeProductId) return;
-    let cancelled = false;
-    forgeApi.listProductStories(activeProductId)
-      .then((s) => { if (!cancelled) setStories(s); })
-      .catch(() => { /* best effort */ });
-    return () => { cancelled = true; };
-  }, [activeProductId]);
+  const [stories, setStories] = useProductStories(activeProductId);
 
   const cards = useBoardStore((s) => s.cards);
   const setSelected = useBoardStore((s) => s.setSelected);
@@ -69,18 +62,13 @@ export function StoryList() {
     });
   }
 
-  // Bulk expand/collapse. `allCollapsed` is true only when every currently
-  // rendered group is folded; the toggle then expands everything, otherwise
-  // it collapses everything. Keyed off the live group ids so stale ids left
-  // in the set from a previous product/filter don't skew the "all" check.
+  // Expand all / Collapse all, for every group on screen. Each is off when
+  // it would change nothing.
   const groupIds = useMemo(
     () => groups.map(({ story }) => story?.id ?? '__none__'),
     [groups],
   );
-  const allCollapsed = groupIds.length > 0 && groupIds.every((id) => collapsed.has(id));
-  function toggleAll() {
-    setCollapsed(allCollapsed ? new Set() : new Set(groupIds));
-  }
+  const collapsedCount = groupIds.filter((id) => collapsed.has(id)).length;
 
   const [editing, setEditing] = useState<ProductStory | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<ProductStory | null>(null);
@@ -106,20 +94,25 @@ export function StoryList() {
     <div className="story-list">
       <div style={headerStyle}>
         <span style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 2, minWidth: 0 }}>
+          <span>Story / Card</span>
           <button
             type="button"
-            onClick={toggleAll}
-            disabled={groupIds.length === 0}
-            style={{ ...chevronBtnStyle, cursor: groupIds.length === 0 ? 'default' : 'pointer' }}
-            title={allCollapsed ? 'Expand all stories' : 'Collapse all stories'}
-            aria-label={allCollapsed ? 'Expand all stories' : 'Collapse all stories'}
+            className="btn btn-secondary story-list-bulk"
+            onClick={() => setCollapsed(new Set())}
+            disabled={collapsedCount === 0}
+            title="Show the cards of every story"
           >
-            <svg width="10" height="10" viewBox="0 0 10 10" style={{ flexShrink: 0, transition: 'transform 150ms', transform: allCollapsed ? 'rotate(-90deg)' : 'rotate(0deg)' }}>
-              <path d="M2 2 L5 4.5 L8 2" stroke="currentColor" fill="none" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-              <path d="M2 5 L5 7.5 L8 5" stroke="currentColor" fill="none" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
+            Expand all
           </button>
-          <span>Story / Card</span>
+          <button
+            type="button"
+            className="btn btn-secondary story-list-bulk"
+            onClick={() => setCollapsed(new Set(groupIds))}
+            disabled={collapsedCount === groupIds.length}
+            title="Hide the cards of every story"
+          >
+            Collapse all
+          </button>
         </span>
         <span style={{ width: 80, textAlign: 'center' }}>Status</span>
         <span style={{ width: 50, textAlign: 'center' }}>Pts</span>
