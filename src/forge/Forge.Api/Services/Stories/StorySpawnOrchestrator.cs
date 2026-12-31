@@ -4405,7 +4405,30 @@ public sealed class StorySpawnOrchestrator
         // a non-main base (e.g. failover-cluster:XRAFT uses
         // feature/xraft) and merging the wrong branch produces
         // spurious "behind" deltas on the PR.
-        await this.git.MergeUpstreamIntoBranchAsync(repo, w.Branch, baseBranch, ct: ct);
+        // A conflict goes to the conflict resolver: this merge used to keep the
+        // branch's side of every conflicted block, which dropped what sibling
+        // stages had merged (MergeBaseBeforePrAsync has the case).
+        var baseMerge = await CrewStoryArtifactStrategy.MergeBaseBeforePrAsync(
+            this.git,
+            repo,
+            w.Id,
+            w.Branch,
+            baseBranch,
+            (conflicts, resolveCt) => this.strategy.ProduceConflictResolutionAsync(spawn, w, conflicts, baseBranch, resolveCt),
+            this.logger,
+            ct);
+        if (baseMerge is { ConflictedFiles.Count: > 0 } or { Merged: false })
+        {
+            await this.EmitSpawnEventAsync(w.Id, "task.pr.base-merge", new
+            {
+                wsId = w.Id,
+                branch = w.Branch,
+                baseBranch,
+                merged = baseMerge.Merged,
+                conflictedFiles = baseMerge.ConflictedFiles,
+                detail = baseMerge.Detail,
+            }, ct);
+        }
 
         // A pass that left the branch with nothing against base has nothing to
         // deliver: GitHub refuses the PR ("No commits between ...") and every

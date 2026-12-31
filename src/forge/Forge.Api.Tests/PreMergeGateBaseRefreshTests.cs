@@ -187,6 +187,51 @@ public sealed class PreMergeGateBaseRefreshTests : IAsyncLifetime
         Assert.Equal("ws side\n", (await File.ReadAllTextAsync(Path.Combine(workspace, "shared.txt"))).Replace("\r\n", "\n"));
     }
 
+    // harness:DSH-M5 stage 9.1, 2026-12-31: the merge before the PR kept the
+    // branch's side of each conflicted block and dropped what stage 9.4 had
+    // merged into the same list.
+    [Fact]
+    public async Task The_Merge_Before_A_Pr_Keeps_What_A_Sibling_Stage_Added_To_The_Same_List()
+    {
+        if (!GitAvailable()) return;
+
+        await this.AdvanceMainAsync("list", "list.txt", "first\nlast\n");
+        var branch = "ws/test/pr-merge";
+        var workspace = await this.BranchWithOwnCommitAsync(branch, "list.txt", "first\ninspector\nlast\n");
+        await this.AdvanceMainAsync("recall", "list.txt", "first\nrecall\nlast\n");
+
+        var outcome = await CrewStoryArtifactStrategy.MergeBaseBeforePrAsync(
+            this.git, this.repo, "ws-pr-merge", branch, "main",
+            (files, _) =>
+            {
+                Assert.Contains("recall", Assert.Single(files).Content);
+                return Task.FromResult<IReadOnlyDictionary<string, string>>(
+                    new Dictionary<string, string>(StringComparer.Ordinal) { ["list.txt"] = "first\ninspector\nrecall\nlast\n" });
+            },
+            logger: null,
+            CancellationToken.None);
+
+        Assert.NotNull(outcome);
+        Assert.True(outcome!.Merged, outcome.Detail);
+        Assert.Equal(new[] { "list.txt" }, outcome.ConflictedFiles);
+        await RunAsync(this.repo.CloneRoot!, "git", "fetch", "origin");
+        var (_, pushed, _) = await CaptureAsync(this.repo.CloneRoot!, "git", "show", $"origin/{branch}:list.txt");
+        Assert.Equal("first\ninspector\nrecall\nlast\n", pushed.Replace("\r\n", "\n"));
+
+        // Unresolved: the branch stays as it was, for the PR merge to settle.
+        await this.AdvanceMainAsync("more", "list.txt", "first\nsearch\nrecall\nlast\n");
+        var (_, before, _) = await CaptureAsync(workspace, "git", "rev-parse", "HEAD");
+        var unresolved = await CrewStoryArtifactStrategy.MergeBaseBeforePrAsync(
+            this.git, this.repo, "ws-pr-merge", branch, "main",
+            (_, _) => throw new InvalidOperationException("the resolver gave up"),
+            logger: null,
+            CancellationToken.None);
+        Assert.False(unresolved!.Merged);
+        Assert.Equal(new[] { "list.txt" }, unresolved.ConflictedFiles);
+        var (_, after, _) = await CaptureAsync(workspace, "git", "rev-parse", "HEAD");
+        Assert.Equal(before.Trim(), after.Trim());
+    }
+
     [Fact]
     public async Task Nothing_Is_Merged_Without_A_Repo_Or_A_Branch()
     {

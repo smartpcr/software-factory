@@ -6255,6 +6255,45 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     }
 
     /// <summary>
+    /// Merges the current <c>origin/{baseBranch}</c> into a passed stage's
+    /// branch before its PR opens. A conflict is settled by
+    /// <paramref name="resolve"/> (the resolver the PR merge uses), never by
+    /// keeping the branch's side. When it cannot be settled the branch is left
+    /// as it was: the PR opens in conflict, and the PR merge resolves it or
+    /// stalls the stage.
+    /// <para>
+    /// Observed 2026-12-31 on harness:DSH-M5 stage 9.1 (Inspector and Host
+    /// Profiles): this merge ran with <c>force: true</c>, so git retried it
+    /// with <c>-X ours</c>. Stage 9.4 had merged 97 minutes earlier and had
+    /// added its component to the same list in builtin.go; the merge dropped
+    /// that entry, its import and the test line that names it, with no event.
+    /// The feature 9.4 had delivered no longer started, and only the PR
+    /// reviewer noticed. Parallel stages all add to that list, to the message
+    /// catalogues and to the same evidence records.
+    /// </para>
+    /// </summary>
+    /// <returns>The outcome, or null when there is no repo, branch or base to merge.</returns>
+    internal static async Task<PreMergeBaseMerge?> MergeBaseBeforePrAsync(
+        IStoryGitOps git,
+        RepoRow? repo,
+        string workstreamId,
+        string branch,
+        string baseBranch,
+        Func<IReadOnlyList<ConflictedFile>, CancellationToken, Task<IReadOnlyDictionary<string, string>>> resolve,
+        ILogger? logger,
+        CancellationToken ct)
+    {
+        var merged = await MergeBaseBeforePreMergeGateAsync(git, repo, workstreamId, branch, baseBranch, logger, ct);
+        return merged switch
+        {
+            null => null,
+            true => new PreMergeBaseMerge(true, Array.Empty<string>(), null),
+            false => await ResolveBaseConflictBeforePreMergeGateAsync(
+                git, repo, workstreamId, branch, baseBranch, resolve, logger, ct),
+        };
+    }
+
+    /// <summary>
     /// Merges the current <c>origin/{baseBranch}</c> into a branch that
     /// conflicts with it, before the branch's pre-merge gates:
     /// <paramref name="resolve"/> settles the conflicted files (the resolver
