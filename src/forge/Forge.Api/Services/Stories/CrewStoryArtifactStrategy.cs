@@ -2035,17 +2035,20 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                 // path + TRX tag so attempt 1's evidence is preserved.
                 //
                 // Exception to the half-budget ceiling: when attempt 1's failure
-                // is fully explained by named tests (FailedTests), it is retried
+                // comes from named tests (RetryableTestFailure), it is retried
                 // however long it took, because only a second attempt can show
                 // whether any of those tests fails again (IsUnrepeatedTestFailure).
                 // Without it a long suite never got the flake rule: harness:DSH-M5
                 // stage 1.1's 27-minute pre-merge run failed 13 load-sensitive
                 // tests and went straight to the review-fix agent (2026-12-08).
-                // A real break still fails, after both attempts.
+                // A real break still fails, after both attempts. A test that
+                // panics counts too: stage 7.3's gates of 25 and 33 minutes on
+                // 2026-12-26 failed only on tests in packages it does not
+                // change, some by a panic, and got no second attempt.
                 var retryBudgetCeiling = TimeSpan.FromTicks(
                     (testTimeout ?? StoryBuildRunner.DefaultTimeout).Ticks / 2);
                 if (t is { Success: false, TimedOut: false }
-                    && (t.Duration < retryBudgetCeiling || t.FailedTests is { Count: > 0 }))
+                    && (t.Duration < retryBudgetCeiling || t.FailedTests is { Count: > 0 } || t.RetryableTestFailure))
                 {
                     var (retryLogPath, retryLogRel) = GateLogPaths.For(workspace, "test-retry", iter);
                     var retryLogUrl = BuildLogUrl(workItemId, retryLogRel);
@@ -2089,6 +2092,8 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
                             reason = "both attempts failed, but no test failed in both; treated as flaky, not a regression",
                             attempt1FailedTests = t.FailedTests,
                             attempt2FailedTests = t2.FailedTests,
+                            attempt1FailedPackages = t.FailedPackages,
+                            attempt2FailedPackages = t2.FailedPackages,
                             attempt1LogUrl = testLogUrl,
                             attempt1ErrorSummary = t.ErrorSummary,
                             attempt2LogUrl = retryLogUrl,
@@ -2378,21 +2383,28 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
 
     /// <summary>
     /// True when both test attempts failed only on named tests and no test
-    /// failed in both, so neither failure reproduced. False whenever either
-    /// attempt's failure is not fully explained by named tests
-    /// (<see cref="StoryBuildResult.FailedTests"/> is null: a timeout, a build
-    /// failure, a panic or aborted run, an unparsed failure), so those still
-    /// fail the gate as before.
+    /// failed in both, so neither failure reproduced. A Go panic hides the tests
+    /// its package never ran, so when an attempt panicked the two are compared by
+    /// package: if no package failed in both, every package ran to its end and
+    /// passed in at least one attempt. Without that a panic in one package made
+    /// Forge ignore the whole first attempt (harness:DSH-M5 stage 7.3,
+    /// 2026-12-28: three packages failed in the first attempt, one by a panic,
+    /// only a fourth failed in the second, and the gate stopped the stage). False
+    /// for a timeout, a build failure, an aborted run or an unparsed failure, so
+    /// those still fail the gate.
     /// </summary>
     internal static bool IsUnrepeatedTestFailure(StoryBuildResult attempt1, StoryBuildResult attempt2)
     {
         if (attempt1.Success || attempt2.Success || attempt1.TimedOut || attempt2.TimedOut) return false;
-        if (attempt1.FailedTests is not { Count: > 0 } first || attempt2.FailedTests is not { Count: > 0 } second)
+        if (attempt1.FailedTests is { Count: > 0 } first && attempt2.FailedTests is { Count: > 0 } second)
         {
-            return false;
+            return !first.Intersect(second, StringComparer.Ordinal).Any();
         }
 
-        return !first.Intersect(second, StringComparer.Ordinal).Any();
+        return attempt1.RetryableTestFailure && attempt2.RetryableTestFailure
+            && attempt1.FailedPackages is { Count: > 0 } firstPackages
+            && attempt2.FailedPackages is { Count: > 0 } secondPackages
+            && !firstPackages.Intersect(secondPackages, StringComparer.Ordinal).Any();
     }
 
     /// <summary>

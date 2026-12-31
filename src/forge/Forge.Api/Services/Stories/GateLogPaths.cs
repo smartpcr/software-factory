@@ -546,6 +546,20 @@ public static class GateLogPaths
         return results;
     }
 
+    /// <summary>
+    /// The import paths of every package whose tests ran and failed in
+    /// <c>go test</c> output, a panicked package included: go test prints
+    /// <c>FAIL\t&lt;import path&gt;\t&lt;dur&gt;</c> for each. Unlike the rows of
+    /// <see cref="ParseGoTestFailuresFromText"/>, a test name or panic message
+    /// that two packages share never hides one of them.
+    /// </summary>
+    public static IReadOnlyList<string> FailedGoPackages(IEnumerable<string> lines) =>
+        lines.Select(l => GoPackageSummaryLine.Match(l))
+            .Where(m => m.Success)
+            .Select(m => m.Groups[1].Value)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
     // `--- FAIL: TestName (0.00s)` — Go per-test failure header. Group 1 is the
     // test name (incl. `Parent/Sub` subtest paths), group 2 the duration body.
     private static readonly Regex GoTestFailedLine = new(

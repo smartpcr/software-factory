@@ -725,6 +725,10 @@ public static class StoryBuildRunner
         // error ends the package's run, and an aborted dotnet test host ends
         // its project's run. Its named failures are then not the whole story.
         var runAborted = false;
+        // The part of runAborted that is not a Go panic. A panic ends one
+        // package and go test runs the others, so it does not rule out a second
+        // attempt (IsRetryableTestFailure); a crash does.
+        var runCrashed = false;
         var dotnetFailLines = !isGoCmd && IsDotnetTestCommand(buildCommand)
             ? new List<string>(DotnetFailCaptureLimit)
             : null;
@@ -758,6 +762,7 @@ public static class StoryBuildRunner
                     if (IsAbortedRunLine(line))
                     {
                         runAborted = true;
+                        runCrashed |= !line.StartsWith("panic:", StringComparison.Ordinal);
                     }
                     if (goFailLines is not null
                         && ShouldCaptureGoFailLine(line, ref goInFailContext)
@@ -908,6 +913,8 @@ public static class StoryBuildRunner
         var trxRelPaths = (IReadOnlyList<string>?)null;
         IReadOnlyList<string>? failedTests = null;
         IReadOnlyList<string>? failedTestDirs = null;
+        IReadOnlyList<string>? failedPackages = null;
+        var retryableTestFailure = false;
         if (collectTestFailures && proc.ExitCode != 0)
         {
             var trxFailures = new List<GateLogPaths.TrxFailure>();
@@ -978,14 +985,18 @@ public static class StoryBuildRunner
                 }
             }
 
-            failedTests = CompleteFailedTests(
-                trxFailures,
-                complete: trxComplete
-                    && !runAborted
-                    && errorCount == 0
-                    && (goFailLines is null || goFailLines.Count < GoFailCaptureLimit)
-                    && (dotnetFailLines is null || dotnetFailLines.Count < DotnetFailCaptureLimit));
+            var captureComplete = trxComplete
+                && errorCount == 0
+                && (goFailLines is null || goFailLines.Count < GoFailCaptureLimit)
+                && (dotnetFailLines is null || dotnetFailLines.Count < DotnetFailCaptureLimit);
+            failedTests = CompleteFailedTests(trxFailures, complete: captureComplete && !runAborted);
+            retryableTestFailure = IsRetryableTestFailure(trxFailures, complete: captureComplete && !runCrashed);
             failedTestDirs = failedTests is null ? null : FailedTestDirs(trxFailures, workspace, isGoCmd);
+            if (retryableTestFailure && goFailLines is not null
+                && GateLogPaths.FailedGoPackages(goFailLines) is { Count: > 0 } packages)
+            {
+                failedPackages = packages;
+            }
 
             if (trxFailures.Count > 0)
             {
@@ -1018,6 +1029,8 @@ public static class StoryBuildRunner
             NothingToTest = goNothingToTest,
             FailedTests = failedTests,
             FailedTestDirs = failedTestDirs,
+            FailedPackages = failedPackages,
+            RetryableTestFailure = retryableTestFailure,
         };
     }
 
@@ -1109,6 +1122,25 @@ public static class StoryBuildRunner
         if (!complete || failures.Count == 0 || failures.Count >= 50) return null;
         if (failures.Any(f => !f.IsTest || string.IsNullOrWhiteSpace(f.TestName))) return null;
         return failures.Select(f => f.TestName.Trim()).Distinct(StringComparer.Ordinal).ToList();
+    }
+
+    /// <summary>
+    /// True when a second attempt can tell a flake from a regression: at least
+    /// one named test failed, and every row that names no test is a Go panic.
+    /// Wider than <see cref="CompleteFailedTests"/> on purpose. A panic hides
+    /// the tests its package never ran, so the failed tests' names cannot excuse
+    /// it; only the other attempt passing that whole package can
+    /// (<see cref="StoryBuildResult.FailedPackages"/>). False for go test's own time-out panic, a package that
+    /// failed to build, or when <paramref name="complete"/> is false.
+    /// </summary>
+    internal static bool IsRetryableTestFailure(
+        IReadOnlyList<GateLogPaths.TrxFailure> failures, bool complete)
+    {
+        if (!complete || failures.Count >= 50) return false;
+        return failures.Any(f => f.IsTest && !string.IsNullOrWhiteSpace(f.TestName))
+            && failures.Where(f => !f.IsTest).All(f =>
+                f.TestName == "panic"
+                && f.Message?.StartsWith("panic: test timed out", StringComparison.Ordinal) != true);
     }
 
     /// <summary>
@@ -1316,6 +1348,8 @@ public static class StoryBuildRunner
         List<string>? failedTests = new();
         // Their folders, relative to the workspace (module folder + package folder).
         List<string>? failedTestDirs = new();
+        List<string>? failedPackages = new();
+        var retryableTestFailure = true;
 
         for (var i = 0; i < moduleRelDirs.Count; i++)
         {
@@ -1389,6 +1423,9 @@ public static class StoryBuildRunner
             {
                 combinedSuccess = false;
                 if (firstNonZeroExit == 0) firstNonZeroExit = r.ExitCode;
+                retryableTestFailure &= r.RetryableTestFailure;
+                if (r.FailedPackages is null) failedPackages = null;
+                else failedPackages?.AddRange(r.FailedPackages);
                 if (r.FailedTests is null || r.TimedOut) failedTests = null;
                 else failedTests?.AddRange(r.FailedTests);
                 if (r.FailedTestDirs is null) failedTestDirs = null;
@@ -1421,6 +1458,10 @@ public static class StoryBuildRunner
             FailedTestDirs = combinedSuccess || anyTimedOut || failedTests is not { Count: > 0 } || failedTestDirs is not { Count: > 0 }
                 ? null
                 : failedTestDirs.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+            FailedPackages = combinedSuccess || anyTimedOut || !retryableTestFailure || failedPackages is not { Count: > 0 }
+                ? null
+                : failedPackages.Distinct(StringComparer.Ordinal).ToList(),
+            RetryableTestFailure = !combinedSuccess && !anyTimedOut && retryableTestFailure,
         };
     }
 
@@ -1481,6 +1522,22 @@ public sealed record StoryBuildResult(
     /// retry compares the two attempts' lists.
     /// </summary>
     public IReadOnlyList<string>? FailedTests { get; init; }
+
+    /// <summary>
+    /// True when the failure is worth a second attempt however long the first
+    /// took (see <see cref="StoryBuildRunner.IsRetryableTestFailure"/>): named
+    /// tests failed, and nothing else went wrong but a Go panic. It only allows
+    /// the retry; <see cref="FailedTests"/> or <see cref="FailedPackages"/>
+    /// decides whether a second failure repeats the first.
+    /// </summary>
+    public bool RetryableTestFailure { get; init; }
+
+    /// <summary>
+    /// The import paths of every Go package that failed, a panicked one
+    /// included, set only when <see cref="RetryableTestFailure"/> is. A package
+    /// not listed ran all its tests and passed.
+    /// </summary>
+    public IReadOnlyList<string>? FailedPackages { get; init; }
 
     /// <summary>
     /// The folders (relative to the run's workspace, forward slashes) holding

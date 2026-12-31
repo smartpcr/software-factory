@@ -95,6 +95,94 @@ public sealed class TestGateFlakeToleranceTests
         Assert.Null(StoryBuildRunner.CompleteFailedTests(failures, complete: true));
     }
 
+    /// <summary>
+    /// harness:DSH-M5 stage 7.3, iteration 42 (2026-12-26): three load-sensitive
+    /// tests failed after 25 minutes, one with a panic, and the gate got no
+    /// second attempt.
+    /// </summary>
+    [Fact]
+    public void A_named_test_that_panics_is_retried_but_not_excused_by_test_name()
+    {
+        var failures = GateLogPaths.ParseGoTestFailuresFromText(
+            "--- FAIL: TestOutputPastTheRingIsSpilled (7.35s)\n"
+            + "FAIL\tgithub.com/x/world/shellexec/tools\t202.811s\n"
+            + "--- FAIL: TestWorkspaceWriteUnderTheRealBackend (70.78s)\n"
+            + "panic: worktree/git-failed: git worktree: sandbox/launch-failed: wait for the stage: context deadline exceeded [recovered, repanicked]\n"
+            + "FAIL\tgithub.com/x/x/worktree\t71.583s\n");
+
+        Assert.True(StoryBuildRunner.IsRetryableTestFailure(failures, complete: true));
+        Assert.Null(StoryBuildRunner.CompleteFailedTests(failures, complete: true));
+    }
+
+    // The two attempts of stage 7.3's pre-merge gate on 2026-12-28 at 4:00 AM.
+    private const string PanickedAttempt =
+        "--- FAIL: TestComponentGrantsWithDatabaseProvidedAfterLoad (9.85s)\n"
+        + "FAIL\nFAIL\tgithub.com/x/world/sandbox/local\t69.893s\n"
+        + "--- FAIL: TestRunTellsTheOutcomesApart (16.02s)\n"
+        + "    --- FAIL: TestRunTellsTheOutcomesApart/deadline (5.62s)\n"
+        + "FAIL\nFAIL\tgithub.com/x/world/subprocess\t142.345s\n"
+        + "--- FAIL: TestWorkspaceWriteUnderTheRealBackend (51.72s)\n"
+        + "panic: worktree/git-failed: git config: sandbox/launch-failed: wait for the stage: context deadline exceeded [recovered, repanicked]\n"
+        + "FAIL\tgithub.com/x/x/worktree\t52.027s\nFAIL\n";
+
+    private const string OtherPackageAttempt =
+        "--- FAIL: TestReplaceNeverExposesPartialFile (35.46s)\n"
+        + "FAIL\nFAIL\tgithub.com/x/util/fsx\t56.974s\nFAIL\n";
+
+    [Fact]
+    public void A_panic_is_tolerated_when_no_package_failed_in_both_attempts()
+    {
+        var panicked = GoRun(PanickedAttempt);
+        var other = GoRun(OtherPackageAttempt);
+
+        Assert.Null(panicked.FailedTests);
+        Assert.Equal(3, panicked.FailedPackages!.Count);
+        Assert.True(CrewStoryArtifactStrategy.IsUnrepeatedTestFailure(panicked, other));
+        Assert.True(CrewStoryArtifactStrategy.IsUnrepeatedTestFailure(other, panicked));
+    }
+
+    [Fact]
+    public void A_panicked_package_that_fails_again_blocks_even_on_another_test()
+    {
+        var panicked = GoRun(PanickedAttempt);
+        var again = GoRun("--- FAIL: TestHiddenByThePanic (0.10s)\nFAIL\nFAIL\tgithub.com/x/x/worktree\t3.1s\n");
+
+        Assert.False(CrewStoryArtifactStrategy.IsUnrepeatedTestFailure(panicked, again));
+        Assert.False(CrewStoryArtifactStrategy.IsUnrepeatedTestFailure(panicked, panicked));
+    }
+
+    [Theory]
+    [InlineData("--- FAIL: TestA (0.01s)\npanic: test timed out after 30m0s\nFAIL\tgithub.com/x/y\t1800.1s\n")]
+    [InlineData("--- FAIL: TestA (0.01s)\nFAIL\tgithub.com/x/y\t0.5s\nFAIL\tgithub.com/x/z [build failed]\n")]
+    public void A_test_time_out_or_build_failure_is_never_tolerated(string goOutput)
+    {
+        Assert.False(CrewStoryArtifactStrategy.IsUnrepeatedTestFailure(GoRun(goOutput), GoRun(OtherPackageAttempt)));
+        Assert.False(CrewStoryArtifactStrategy.IsUnrepeatedTestFailure(GoRun(OtherPackageAttempt), GoRun(goOutput)));
+    }
+
+    [Fact]
+    public void A_package_is_listed_even_when_its_test_name_repeats_another_packages()
+    {
+        var packages = GateLogPaths.FailedGoPackages(
+            "--- FAIL: TestSame (0.01s)\nFAIL\tgithub.com/x/a\t0.5s\n--- FAIL: TestSame (0.01s)\nFAIL\tgithub.com/x/b\t0.5s\nFAIL\n".Split('\n'));
+
+        Assert.Equal(new[] { "github.com/x/a", "github.com/x/b" }, packages);
+    }
+
+    [Theory]
+    [InlineData("--- FAIL: TestA (0.01s)\nFAIL\tgithub.com/x/y\t0.5s\n", true, true)]
+    [InlineData("--- FAIL: TestA (0.01s)\nFAIL\tgithub.com/x/y\t0.5s\n", false, false)]
+    [InlineData("--- FAIL: TestA (0.01s)\npanic: test timed out after 30m0s\n", true, false)]
+    [InlineData("--- FAIL: TestA (0.01s)\nFAIL\tgithub.com/x/y [build failed]\n", true, false)]
+    [InlineData("panic: runtime error: index out of range\nFAIL\tgithub.com/x/y\t0.5s\n", true, false)]
+    [InlineData("", true, false)]
+    public void Only_named_test_failures_are_retryable(string goOutput, bool complete, bool expected)
+    {
+        var failures = GateLogPaths.ParseGoTestFailuresFromText(goOutput);
+
+        Assert.Equal(expected, StoryBuildRunner.IsRetryableTestFailure(failures, complete));
+    }
+
     [Fact]
     public void CompleteFailedTests_names_each_test_once_when_the_run_is_fully_explained()
     {
@@ -234,6 +322,19 @@ public sealed class TestGateFlakeToleranceTests
         Assert.False(CrewStoryArtifactStrategy.FailuresOutsideChange(null, new[] { "a/b.go" }));
         Assert.False(CrewStoryArtifactStrategy.FailuresOutsideChange(new[] { string.Empty }, new[] { "a/b.go" }));
         Assert.False(CrewStoryArtifactStrategy.FailuresOutsideChange(new[] { "x/y" }, Array.Empty<string>()));
+    }
+
+    // A failed result as RunBuildAsync builds it from go test's output.
+    private static StoryBuildResult GoRun(string goOutput)
+    {
+        var rows = GateLogPaths.ParseGoTestFailuresFromText(goOutput);
+        var lines = goOutput.Split('\n');
+        var retryable = StoryBuildRunner.IsRetryableTestFailure(rows, complete: true);
+        return Failed(StoryBuildRunner.CompleteFailedTests(rows, complete: !lines.Any(StoryBuildRunner.IsAbortedRunLine))) with
+        {
+            RetryableTestFailure = retryable,
+            FailedPackages = retryable ? GateLogPaths.FailedGoPackages(lines) : null,
+        };
     }
 
     private static IReadOnlyList<string>? Names(string goOutput) =>
