@@ -2262,7 +2262,11 @@ public sealed class DeliverableLoop : IDeliverableLoop
                 // Repeating items are not a loop while the stage waits on work
                 // it declared or still works down its list (ConvergenceWaiver).
                 var waiver = recurs
-                    ? ConvergenceWaiver(reviewsSinceRecovery, gen.HeldOnBackgroundWork, request.PlanGapsInsteadOfQuestions)
+                    ? ConvergenceWaiver(
+                        reviewsSinceRecovery,
+                        gen.HeldOnBackgroundWork,
+                        request.PlanGapsInsteadOfQuestions,
+                        await SloppyDetector.HeldIterationsAsync(this.db, request.WorkItemId, ct))
                     : null;
                 if (waiver is not null)
                 {
@@ -2725,7 +2729,7 @@ public sealed class DeliverableLoop : IDeliverableLoop
     internal static (bool looping, IReadOnlyList<string> recurringTopics) DetectConvergenceLoop(
         IReadOnlyList<(int Iter, int Score, string Verdict, string Notes)> chain)
     {
-        const int WindowSize = 4;
+        const int WindowSize = ConvergenceWindow;
         const int MinRecurringItems = 2;
         const int MinPriorIterMatches = 2;
         const double SimilarityThreshold = 0.55;
@@ -2834,9 +2838,16 @@ public sealed class DeliverableLoop : IDeliverableLoop
         return chain;
     }
 
+    /// <summary>How many of the latest reviews <see cref="DetectConvergenceLoop"/> compares.</summary>
+    internal const int ConvergenceWindow = 4;
+
     /// <summary><see cref="ConvergenceWaiver"/>: Forge held the iteration on
     /// background work the generator declared.</summary>
     internal const string WaiverBackgroundWait = "background-wait";
+
+    /// <summary><see cref="ConvergenceWaiver"/>: Forge held one of the other
+    /// reviewed iterations on background work the generator declared.</summary>
+    internal const string WaiverRecentBackgroundWait = "recent-background-wait";
 
     /// <summary><see cref="ConvergenceWaiver"/>: the stage is still working
     /// down its list (<see cref="LeadItemMoved"/>).</summary>
@@ -2857,6 +2868,13 @@ public sealed class DeliverableLoop : IDeliverableLoop
     ///   (<see cref="GeneratorRunOutput.HeldOnBackgroundWork"/>). The stage
     ///   waited, by declaration and under that declaration's limit; nothing on
     ///   its list could close meanwhile.</item>
+    ///   <item><see cref="WaiverRecentBackgroundWait"/>: Forge held one of the
+    ///   other iterations the detector compares
+    ///   (<see cref="ConvergenceWindow"/>, <paramref name="heldIterations"/>).
+    ///   A repeat counts as a loop only when the pair had that many iterations
+    ///   in a row to work in. Between two holds a stage that queues for a lane
+    ///   has short iterations that cannot be held: the lane is free but it is
+    ///   another stage's turn, so there is no running job to declare.</item>
     ///   <item><see cref="WaiverLeadItemMoved"/>: implementation work only
     ///   (<paramref name="orderedSteps"/>), where the generator takes the list
     ///   from the top: the first item changed since the earlier reviews
@@ -2873,13 +2891,27 @@ public sealed class DeliverableLoop : IDeliverableLoop
     /// 147 and 128 minutes). Stage 3.13 was stalled at iteration 36 after
     /// closing its first item in each of the three reviews before, with the
     /// two lane steps and the filing behind them on every list.</para>
+    ///
+    /// <para>Stage 7.3 of the same story was stalled that way twice: on
+    /// 2026-12-26 Forge held iteration 29 for 65 minutes on another stage's
+    /// lane, the lane came free at 1:03 AM, iterations 30 to 32 were each
+    /// refused within 11 minutes because it was another ticket's turn, and the
+    /// fourth equal review stopped the stage; iterations 13 to 16 on 2026-12-25
+    /// (13 and 15 held) ended the same way.</para>
     /// </summary>
     internal static string? ConvergenceWaiver(
         IReadOnlyList<(int Iter, int Score, string Verdict, string Notes)> chain,
         bool heldOnBackgroundWork,
-        bool orderedSteps)
+        bool orderedSteps,
+        IReadOnlySet<int>? heldIterations = null)
     {
         if (heldOnBackgroundWork) return WaiverBackgroundWait;
+        if (heldIterations is not null
+            && chain.Skip(Math.Max(0, chain.Count - ConvergenceWindow)).Any(c => heldIterations.Contains(c.Iter)))
+        {
+            return WaiverRecentBackgroundWait;
+        }
+
         if (orderedSteps && LeadItemMoved(chain)) return WaiverLeadItemMoved;
         return null;
     }

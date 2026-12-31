@@ -186,6 +186,36 @@ public class ConvergenceWaiverTests
             DeliverableLoop.ConvergenceWaiver(chain, heldOnBackgroundWork: true, orderedSteps: true));
     }
 
+    // Stage 7.3, 2026-12-26: iteration 29 was held on another stage's lane;
+    // 30 to 32 were refused because it was another ticket's turn.
+    [Fact]
+    public void ShortIterationsAfterAHold_AreNotALoop_UntilAFullWindowWithoutOne()
+    {
+        var chain = Enumerable.Range(29, 4).Select(i => Review(i, RetryWindowsA + LaterSteps)).ToList();
+        var held = new HashSet<int> { 25, 26, 28, 29 };
+
+        Assert.True(DeliverableLoop.DetectConvergenceLoop(chain).looping);
+        Assert.Equal(
+            DeliverableLoop.WaiverRecentBackgroundWait,
+            DeliverableLoop.ConvergenceWaiver(chain, heldOnBackgroundWork: false, orderedSteps: true, held));
+
+        chain.Add(Review(33, RetryWindowsA + LaterSteps));
+        Assert.True(DeliverableLoop.DetectConvergenceLoop(chain).looping);
+        Assert.Null(DeliverableLoop.ConvergenceWaiver(chain, heldOnBackgroundWork: false, orderedSteps: true, held));
+    }
+
+    [Fact]
+    public async Task TheLoop_ReadsTheIterationsForgeHeld_FromTheTranscript()
+    {
+        var afterHold = await RunRepeatingLoopAsync("wi-waiver-after-hold", heldFromIteration: int.MaxValue, holdEventIteration: 1);
+        var windowPassed = await RunRepeatingLoopAsync(
+            "wi-waiver-window-passed", heldFromIteration: int.MaxValue, holdEventIteration: 1, maxIterations: 5);
+
+        Assert.NotEqual("stalled-no-convergence", afterHold.FinalVerdict);
+        Assert.Equal("stalled-no-convergence", windowPassed.FinalVerdict);
+        Assert.Equal(5, windowPassed.Iterations);
+    }
+
     [Fact]
     public async Task TheLoop_StallsARepeatingList_UnlessForgeHeldTheIterationOnDeclaredWork()
     {
@@ -197,7 +227,8 @@ public class ConvergenceWaiverTests
         Assert.NotEqual("stalled-no-convergence", waiting.FinalVerdict);
     }
 
-    private static async Task<DeliverableLoopResult> RunRepeatingLoopAsync(string workItemId, int heldFromIteration)
+    private static async Task<DeliverableLoopResult> RunRepeatingLoopAsync(
+        string workItemId, int heldFromIteration, int? holdEventIteration = null, int maxIterations = 4)
     {
         var f = new ForgeWebApplicationFactory();
         try
@@ -220,6 +251,17 @@ public class ConvergenceWaiverTests
                 CreatedAt = DateTimeOffset.UtcNow,
                 UpdatedAt = DateTimeOffset.UtcNow,
             });
+            if (holdEventIteration is { } heldIteration)
+            {
+                db.TaskTranscriptEvents.Add(new TaskTranscriptEventRow
+                {
+                    WorkItemId = workItemId,
+                    Kind = SloppyDetector.BackgroundHoldKind,
+                    PayloadJson = JsonSerializer.Serialize(new { iter = heldIteration }),
+                    At = DateTimeOffset.UtcNow,
+                });
+            }
+
             await control.SaveChangesAsync();
             await db.SaveChangesAsync();
 
@@ -235,7 +277,7 @@ public class ConvergenceWaiverTests
                         "queued for the lane", 0.1m, HeldOnBackgroundWork: iters >= heldFromIteration));
                 },
                 Evaluator: (_, _, _) => Task.FromResult(new EvaluatorRunOutput(EvalJson(89, notes), 0.2m)),
-                MaxIterations: 4,
+                MaxIterations: maxIterations,
                 OnIterationCommit: (_, _, _) => Task.FromResult<IterCommitInfo?>(new IterCommitInfo(
                     CommitSha: "abc123",
                     CommitMessage: "iter",
