@@ -6955,7 +6955,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         // dispatch fixes. The ReadAllFiles filter + commit-time scrub remain the
         // build-artifact guard for those ecosystems.
         var ecoLower = (inputs.Ecosystem ?? string.Empty).ToLowerInvariant();
-        var usesDotnetHarness = ecoLower is not ("go" or "rust" or "python" or "node" or "maven");
+        var usesDotnetHarness = UsesDotnetHarness(ecoLower);
         if (usesDotnetHarness)
         {
             var includeBase = this.e2eBaseEmittedForSpawn.TryAdd(spawn.Id, 0);
@@ -7246,7 +7246,14 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// ends (see <see cref="BackgroundWait"/>). Shared by the impl and qa-e2e
     /// generator briefs.
     /// </summary>
-    internal static readonly string BackgroundWaitSection = $$"""
+    internal static readonly string BackgroundWaitSection = BuildBackgroundWaitSection(dotnet: true);
+
+    /// <summary>
+    /// <see cref="BackgroundWaitSection"/>, with the .NET core limits only when
+    /// <paramref name="dotnet"/>: the qa-e2e brief for a repo with another test
+    /// harness never mentions `dotnet test`, so its agent does not scaffold .NET.
+    /// </summary>
+    internal static string BuildBackgroundWaitSection(bool dotnet) => $$"""
         ## Waiting on long background work
         When you start work that runs longer than your turn (a harness-gate
         lane, a long build or test run) and have nothing else to change
@@ -7301,15 +7308,22 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         their per-package timeouts. Set these in the lane's environment
         before it starts, inside WSL too (Windows variables do not reach
         it): `GOFLAGS=-p={{LaneCores}}`, `GOMAXPROCS={{LaneCores}}`,
-        `CARGO_BUILD_JOBS={{LaneCores}}`, `RUST_TEST_THREADS={{LaneCores}}`,
-        and pass `-maxcpucount:{{LaneCores}}` to `dotnet build` and
-        `-- RunConfiguration.MaxCpuCount={{LaneCores}}` to `dotnet test`.
+        `CARGO_BUILD_JOBS={{LaneCores}}`, `RUST_TEST_THREADS={{LaneCores}}`{{(dotnet ? DotnetLaneLimits : string.Empty)}}.
         On Windows also pin the runner to that many cores right after
         starting it, before it starts the lane:
         `$p = Start-Process ... -PassThru; $p.ProcessorAffinity = {{LaneAffinityMask}}`
         (the processes it starts inherit the mask). Log the limit the
         runner applied.
         """;
+
+    /// <summary>True when the qa-e2e suite is a .NET one: every ecosystem without
+    /// a harness of its own in <see cref="BuildQaE2eGeneratorTask"/>.</summary>
+    private static bool UsesDotnetHarness(string? ecosystem) =>
+        (ecosystem ?? string.Empty).ToLowerInvariant() is not ("go" or "rust" or "python" or "node" or "maven");
+
+    private static string DotnetLaneLimits =>
+        $",\nand pass `-maxcpucount:{LaneCores}` to `dotnet build` and\n"
+        + $"`-- RunConfiguration.MaxCpuCount={LaneCores}` to `dotnet test`";
 
     /// <summary>
     /// How many cores a lane may use: half the machine, at least 2. A lane's tools
@@ -7430,7 +7444,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         }
         else
         {
-            sb.AppendLine().AppendLine(BackgroundWaitSection);
+            sb.AppendLine().AppendLine(BuildBackgroundWaitSection(UsesDotnetHarness(inputs.Ecosystem)));
         }
 
         if (inputs.UseBddPattern)

@@ -131,6 +131,11 @@ public sealed class LaneIndependenceTests
         Assert.Contains($"GOMAXPROCS={cores}", words);
         Assert.Contains($"CARGO_BUILD_JOBS={cores}", words);
         Assert.Contains($"$p.ProcessorAffinity = {CrewStoryArtifactStrategy.LaneAffinityMask}", words);
+        Assert.Contains($"`RUST_TEST_THREADS={cores}`, and pass `-maxcpucount:{cores}` to `dotnet build` and `-- RunConfiguration.MaxCpuCount={cores}` to `dotnet test`. On Windows", words);
+
+        var other = string.Join(' ', CrewStoryArtifactStrategy.BuildBackgroundWaitSection(dotnet: false).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        Assert.Contains($"`RUST_TEST_THREADS={cores}`. On Windows", other);
+        Assert.DoesNotContain("`dotnet ", other);
     }
 
     private static void DeclareRunningLanes(string workspace)
