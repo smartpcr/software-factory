@@ -43,7 +43,7 @@ public class QaE2eStagePassGateTests
     {
         var command = CrewStoryArtifactStrategy.StageE2eGateCommand(Inputs("go"));
         const string Filter = "-run '^TestE2E_m5_entry_and_gate_scaffolding_m5_architecture_rules$'";
-        Assert.Equal($"go test -count=1 -tags e2e {Filter} ./...", command);
+        Assert.Equal($"go test -count=1 -timeout 30m -tags e2e {Filter} ./...", command);
 
         // The go.work gate narrows ./... to the package the diff touched and keeps the filter,
         // so sibling stages' scenarios in the same package do not run.
@@ -52,7 +52,7 @@ public class QaE2eStagePassGateTests
             "src/harness",
             new[] { "src/go", "src/harness", "tools/harness-gate" },
             new[] { "src/harness/test/e2e/harness-DSH-M5/m5_steps_test.go", "src/harness/test/e2e/harness-DSH-M5/m5.feature" });
-        Assert.Equal($"go test -count=1 -tags e2e {Filter} ./test/e2e/harness-DSH-M5/...", scoped);
+        Assert.Equal($"go test -count=1 -timeout 30m -tags e2e {Filter} ./test/e2e/harness-DSH-M5/...", scoped);
     }
 
     [Theory]

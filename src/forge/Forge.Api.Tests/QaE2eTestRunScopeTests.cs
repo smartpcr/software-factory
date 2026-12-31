@@ -47,7 +47,7 @@ public class QaE2eTestRunScopeTests
         var inputs = Inputs("go");
         var gen = CrewStoryArtifactStrategy.BuildQaE2ePrompt(inputs, evaluator: false);
         var eval = CrewStoryArtifactStrategy.BuildQaE2ePrompt(inputs, evaluator: true);
-        const string Scoped = "go test -count=1 -tags e2e -run '^TestE2E_ui_and_release_candidate_acceptance_m4_closure_and_enabling_table$' ./test/e2e/harness-DSH-M4/";
+        const string Scoped = "go test -count=1 -timeout 30m -tags e2e -run '^TestE2E_ui_and_release_candidate_acceptance_m4_closure_and_enabling_table$' ./test/e2e/harness-DSH-M4/";
 
         foreach (var prompt in new[] { gen, eval })
         {

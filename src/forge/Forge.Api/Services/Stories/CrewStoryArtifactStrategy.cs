@@ -7297,7 +7297,7 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
         var stage = inputs.StageSlug.Replace('-', '_');
         return (inputs.Ecosystem ?? string.Empty).ToLowerInvariant() switch
         {
-            "go" => $"go test -count=1 -tags e2e -run '^TestE2E_{phase}_{stage}$' ./test/e2e/{storySafe}/ (from the module directory `<MOD>`)",
+            "go" => $"go test -count=1 -timeout 30m -tags e2e -run '^TestE2E_{phase}_{stage}$' ./test/e2e/{storySafe}/ (from the module directory `<MOD>`)",
             "rust" => $"cargo test --features e2e {phase}_{stage}",
             "python" => $"pytest -m e2e -k {phase}_{stage}",
             "node" => $"npm run test:e2e -- {inputs.PhaseSlug}/{inputs.StageSlug}",
@@ -7311,14 +7311,15 @@ public sealed class CrewStoryArtifactStrategy : IStoryArtifactStrategy
     /// runnable as is. <see cref="StageE2eRunCommand"/> names the module
     /// directory for the agent; the Go gate runs the command in each module the
     /// diff touched and narrows <c>./...</c> to the changed packages, keeping
-    /// the <c>-run</c> filter.
+    /// the <c>-run</c> filter. <c>-timeout 30m</c> replaces go test's 10-minute default, which
+    /// stops a suite with long browser runs (harness:DSH-M5 stage 22.16-e2e, 2026-12-29).
     /// </summary>
     internal static string StageE2eGateCommand(QaE2ePromptInputs inputs)
     {
         if (!string.Equals(inputs.Ecosystem, "go", StringComparison.OrdinalIgnoreCase)) return StageE2eRunCommand(inputs);
         var phase = inputs.PhaseSlug.Replace('-', '_');
         var stage = inputs.StageSlug.Replace('-', '_');
-        return $"go test -count=1 -tags e2e -run '^TestE2E_{phase}_{stage}$' ./...";
+        return $"go test -count=1 -timeout 30m -tags e2e -run '^TestE2E_{phase}_{stage}$' ./...";
     }
 
     /// <summary>
