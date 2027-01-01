@@ -1804,6 +1804,15 @@ public sealed class StorySpawnOrchestrator
 
         if (entry.PrId is null)
         {
+            // Parked for the operator's answers: nothing changes until they arrive, and
+            // answering starts the next run.
+            var waitingFor = await QuestionsHoldingParkedRevisionAsync(db, docId, ct);
+            if (waitingFor.Count > 0)
+            {
+                await this.HoldRevisionForAnswersAsync(control, db, hub, spawn.Id, fresh.LastError, waitingFor, "continues", ct);
+                return false;
+            }
+
             return await this.StartPlanRevisionRunAsync(control, db, hub, spawn, fresh, docId, docBranch, ct);
         }
 
@@ -1853,14 +1862,7 @@ public sealed class StorySpawnOrchestrator
         var unanswered = await PlanGaps.UnansweredQuestionsAsync(db, docId, latest!.Iter, ct);
         if (unanswered.Count > 0)
         {
-            var hold = $"{PlanGaps.SpawnNotePrefix}: the revised implementation-plan.md waits for your answer to "
-                + $"{unanswered.Count} question(s) before it merges: {string.Join(" | ", unanswered)}";
-            if (hold.Length > 1500) hold = hold[..1500].TrimEnd() + "…";
-            if (!string.Equals(fresh.LastError, hold, StringComparison.Ordinal))
-            {
-                await PersistLastErrorAsync(control, db, spawn.Id, hold, hub, ct);
-            }
-
+            await this.HoldRevisionForAnswersAsync(control, db, hub, spawn.Id, fresh.LastError, unanswered, "merges", ct);
             return false;
         }
 
@@ -2023,6 +2025,49 @@ public sealed class StorySpawnOrchestrator
 
         return string.Equals(latest.Verdict, "stalled-questions", StringComparison.OrdinalIgnoreCase)
             && (await PlanGaps.UnansweredQuestionsAsync(db, docId, latest.Iter, ct)).Count == 0;
+    }
+
+    /// <summary>
+    /// The unanswered questions, one text each, that hold a revision of the implementation
+    /// plan <paramref name="docId"/> whose last iteration parked for the operator's answers
+    /// (<c>stalled-questions</c>); empty when it did not park or every question is answered.
+    /// Counts what the loop's own gate counts (<see cref="DeliverableLoop.CountUnansweredQuestionsAsync"/>).
+    /// Without this check every tick started the parked revision again: hci:CSV-BENCH ran 87
+    /// iterations between 11:04 PM and 12:24 AM (2026-12-31) on two unanswered questions.
+    /// </summary>
+    internal static async Task<IReadOnlyList<string>> QuestionsHoldingParkedRevisionAsync(
+        ProductDbContext db, string docId, CancellationToken ct)
+    {
+        var latest = (await db.Deliverables.AsNoTracking()
+                .Where(d => d.WorkItemId == docId)
+                .Select(d => new { d.Verdict, d.CreatedAt })
+                .ToListAsync(ct))
+            .OrderByDescending(d => d.CreatedAt)
+            .FirstOrDefault();
+        if (!string.Equals(latest?.Verdict, "stalled-questions", StringComparison.OrdinalIgnoreCase))
+        {
+            return Array.Empty<string>();
+        }
+
+        return (await db.DeliverableQuestions.AsNoTracking().Where(q => q.WorkItemId == docId).ToListAsync(ct))
+            .GroupBy(q => q.ExternalId, StringComparer.OrdinalIgnoreCase)
+            .Where(g => g.All(q => string.IsNullOrEmpty(q.Answer)))
+            .Select(g => g.OrderByDescending(q => q.Id).First().Text)
+            .ToList();
+    }
+
+    /// <summary>Tells the operator, once, which questions the plan revision waits for before it <paramref name="then"/>.</summary>
+    private async Task HoldRevisionForAnswersAsync(
+        ControlDbContext control, ProductDbContext db, IHubContext<ForgeHub>? hub, string spawnId,
+        string? lastError, IReadOnlyList<string> questions, string then, CancellationToken ct)
+    {
+        var hold = $"{PlanGaps.SpawnNotePrefix}: the revised implementation-plan.md waits for your answer to "
+            + $"{questions.Count} question(s) before it {then}: {string.Join(" | ", questions)}";
+        if (hold.Length > 1500) hold = hold[..1500].TrimEnd() + "…";
+        if (!string.Equals(lastError, hold, StringComparison.Ordinal))
+        {
+            await PersistLastErrorAsync(control, db, spawnId, hold, hub, ct);
+        }
     }
 
     /// <summary>

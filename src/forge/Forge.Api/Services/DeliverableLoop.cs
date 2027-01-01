@@ -2255,6 +2255,7 @@ public sealed class DeliverableLoop : IDeliverableLoop
             // (see ReviewsSinceOperatorRecovery): a retried loop gets four
             // reviews of its own before it can be stopped again.
             var reviewsSinceRecovery = ReviewsSinceOperatorRecovery(priorChain);
+            var loopingOnQuestions = false;
             if (reviewsSinceRecovery.Count >= 4)
             {
                 var (recurs, recurringTopics) = DetectConvergenceLoop(reviewsSinceRecovery);
@@ -2280,8 +2281,13 @@ public sealed class DeliverableLoop : IDeliverableLoop
                     }, ct);
                 }
 
+                // The same items repeating while operator questions are unanswered is a wait
+                // for the operator, not a loop: park for the answers below. hci:CSV-BENCH's
+                // plan revision (2026-12-31) stalled here instead and was restarted 22 times
+                // while its two questions waited.
                 var looping = recurs && waiver is null;
-                if (looping)
+                loopingOnQuestions = looping && unansweredCount > 0;
+                if (looping && !loopingOnQuestions)
                 {
                     verdict = "stalled-no-convergence";
                     row.Verdict = verdict;
@@ -2354,15 +2360,18 @@ public sealed class DeliverableLoop : IDeliverableLoop
                 budgetWindowStartUtc,
                 workedScores,
                 ct);
-            if (sloppy.IsSloppy && unansweredCount > 0)
+            if ((sloppy.IsSloppy || loopingOnQuestions) && unansweredCount > 0)
             {
-                // A flat score while questions are unanswered means the loop is waiting
-                // on the operator, not stuck: park for answers instead of reassigning
-                // (the orchestrator soft-parks 'stalled-questions' and resumes once
-                // every question is answered or dismissed).
+                // A flat score or repeating items while questions are unanswered means the
+                // loop is waiting on the operator, not stuck: park for answers instead of
+                // reassigning or stalling (the orchestrator soft-parks 'stalled-questions'
+                // and resumes once every question is answered or dismissed).
+                var parkReason = sloppy.IsSloppy
+                    ? $"the score stayed flat ({sloppy.Reason})"
+                    : "the evaluator kept listing the same items";
                 verdict = "stalled-questions";
                 row.Verdict = verdict;
-                var parkNote = $"PARKED: the score stayed flat ({sloppy.Reason}) while {unansweredCount} operator question(s) are unanswered, so the loop is waiting on the operator rather than stuck. It resumes when the questions are answered or dismissed.";
+                var parkNote = $"PARKED: {parkReason} while {unansweredCount} operator question(s) are unanswered, so the loop is waiting on the operator rather than stuck. It resumes when the questions are answered or dismissed.";
                 row.Notes = string.IsNullOrEmpty(row.Notes) ? parkNote : row.Notes + "\n\n" + parkNote;
                 var parkedWi = await this.db.WorkItems.FirstOrDefaultAsync(w => w.Id == request.WorkItemId, ct);
                 if (parkedWi is not null)
@@ -2384,6 +2393,7 @@ public sealed class DeliverableLoop : IDeliverableLoop
                     score = lastScore.Score,
                     unansweredQuestions = unansweredCount,
                     suppressedSloppyReason = sloppy.Reason,
+                    reason = parkReason,
                 }, ct);
                 return new DeliverableLoopResult(verdict, iter, lastScore.Score, rowIds, totalCost);
             }
@@ -2809,10 +2819,10 @@ public sealed class DeliverableLoop : IDeliverableLoop
     /// <summary>
     /// The reviews written since the operator last recovered the work item
     /// (Retry, or any path through
-    /// <see cref="Stories.WorkstreamRecovery.SoftResetForResumeAsync"/>), or the
-    /// whole chain when it was never recovered. The recovery leaves a note on
-    /// the review it demoted, so the reviews after that one are the ones the
-    /// retried loop wrote itself.
+    /// <see cref="Stories.WorkstreamRecovery.SoftResetForResumeAsync"/>) or since it last
+    /// parked for the operator's answers, or the whole chain when neither happened.
+    /// The recovery leaves a note on the review it demoted, so the reviews after that
+    /// one are the ones the retried loop wrote itself.
     ///
     /// <para><see cref="DetectConvergenceLoop"/> is run on this list. A Retry
     /// keeps the whole chain, so on the full chain the review that tripped the
@@ -2829,7 +2839,8 @@ public sealed class DeliverableLoop : IDeliverableLoop
     {
         for (var i = chain.Count - 1; i >= 0; i--)
         {
-            if (HasOperatorRecoveryNote(chain[i].Notes))
+            if (HasOperatorRecoveryNote(chain[i].Notes)
+                || string.Equals(chain[i].Verdict, "stalled-questions", StringComparison.Ordinal))
             {
                 return chain.Skip(i + 1).ToList();
             }

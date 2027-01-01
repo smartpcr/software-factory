@@ -11,6 +11,7 @@ using Forge.Api.Auth;
 using Forge.Api.Persistence;
 using Forge.Api.Services;
 using Forge.Api.Services.Stories;
+using Forge.Api.Tests.Auth;
 using Forge.Api.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -380,6 +381,100 @@ public sealed class PlanRevisionRecoveryTests
         Assert.True(await StorySpawnOrchestrator.RevisionStoppedShortAsync(db, spawn, docId, iterating, default));
     }
 
+    /// <summary>
+    /// hci:CSV-BENCH, 2026-12-31: the plan revision asked two questions and the evaluator
+    /// listed them as open in every review. The loop stalled "no convergence" and each tick
+    /// started it again: 87 iterations in 80 minutes. It parks for the answers instead.
+    /// </summary>
+    [Fact]
+    public async Task Repeating_Items_With_An_Unanswered_Question_Park_For_Answers_Instead_Of_Stalling()
+    {
+        const string Asked = "plan-doc:spawn-asked:implementation-plan.md";
+        var (f, db, loop) = await SetupLoopAsync(Asked);
+        try
+        {
+            db.DeliverableQuestions.Add(Question(Asked, "controller-route", 1, DateTimeOffset.UtcNow));
+            await db.SaveChangesAsync();
+
+            var parked = await loop.RunAsync(RepeatingRequest(Asked), CancellationToken.None);
+            Assert.Equal("stalled-questions", parked.FinalVerdict);
+            Assert.Equal(4, parked.Iterations);
+            Assert.Equal(ExecutionStatuses.AwaitingAnswers, (await db.WorkItems.AsNoTracking().SingleAsync(w => w.Id == Asked)).ExecutionStatus);
+            Assert.Single(await StorySpawnOrchestrator.QuestionsHoldingParkedRevisionAsync(db, Asked, default));
+
+            // The reviews from before the answer do not stall the first iteration after it.
+            var question = await db.DeliverableQuestions.SingleAsync(q => q.WorkItemId == Asked);
+            question.Answer = "A";
+            question.AnsweredAt = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync();
+            Assert.Empty(await StorySpawnOrchestrator.QuestionsHoldingParkedRevisionAsync(db, Asked, default));
+            var resumed = await loop.RunAsync(RepeatingRequest(Asked), CancellationToken.None);
+            Assert.Equal("stalled-no-convergence", resumed.FinalVerdict);
+            Assert.Equal(8, resumed.Iterations);
+        }
+        finally { f.Dispose(); }
+    }
+
+    [Fact]
+    public async Task Repeating_Items_Without_A_Question_Still_Stall()
+    {
+        const string DocId = "plan-doc:spawn-not-asked:implementation-plan.md";
+        var (f, db, loop) = await SetupLoopAsync(DocId);
+        try
+        {
+            var result = await loop.RunAsync(RepeatingRequest(DocId), CancellationToken.None);
+            Assert.Equal("stalled-no-convergence", result.FinalVerdict);
+            Assert.Equal(4, result.Iterations);
+            Assert.Empty(await StorySpawnOrchestrator.QuestionsHoldingParkedRevisionAsync(db, DocId, default));
+        }
+        finally { f.Dispose(); }
+    }
+
+    /// <summary>
+    /// The same plan passed with 95 and merged, but its card still read "89, 2 open questions":
+    /// the newest run counted from iteration 1 again, so the highest iteration was an old
+    /// stalled one and the newest question row was not the row that held the answer.
+    /// </summary>
+    [Fact]
+    public async Task The_Doc_Card_Shows_The_Newest_Iteration_And_Counts_An_Answer_On_Any_Row()
+    {
+        using var f = new ForgeWebApplicationFactory();
+        await CapabilityParityTests.SeedTargetsAsync(f);
+        await f.EnrollAsync("po", productId: "p");
+        using var client = await f.PairedClientAsync("po");
+        client.DefaultRequestHeaders.Add(ProductScope.HeaderName, "p");
+        using var scope = f.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+        const string SpawnId = "spawn-p";
+        var docId = PlanGaps.DocWorkItemId(SpawnId);
+        var t0 = DateTimeOffset.UtcNow.AddHours(-2);
+        var spawn = await db.StorySpawns.SingleAsync(s => s.Id == SpawnId);
+        spawn.PlanDocPrsJson = """[{"key":"implementation-plan","branch":"b","prId":"PR #440"}]""";
+        db.Prs.Add(new PrRow { Id = "PR #440", Col = "merged", Branch = "b", Title = "plan" });
+        db.Deliverables.AddRange(
+            Deliverable(docId, 28, 89, "stalled-no-convergence", t0),
+            Deliverable(docId, 4, 89, "stalled-no-convergence", t0.AddMinutes(10)),
+            Deliverable(docId, 1, 95, "pass", t0.AddMinutes(20)));
+        var answered = Question(docId, "controller-route", 28, t0);
+        answered.Answer = "A";
+        answered.AnsweredAt = t0.AddMinutes(11);
+        db.DeliverableQuestions.AddRange(
+            answered,
+            Question(docId, "controller-route", 4, t0.AddMinutes(10)),
+            Question(docId, "still-open", 4, t0.AddMinutes(10)));
+        await db.SaveChangesAsync();
+
+        using var response = await client.GetAsync("/api/stories/story-p/spawn/artifacts/implementation-plan/iterations");
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.True(response.IsSuccessStatusCode, body);
+        using var json = JsonDocument.Parse(body);
+        var iterations = json.RootElement.GetProperty("iterations").EnumerateArray().ToList();
+        Assert.Equal(95, iterations[^1].GetProperty("score").GetInt32());
+        Assert.Equal("completed", json.RootElement.GetProperty("status").GetString());
+        Assert.Equal(1, json.RootElement.GetProperty("unansweredQuestions").GetInt32());
+        Assert.Equal(2, json.RootElement.GetProperty("questionCount").GetInt32());
+    }
+
     [Fact]
     public void A_Plan_Doc_On_A_Workstream_Route_Is_Authorized_As_Its_Work_Item()
     {
@@ -425,6 +520,25 @@ public sealed class PlanRevisionRecoveryTests
         Notes = verdict,
         CreatedAt = at,
     };
+
+    private static DeliverableQuestionRow Question(string workItemId, string externalId, int iter, DateTimeOffset at) => new()
+    {
+        WorkItemId = workItemId, ExternalId = externalId, Iter = iter, Kind = "choice", Text = externalId + "?", CreatedAt = at,
+    };
+
+    /// <summary>Scores 89 and lists the same two items in every review.</summary>
+    private static DeliverableLoopRequest RepeatingRequest(string workItemId) => new(
+        workItemId, "crew-x", "gen-1", "eval-1",
+        Generator: (_, _, _) => Task.FromResult(new GeneratorRunOutput("unchanged", 1m, 100, 50)),
+        Evaluator: (_, _, _) => Task.FromResult(new EvaluatorRunOutput(
+            Fence + "json\n" + JsonSerializer.Serialize(new
+            {
+                score = 89,
+                notes = "### Still needs improvement\n"
+                    + "- [ ] 1. Record the operator's answer to `defender-exclusion` before approval.\n"
+                    + "- [ ] 2. Record the operator's answer to `controller-route`, including ownership.\n",
+            }) + "\n" + Fence, 0.5m)),
+        MaxIterations: 20);
 
     private static async Task<(ForgeWebApplicationFactory f, ProductDbContext db, DeliverableLoop loop)> SetupLoopAsync(string workItemId)
     {

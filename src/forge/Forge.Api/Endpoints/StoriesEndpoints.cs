@@ -3782,15 +3782,15 @@ public static class StoriesEndpoints
         var budgetSeconds = (int)CrewStoryArtifactStrategy.BudgetForPhase(
             workItemPoints ?? Math.Max(1, spawn.StoryPoints), $"plan:{fileName}").TotalSeconds;
 
-        // SQLite can't ORDER BY DateTimeOffset directly. Order by Iter on the
-        // server (cheap index hit) and then re-sort by CreatedAt on the client
-        // for the rare same-iter tiebreak case.
+        // In the order they ran (SQLite can't ORDER BY DateTimeOffset, so sort here).
+        // Not by Iter: a restarted run counts from 1 again, so the highest Iter can be an
+        // old stalled iteration. hci:CSV-BENCH (2027-01-01) showed its plan as stalled at
+        // 89 after it had passed with 95 and merged.
         var rows = (await db.Deliverables.AsNoTracking()
             .Where(d => d.WorkItemId == workItemId)
-            .OrderBy(d => d.Iter)
             .ToListAsync())
-            .OrderBy(d => d.Iter)
-            .ThenBy(d => d.CreatedAt)
+            .OrderBy(d => d.CreatedAt)
+            .ThenBy(d => d.Iter)
             .ToList();
 
         var totalCost = await control.AgentUsage.AsNoTracking()
@@ -3857,15 +3857,16 @@ public static class StoriesEndpoints
         var questionCount = 0;
         if (!string.IsNullOrEmpty(workItemId))
         {
-            // Dedupe by ExternalId — latest row per id wins.
-            var allQ = await db.DeliverableQuestions.AsNoTracking()
-                .Where(q => q.WorkItemId == workItemId)
-                .ToListAsync();
-            var byExtId = allQ.GroupBy(q => q.ExternalId)
-                .Select(g => g.OrderByDescending(q => q.CreatedAt).First())
-                .ToList();
-            unansweredQuestions = byExtId.Count(q => q.Answer == null);
-            questionCount = byExtId.Count;
+            // Same rule as the loop's own gate: an id answered on any row is answered.
+            // The answer is stored on one row, which need not be the newest: a restarted
+            // run asks again under lower iteration numbers.
+            unansweredQuestions = await DeliverableLoop.CountUnansweredQuestionsAsync(control, db, workItemId, CancellationToken.None);
+            questionCount = (await db.DeliverableQuestions.AsNoTracking()
+                    .Where(q => q.WorkItemId == workItemId)
+                    .Select(q => q.ExternalId)
+                    .ToListAsync())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Count();
         }
 
         // Status priority:
