@@ -141,10 +141,10 @@ public static class OpenQuestionAutoAnswer
     /// in the plan phase, and those of a paused or finished story, are not included:
     /// nothing is waiting on them but the operator.
     /// </summary>
-    public static async Task<IReadOnlyDictionary<string, int>> PlansTakingDefaultsAsync(
+    public static async Task<IReadOnlyDictionary<string, PlanIteration>> PlansTakingDefaultsAsync(
         ProductDbContext db, IReadOnlyCollection<string> workItemIds, CancellationToken ct)
     {
-        var plans = new Dictionary<string, int>(StringComparer.Ordinal);
+        var plans = new Dictionary<string, PlanIteration>(StringComparer.Ordinal);
         var candidates = workItemIds.Where(IsPlanDoc).ToHashSet(StringComparer.Ordinal);
         if (candidates.Count == 0) return plans;
 
@@ -153,21 +153,41 @@ public static class OpenQuestionAutoAnswer
             .ToListAsync(ct);
         foreach (var docId in spawns.Where(PlanGaps.RevisedThroughGaps).Select(s => PlanGaps.DocWorkItemId(s.Id)).Where(candidates.Contains))
         {
-            // The iteration the plan is on: its newest deliverable or question, whichever is later.
-            var scored = await db.Deliverables.AsNoTracking().Where(d => d.WorkItemId == docId).Select(d => (int?)d.Iter).MaxAsync(ct) ?? 0;
-            var asked = await db.DeliverableQuestions.AsNoTracking().Where(q => q.WorkItemId == docId).Select(q => (int?)q.Iter).MaxAsync(ct) ?? 0;
-            plans[docId] = Math.Max(scored, asked);
+            // The iteration the plan is on: that of its newest deliverable or question,
+            // whichever is later. Not the highest number: a plan reopened through a gap
+            // counts from 1 again. hci:CSV-BENCH (2027-01-01) was on iteration 10 after an
+            // earlier revision had reached 28, so the question iterations 3 to 10 asked was
+            // never due and the plan waited 8 hours. SQLite cannot order by DateTimeOffset
+            // in SQL, so the rows are ordered in memory.
+            var scored = (await db.Deliverables.AsNoTracking()
+                    .Where(d => d.WorkItemId == docId)
+                    .Select(d => new { d.Id, d.Iter, d.Verdict, d.CreatedAt })
+                    .ToListAsync(ct))
+                .OrderByDescending(d => d.CreatedAt).ThenByDescending(d => d.Id)
+                .FirstOrDefault();
+            var asked = (await db.DeliverableQuestions.AsNoTracking()
+                    .Where(q => q.WorkItemId == docId)
+                    .Select(q => new { q.Id, q.Iter, q.CreatedAt })
+                    .ToListAsync(ct))
+                .OrderByDescending(q => q.CreatedAt).ThenByDescending(q => q.Id)
+                .FirstOrDefault();
+            var iter = scored is not null && (asked is null || asked.CreatedAt < scored.CreatedAt) ? scored.Iter : asked?.Iter ?? 0;
+            plans[docId] = new PlanIteration(iter, string.Equals(scored?.Verdict, "stalled-questions", StringComparison.OrdinalIgnoreCase));
         }
 
         return plans;
     }
 
     /// <summary>
-    /// True when a plan question (<paramref name="rows"/>: every row of one question id)
-    /// is still asked by the iteration the plan is on. A question an earlier iteration
-    /// asked and a later one dropped no longer holds the plan, so it is never picked for.
+    /// True when an unanswered plan question (<paramref name="rows"/>: every row of one
+    /// question id) holds the plan: the iteration the plan is on still asks it, or the
+    /// plan is parked for answers, which every unanswered question holds
+    /// (<see cref="DeliverableLoop.CountUnansweredQuestionsAsync"/>). On a plan that is
+    /// not parked, a question an earlier iteration asked and a later one dropped holds
+    /// nothing, so it is never picked for.
     /// </summary>
-    public static bool AskedByIteration(IEnumerable<DeliverableQuestionRow> rows, int planIter) => rows.Any(q => q.Iter == planIter);
+    public static bool HoldsPlan(IEnumerable<DeliverableQuestionRow> rows, PlanIteration plan) =>
+        plan.Parked || rows.Any(q => q.Iter == plan.Iter);
 
     /// <summary>
     /// Unanswered questions on the implementation plan of a story being implemented
@@ -201,7 +221,7 @@ public static class OpenQuestionAutoAnswer
         {
             var all = group.ToList();
             if (all.Any(q => !string.IsNullOrEmpty(q.Answer))) continue;
-            if (!AskedByIteration(all, plans[group.Key.WorkItemId])) continue;
+            if (!HoldsPlan(all, plans[group.Key.WorkItemId])) continue;
             var firstAsked = FirstAskedAt(all);
             if (now - firstAsked < timeout) continue;
             if (PickPlanDefault(all) is not { } pick) continue;
@@ -242,6 +262,14 @@ public static class OpenQuestionAutoAnswer
 
     private static bool Same(string a, string b) => string.Equals(a.Trim(), b.Trim(), StringComparison.OrdinalIgnoreCase);
 }
+
+/// <summary>
+/// Where an implementation plan is: the iteration it is on (<paramref name="Iter"/>, the
+/// number of its newest iteration, which is not its highest once a revision has started
+/// again from 1) and whether that iteration parked for the operator's answers
+/// (<paramref name="Parked"/>, verdict <c>stalled-questions</c>).
+/// </summary>
+public sealed record PlanIteration(int Iter, bool Parked);
 
 /// <summary>The option picked for an unanswered question and why it was chosen.</summary>
 public sealed record AutoAnswerPick(string Choice, string Basis);

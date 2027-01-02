@@ -120,16 +120,16 @@ public static class TaskExecutionEndpoints
         var isPlanDoc = OpenQuestionAutoAnswer.IsPlanDoc(id);
         var autoTimeout = isPlanDoc ? autoOptions.PlanTimeout : autoOptions.Timeout;
         var anyUnanswered = autoOptions.Enabled && latestPerId.Any(q => string.IsNullOrEmpty(q.Answer));
-        int? planIter = anyUnanswered && isPlanDoc && autoTimeout > TimeSpan.Zero
-            && (await OpenQuestionAutoAnswer.PlansTakingDefaultsAsync(db, new[] { id }, ct)).TryGetValue(id, out var iter) ? iter : null;
+        var plan = anyUnanswered && isPlanDoc && autoTimeout > TimeSpan.Zero
+            && (await OpenQuestionAutoAnswer.PlansTakingDefaultsAsync(db, new[] { id }, ct)).TryGetValue(id, out var found) ? found : null;
         var autoAnswerLive = anyUnanswered
-            && (isPlanDoc ? planIter is not null : (await OpenQuestionAutoAnswer.LiveWorkItemIdsAsync(db, new[] { id }, ct)).Count > 0);
+            && (isPlanDoc ? plan is not null : (await OpenQuestionAutoAnswer.LiveWorkItemIdsAsync(db, new[] { id }, ct)).Count > 0);
         AutoAnswerPick? AutoPick(DeliverableQuestionRow q)
         {
             if (!autoAnswerLive || !string.IsNullOrEmpty(q.Answer)) return null;
             var all = rowsById[q.ExternalId];
-            if (planIter is not { } current) return OpenQuestionAutoAnswer.PickDefault(all);
-            return OpenQuestionAutoAnswer.AskedByIteration(all, current) ? OpenQuestionAutoAnswer.PickPlanDefault(all) : null;
+            if (plan is not { } current) return OpenQuestionAutoAnswer.PickDefault(all);
+            return OpenQuestionAutoAnswer.HoldsPlan(all, current) ? OpenQuestionAutoAnswer.PickPlanDefault(all) : null;
         }
 
         var items = latestPerId.Select(q => new

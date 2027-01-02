@@ -280,6 +280,51 @@ public sealed class OpenQuestionAutoAnswerTests : IAsyncDisposable
     }
 
     /// <summary>
+    /// hci:CSV-BENCH (2027-01-01): a plan reopened through a gap counts its iterations from
+    /// 1 again. Its latest revision parked on one question at iteration 10, while an earlier
+    /// revision had reached iteration 28, so the question was never due and the plan waited
+    /// 8 hours. The iteration a plan is on is its newest one, not its highest number, and a
+    /// parked plan is held by every unanswered question, also one its last iteration dropped.
+    /// </summary>
+    [Fact]
+    public async Task Plan_Questions_Are_Due_On_The_Newest_Iteration_When_An_Earlier_Revision_Reached_A_Higher_Number()
+    {
+        await using var sp = await this.BuildServicesAsync();
+        using var scope = sp.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProductDbContext>();
+
+        db.StorySpawns.AddRange(Spawn("spawn-parked", StorySpawnPhases.Implement), Spawn("spawn-passed", StorySpawnPhases.Implement));
+        foreach (var (spawnId, verdict) in new[] { ("spawn-parked", "stalled-questions"), ("spawn-passed", "pass") })
+        {
+            var plan = PlanGaps.DocWorkItemId(spawnId);
+            // An earlier revision: 28 iterations, its question answered.
+            db.Deliverables.Add(new DeliverableRow { WorkItemId = plan, Iter = 28, Score = 89, Verdict = "stalled-no-convergence", CreatedAt = Now.AddHours(-14) });
+            Add(db, plan, "controller-route", Now.AddHours(-15), iter: 28, answer: "Use the cache", recommendation: "Skip the cache");
+            // The latest revision: iteration 4 asked a question iteration 10 dropped, and
+            // iterations 3 to 10 asked the one the plan ends on.
+            Add(db, plan, "dropped", Now.AddHours(-8), iter: 4, recommendation: "Skip the cache");
+            Add(db, plan, "lab8-recovery", Now.AddHours(-8), iter: 3, recommendation: "Skip the cache");
+            Add(db, plan, "lab8-recovery", Now.AddHours(-7), iter: 10, recommendation: "Skip the cache");
+            db.Deliverables.Add(new DeliverableRow { WorkItemId = plan, Iter = 10, Score = 89, Verdict = verdict, CreatedAt = Now.AddHours(-7) });
+        }
+
+        await db.SaveChangesAsync();
+
+        var due = (await OpenQuestionAutoAnswer.FindDuePlanAsync(db, Now, PlanTimeout, default))
+            .Select(d => (d.WorkItemId, d.ExternalId, d.Choice, d.FirstAskedAt))
+            .OrderBy(d => d.WorkItemId, StringComparer.Ordinal).ThenBy(d => d.ExternalId, StringComparer.Ordinal)
+            .ToList();
+        Assert.Equal(
+            new[]
+            {
+                (PlanGaps.DocWorkItemId("spawn-parked"), "dropped", "Skip the cache", Now.AddHours(-8)),
+                (PlanGaps.DocWorkItemId("spawn-parked"), "lab8-recovery", "Skip the cache", Now.AddHours(-8)),
+                (PlanGaps.DocWorkItemId("spawn-passed"), "lab8-recovery", "Skip the cache", Now.AddHours(-8)),
+            },
+            due);
+    }
+
+    /// <summary>
     /// harness:DSH-M5 (2026-12-11): a plan revision passed at 4:34 AM asking one question,
     /// and the stage that reported the gap stayed paused until the operator answered at
     /// 10:46 AM. The reconciler now takes the recommended option, which reopens the plan
